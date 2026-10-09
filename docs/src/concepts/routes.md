@@ -34,8 +34,8 @@ segment, or three turns. Unlike `BSplineRouting`, the result is made only of `St
 `Turn` segments, but its curvature jumps where they meet.
 
 The shortest path can loop when the endpoint is close to or behind the start, so check
-the result when endpoints are close together relative to the bend radius. Waypoints need
-`waydirs`, since the rule has no way to choose a direction through a waypoint.
+the result when endpoints are close together relative to the bend radius. Without
+`waydirs`, each waypoint is passed parallel to the line between its neighboring points.
 
 ```@example dubins
 using DeviceLayout, .PreferredUnits, FileIO

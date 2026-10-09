@@ -125,8 +125,8 @@ The path has a continuous direction, but its curvature jumps between straight se
 turns. Routing ignores obstacles. Endpoints that are close together or behind one another can
 produce loops of up to a full circle, and a route may cross itself.
 
-Waypoints require `waydirs`, since there is no unique shortest direction through a waypoint.
-If `waydirs` are missing, an error is logged and a best-effort route is drawn.
+If `waydirs` is not provided, the path passes through each waypoint parallel to the line
+from the previous waypoint (or start point) to the next waypoint (or endpoint).
 """
 struct DubinsRouting{T <: Coordinate} <: RouteRule
     bend_radius::T
@@ -551,8 +551,6 @@ function reconcile!(
 )
     isempty(waypoints) && return
     if initialize_waydirs
-        @error "DubinsRouting requires `waydirs` for waypoints. Using the direction between neighboring points instead." _group =
-            :route
         # `waydirs` was allocated by `route!`, so filling it does not modify caller data
         pts = vcat([p1(path)], waypoints, [endpoint])
         for i in eachindex(waypoints)
@@ -672,38 +670,23 @@ function _route!(
     )
 end
 
-function _route!(
-    path::Path{S},
-    p_end::Point,
-    α_end,
-    rule::DubinsRouting,
-    sty,
-    waypoints,
-    waydirs
-) where {S}
-    # Solve every leg before drawing any, so a failure leaves the path untouched
-    legs = DubinsSolution[]
-    p, α = p1(path), α1(path)
-    # Mismatched `waydirs` were reported by `reconcile!`; skip waypoints without directions
-    m = min(length(waypoints), length(waydirs))
-    for (next, nextdir) in zip(vcat(waypoints[1:m], [p_end]), vcat(waydirs[1:m], [α_end]))
-        push!(legs, _dubins_leg(p, α, next, nextdir, rule.bend_radius))
-        p, α = next, nextdir
-    end
-    for leg in legs
-        _draw_dubins_leg!(path, leg, rule.bend_radius, sty)
-    end
-end
-
 _degrees(α) = Float64(ustrip(°, uconvert(°, α)))
 
-function _dubins_leg(p, α, next::Point, nextdir, r)
+function _route_leg!(
+    path::Path,
+    next::Point,
+    nextdir,
+    rule::DubinsRouting,
+    sty::Paths.Style=Paths.nextstyle(path)
+)
+    p, α, r = p1(path), α1(path), rule.bend_radius
     dx = Float64(uconvert(NoUnits, (next.x - p.x) / r))
     dy = Float64(uconvert(NoUnits, (next.y - p.y) / r))
     # sincosd keeps cardinal directions exact
     s, c = sincosd(_degrees(α))
     φ = deg2rad(rem(_degrees(nextdir) - _degrees(α), 360, RoundNearest))
-    return dubins_path(dx * c + dy * s, -dx * s + dy * c, φ)
+    leg = dubins_path(dx * c + dy * s, -dx * s + dy * c, φ)
+    return _draw_dubins_leg!(path, leg, r, sty)
 end
 
 function _draw_dubins_leg!(path::Path{S}, leg::DubinsSolution, r, sty) where {S}

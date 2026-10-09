@@ -449,9 +449,9 @@ end
             @test any(e -> isapprox(e[1], w; atol=1e-9μm) && isapprox_angle(e[2], d), ends)
         end
 
-        # Missing or mismatched waypoint directions log an error and draw a best effort
+        # Missing waypoint directions default to the chord between neighboring points
         pa = Path(Point(0.0μm, 0.0μm))
-        @test_logs (:error, r"requires `waydirs`") route!(
+        @test_logs route!(
             pa,
             Point(1mm, 0μm),
             0°,
@@ -460,6 +460,13 @@ end
             waypoints=copy(wps)
         )
         @test p1(pa) ≈ Point(1mm, 0μm) atol = 1e-9μm
+        ends = [(p1(segment(n)), α1(segment(n))) for n in pa]
+        chords = [atan(500.0, -200.0), atan(-300.0, 700.0)] # (0,0)→wps[2], wps[1]→(1mm,0)
+        for (w, d) in zip(wps, chords)
+            @test any(e -> isapprox(e[1], w; atol=1e-9μm) && isapprox_angle(e[2], d), ends)
+        end
+
+        # Mismatched waypoint directions log an error and draw a best effort
         pa = Path(Point(0.0μm, 0.0μm))
         @test_logs (:error, r"one direction") route!(
             pa,
