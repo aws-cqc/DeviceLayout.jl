@@ -111,6 +111,7 @@
     Paths.BSplineRouting
     Paths.StraightAnd90
     Paths.StraightAnd45
+    Paths.DubinsRouting
     Paths.CompoundRouteRule
     Paths.SingleChannelRouting
     Paths.RouteChannel

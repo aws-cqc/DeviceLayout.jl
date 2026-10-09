@@ -107,6 +107,38 @@ end
 StraightAnd45(r) = StraightAnd45(min_bend_radius=r, max_bend_radius=r)
 
 """
+    struct DubinsRouting{T <: Coordinate} <: RouteRule
+        bend_radius::T
+    end
+    DubinsRouting(bend_radius)
+
+Specifies rules for routing from one point to another along the shortest forward path made of
+straight segments and circular turns of radius `bend_radius`.
+
+Any start and end positions and directions can be connected. Each leg is the shortest of the
+six classical Dubins paths (Dubins, 1957): `LSL`, `RSR`, `LSR`, `RSL`, `RLR`, or `LRL`, where
+`L` and `R` are left and right turns with radius `bend_radius` and `S` is a straight segment.
+Zero-length segments are omitted. Since every turn uses exactly `bend_radius`, this is the
+shortest path that never reverses and never turns more sharply than `bend_radius`.
+
+The path has a continuous direction, but its curvature jumps between straight segments and
+turns. Routing ignores obstacles. Endpoints that are close together or behind one another can
+produce loops of up to a full circle, and a route may cross itself.
+
+Waypoints require `waydirs`, since there is no unique shortest direction through a waypoint.
+If `waydirs` are missing, an error is logged and a best-effort route is drawn.
+"""
+struct DubinsRouting{T <: Coordinate} <: RouteRule
+    bend_radius::T
+    function DubinsRouting{T}(bend_radius) where {T <: Coordinate}
+        (isfinite(bend_radius) && bend_radius > zero(bend_radius)) ||
+            throw(ArgumentError("DubinsRouting bend radius must be finite and positive."))
+        return new{T}(bend_radius)
+    end
+end
+DubinsRouting(bend_radius::T) where {T <: Coordinate} = DubinsRouting{T}(bend_radius)
+
+"""
     Base.@kwdef struct BSplineRouting <: RouteRule
         endpoints_speed = 2500μm
         auto_speed = false
@@ -508,6 +540,31 @@ function reconcile!(
     end
 end
 
+function reconcile!(
+    path::Path,
+    endpoint::Point,
+    end_direction,
+    rule::DubinsRouting,
+    waypoints,
+    waydirs;
+    initialize_waydirs=false
+)
+    isempty(waypoints) && return
+    if initialize_waydirs
+        @error "DubinsRouting requires `waydirs` for waypoints. Using the direction between neighboring points instead." _group =
+            :route
+        # `waydirs` was allocated by `route!`, so filling it does not modify caller data
+        pts = vcat([p1(path)], waypoints, [endpoint])
+        for i in eachindex(waypoints)
+            dp = pts[i + 2] - pts[i]
+            waydirs[i] = atan(dp.y, dp.x)
+        end
+    elseif length(waydirs) != length(waypoints)
+        @error "DubinsRouting requires one direction in `waydirs` for each waypoint." _group =
+            :route
+    end
+end
+
 """
     Path(r::Route, sty)
 
@@ -613,6 +670,71 @@ function _route!(
         endpoints_curvature=rule.endpoints_curvature,
         auto_curvature=rule.auto_curvature
     )
+end
+
+function _route!(
+    path::Path{S},
+    p_end::Point,
+    α_end,
+    rule::DubinsRouting,
+    sty,
+    waypoints,
+    waydirs
+) where {S}
+    # Solve every leg before drawing any, so a failure leaves the path untouched
+    legs = DubinsSolution[]
+    p, α = p1(path), α1(path)
+    # Mismatched `waydirs` were reported by `reconcile!`; skip waypoints without directions
+    m = min(length(waypoints), length(waydirs))
+    for (next, nextdir) in zip(vcat(waypoints[1:m], [p_end]), vcat(waydirs[1:m], [α_end]))
+        push!(legs, _dubins_leg(p, α, next, nextdir, rule.bend_radius))
+        p, α = next, nextdir
+    end
+    for leg in legs
+        _draw_dubins_leg!(path, leg, rule.bend_radius, sty)
+    end
+end
+
+_degrees(α) = Float64(ustrip(°, uconvert(°, α)))
+
+function _dubins_leg(p, α, next::Point, nextdir, r)
+    dx = Float64(uconvert(NoUnits, (next.x - p.x) / r))
+    dy = Float64(uconvert(NoUnits, (next.y - p.y) / r))
+    # sincosd keeps cardinal directions exact
+    s, c = sincosd(_degrees(α))
+    φ = deg2rad(rem(_degrees(nextdir) - _degrees(α), 360, RoundNearest))
+    return dubins_path(dx * c + dy * s, -dx * s + dy * c, φ)
+end
+
+function _draw_dubins_leg!(path::Path{S}, leg::DubinsSolution, r, sty) where {S}
+    keep = findall(!iszero, leg.params)
+    isempty(keep) && return
+    lengths = [convert(S, leg.params[i] * r) for i in keep]
+    # Taper styles need to know the total length to split the taper appropriately
+    sty = _withlength!(sty isa AbstractDecoratedStyle ? copy(sty) : sty, sum(lengths))
+    start = zero(S)
+    for (n, i) in enumerate(keep)
+        stop = start + lengths[n]
+        seg_sty = if length(keep) == 1
+            sty
+        elseif n == 1
+            pin(sty; stop=stop)
+        elseif n == length(keep)
+            pin(sty; start=start)
+        else
+            pin(sty; start=start, stop=stop)
+        end
+        # Attachments at a shared boundary belong to the following segment. `pin` shifts
+        # attachment positions by `start`, so the boundary is at `stop - start` exactly.
+        n < length(keep) && undecorate!(seg_sty, stop - start)
+        c = String(leg.word)[i]
+        if c == 'S'
+            straight!(path, lengths[n], seg_sty)
+        else
+            turn!(path, (c == 'L' ? 1 : -1) * leg.params[i], r, seg_sty)
+        end
+        start = stop
+    end
 end
 
 function route!(
