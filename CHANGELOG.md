@@ -6,12 +6,84 @@ The format of this changelog is based on
 
 ## Unreleased
 
+## 1.23.0 (2026-11-30)
+
+### Changed
+
+  - `SolidModel` no longer turns on OpenCASCADE's threaded boolean operations
+    (`Geometry.OCCParallel`). In fragment timings they used 2× to 12× the CPU without
+    reducing wall time. To turn them back on, call
+    `SolidModels.gmsh.option.setNumber("Geometry.OCCParallel", 1)` after creating the model.
+  - `gridpoints_in_polygon` and `autofill!` are much faster and use much less memory. They
+    also now use several threads when Julia has more than one. The result is unchanged.
+  - `check!` no longer throws on the first rule violation it encounters. It logs all violations
+    instead.
+  - The styles of `Path` hooks are the cross sections at the ends of the path, rather than
+    `nextstyle` of the path or reversed first segment, which could be incorrect for some styles
+    including `GeneralTrace` and `PeriodicStyle`.
+  - Once a route's path is built, `RouteComponent` hook styles are its end cross sections, so
+    they account for styles that depend on the route's length. Calling `hooks` on a route added
+    with `route!` that has not been planned logs a warning.
+  - `@variant` and `@composite_variant` apply `map_meta` to the metadata carried by hooks
+    (including overlay metadata), as well as to geometry, so `map_meta` must also handle
+    `UNDEF_META`, the metadata of hooks built without any.
+  - In the ExamplePDK, `ExampleZTermination` and `ExampleSeriesClawCapacitor` hooks carry the
+    style and metadata of their lines, and the `p2` hooks of `ExampleShuntClawCapacitor` have
+    its `output_style` instead of its `input_style`.
+
 ### Added
 
+  - `save_render` writes a PNG, SVG, PDF, or EPS image together with a versioned JSON
+    manifest containing the exact viewport-to-canvas transform, selected output metadata,
+    resolved colors, rendering options, and image SHA-256. Overloads for a `CoordinateSystem`
+    or `Schematic` and a `LayoutTarget` record per-call semantic-to-GDS mappings.
+  - `SchematicDrivenLayout.hook_styles_match`, a design rule for `check!` that verifies that
+    wherever two `StyledHook`s are fused, including inside composite components, their cross
+    sections match: the same path style (up to 1e-6 nm) and the same metadata, including overlay
+    styles and metadata in any order. A styled hook whose metadata or overlay metadata is
+    undefined fails the check.
+    Routes that have not been built are built for the check and then discarded. Run it with
+    `check!(sch; rules=[SchematicDrivenLayout.rotations_valid, SchematicDrivenLayout.hook_styles_match])`;
+    the DemoQPU17 example does.
+  - `StyledHook` carries the metadata of the path cross section at the hook, returned by the new
+    `hook_metadata` (`nothing` for hooks without a style). `StyledHook(h, style)` leaves it
+    `UNDEF_META`; pass it as `StyledHook(h, style, metadata)`. Path hooks use the path's
+    metadata, and `RouteComponent` hooks use the route's.
+  - Graph-level `terminate!` accepts a `metadata` keyword. Without it, the termination uses the
+    hook's metadata rather than `UNDEF_META`.
   - `render!` and `SolidModels.populate_size_fields!` warn about each keyword argument they
     don't recognize, which they would otherwise ignore silently, once per session and once per
     `Schematic` render. `OptionalStyle` flags are recognized automatically, and
     `DeviceLayout.register_render_kwarg!` registers other custom rendering options.
+  - Converting a B-spline path segment to polygons warns when the extent of the style exceeds
+    the centerline's radius of curvature, creating an inverted edge. (#247)
+      + The warning is logged at each conversion, so `bounds` and `render!` on the same path
+        each warn, and rendering a schematic with `strict=:warn` throws.
+  - `render!(sm::SolidModel, sch::Schematic, target)` warns for each pair of the target's
+    `retained_physical_groups` of dimension 1, 2 or 3 that overlap (share fragments), such as
+    a port that was not subtracted from the metal around it.
+    With `strict=:warn`, this is an error. (#10)
+
+### Fixed
+
+  - `SolidModels.mesh_scale` and `SolidModels.mesh_grading_default` store an integer
+    argument as a `Float64`. Previously, after `mesh_scale(1)` or `mesh_grading_default(1)`,
+    every later call to the same function threw a `TypeError`.
+  - `SolidModelsExperimental` locators wrapped in a style, for example by `only_simulated!`
+    or `not_simulated!`, resolve like plain locators instead of throwing an `ArgumentError`.
+    Styles, including `OptionalStyle`s, don't affect selection; the `select_*` keywords of
+    `render!` turn it off.
+  - Converting a curve with a cusp to polygons could run without end and exhaust memory.
+    Discretization now stops refining at the tolerance.
+  - `hooks` of a `@composite_variant` no longer errors when the base component has a
+    vector-valued hook.
+  - `@composite_variant` resolves its `new_defaults` and `map_meta` in the module that calls
+    it, as `@variant` does, so they can use names that `SchematicDrivenLayout` doesn't define.
+  - A failing `check!` leaves the schematic unchecked even if an earlier `check!` passed.
+  - `map_metadata!` of a path maps overlay metadata on segments that also have attachments;
+    `@variant` with `map_meta` maps it too. It gives each segment a new style instead of
+    changing the overlay style in place.
+  - `copy` of a `Paths.SimpleTrace` keeps the type of its width.
 
 ### Changed
 

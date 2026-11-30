@@ -1477,6 +1477,12 @@
         @test isempty(SolidModels.mesh_control_points())
         @test isempty(SolidModels.mesh_control_trees())
 
+        # Integer settings are stored as floats, so later calls still work
+        @test SolidModels.mesh_scale(1) === 1.0
+        @test SolidModels.mesh_scale() === 1.0
+        @test SolidModels.mesh_grading_default(1) === 1.0
+        @test SolidModels.mesh_grading_default() === 1.0
+
         @test SolidModels.mesh_scale(0.5) == 0.5
         @test SolidModels.mesh_grading_default(0.85) == 0.85
         SolidModels.mesh_order(2)
@@ -2251,6 +2257,17 @@ end
         gmsh.model.mesh.removeSizeCallback()
         clear_mesh_control_points!()
     end
+end
+
+@testitem "SolidModel leaves OpenCASCADE threading off" setup = [CommonTestSetup] begin
+    using DeviceLayout.SolidModels
+
+    SolidModel("occ_parallel_a"; overwrite=true)
+    @test SolidModels.get_gmsh_number("Geometry.OCCParallel") == 0
+    # The option is global to gmsh, so a new model resets a value set for an earlier one.
+    SolidModels.set_gmsh_option("Geometry.OCCParallel", 1)
+    SolidModel("occ_parallel_b"; overwrite=true)
+    @test SolidModels.get_gmsh_number("Geometry.OCCParallel") == 0
 end
 
 @testitem "Physical group names survive a stale name registry" setup = [CommonTestSetup] begin
