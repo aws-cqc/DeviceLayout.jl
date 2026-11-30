@@ -18,7 +18,8 @@ When rendering to an OpenCascade `SolidModel`, a style is applied through `to_po
 discretizes curves, unless it implements
 `SolidModels.to_primitives(::SolidModel{SolidModels.OpenCascade}, ::StyledEntity{T, U, MyStyle}; kwargs...)`
 returning curve-bearing geometry such as a `CurvilinearPolygon`. A styled `CurvilinearRegion` is
-the exception: it is rendered by applying `styled_loop` to each of its loops.
+the exception: a style with a `styled_loop` method is applied to each of its loops, keeping their
+curves.
 
 A style should implement `transform(::MyStyle, f)` if it holds information in a local coordinate
 frame (like `WithDirection` does).

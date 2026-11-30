@@ -73,7 +73,8 @@ function discretization_grid(s::Paths.Segment, tolerance; rtol=nothing)
         t -> Paths.signed_curvature(s, t * l),
         tolerance;
         t_scale=l,
-        rtol=rtol
+        rtol=rtol,
+        dt_min=uconvert(NoUnits, tolerance / l)
     )
 end
 
@@ -96,7 +97,8 @@ function discretization_grid(s::Paths.ConstantOffset, tolerance; rtol=nothing)
         t -> Paths.signed_curvature(s, t * l),
         tolerance;
         t_scale=actual_l,
-        rtol=rtol
+        rtol=rtol,
+        dt_min=uconvert(NoUnits, tolerance / actual_l)
     )
 end
 
@@ -121,7 +123,8 @@ function discretization_grid(s::Paths.BSpline, tolerance; rtol=nothing)
         t -> _bspline_curvature(s.r, t),
         tolerance;
         t_scale=l,
-        rtol=rtol
+        rtol=rtol,
+        dt_min=uconvert(NoUnits, tolerance / l)
     )
 end
 
@@ -136,11 +139,13 @@ function discretization_grid(
     κ0 = _bspline_signed_curvature(s.seg.r, 0.0)
     κ1 = _bspline_signed_curvature(s.seg.r, 1.0)
     max_speed = max(abs(1 - s.offset * κ0), abs(1 - s.offset * κ1))
+    t_scale = l * max_speed
     return discretization_grid(
         t -> _offset_bspline_curvature(s, t),
         tolerance;
-        t_scale=l * max_speed,
-        rtol=rtol
+        t_scale,
+        rtol=rtol,
+        dt_min=uconvert(NoUnits, tolerance / t_scale)
     )
 end
 
@@ -157,11 +162,13 @@ function discretization_grid(
         (1 - Paths.getoffset(s, zero(l)) * κ0)^2 + Paths.offset_derivative(s, zero(l))^2
     )
     speed1 = sqrt((1 - Paths.getoffset(s, l) * κ1)^2 + Paths.offset_derivative(s, l)^2)
+    t_scale = l * max(speed0, speed1)
     return discretization_grid(
         t -> _offset_bspline_curvature(s, t),
         tolerance;
-        t_scale=l * max(speed0, speed1),
-        rtol=rtol
+        t_scale,
+        rtol=rtol,
+        dt_min=uconvert(NoUnits, tolerance / t_scale)
     )
 end
 
@@ -223,12 +230,19 @@ end
 # A correct fix must be t_scale-independent while still sampling the middle of
 # variable-curvature curves whose endpoints have cc≈0. That touches the broader
 # path-rendering pipeline, so it is deferred from the rounding unification.
+#
+# `dt_min` floors the step. Callers whose `t_scale` converts `t` to arc length pass
+# `tolerance / t_scale`: an arc no longer than the tolerance stays within the tolerance of
+# its chord, so finer steps gain nothing. Without the floor, curvature that diverges (at the
+# cusp of an offset curve whose offset exceeds the radius of curvature) shrinks `dt` toward
+# zero and the loop never reaches the end.
 function discretization_grid(
     ddf,
     tolerance,
     bnds::Tuple{Float64, Float64}=(0.0, 1.0);
     t_scale=1.0,
-    rtol=nothing
+    rtol=nothing,
+    dt_min=0.0
 )
     bnds[1] == bnds[2] && return [bnds[1]]
     dt = 0.01 * bnds[2]
@@ -247,7 +261,7 @@ function discretization_grid(
         # Set dt based on distance from chord assuming constant curvature.
         # See the known limitation above for the curvature guard below.
         if cc >= 100 * 8 * eff_tol / (bnds[2]^2 * t_scale^2) # Update dt if curvature is not near zero
-            dt = uconvert(NoUnits, sqrt(8 * eff_tol / cc) / t_scale)
+            dt = max(dt_min, uconvert(NoUnits, sqrt(8 * eff_tol / cc) / t_scale))
         end
         if t + dt >= bnds[2]
             dt = bnds[2] - t
@@ -259,7 +273,10 @@ function discretization_grid(
             (!isnothing(rtol) && !iszero(cc_next)) ? max(tolerance, rtol / cc_next) :
             tolerance
         if (t_scale * dt)^2 * (cc_next - cc) / 24 > eff_tol_next
-            dt = uconvert(NoUnits, sqrt(8 * eff_tol_next / cc_next) / t_scale)
+            dt = min(
+                bnds[2] - t,
+                max(dt_min, uconvert(NoUnits, sqrt(8 * eff_tol_next / cc_next) / t_scale))
+            )
             cc_next = norm(ddf(t + dt))
         end
         cc = cc_next

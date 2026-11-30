@@ -225,7 +225,7 @@
     render!(sm, cs)
     @test length(SolidModels.gmsh.model.occ.getEntities(0)) < 20 # would be >100 points if discretized
 
-    # Compound segment/style
+    # Compound segment/style: the trace and taper are one surface, plus the two CPW gaps
     cs = CoordinateSystem("test", nm)
     pa = Path(0nm, 0nm)
     straight!(pa, 100μm, Paths.SimpleTrace(10.0μm))
@@ -266,13 +266,13 @@
     @test isempty(
         @test_logs (
             :info,
-            "get_boundary(sm, Physical Group test of dimension 2 with 4 entities): direction a is not all, X, Y, or Z, thus has no boundary."
+            "get_boundary(sm, Physical Group test of dimension 2 with 3 entities): direction a is not all, X, Y, or Z, thus has no boundary."
         ) SolidModels.get_boundary(sm["test", 2]; direction="a", position="min")
     )
     @test isempty(
         @test_logs (
             :info,
-            "get_boundary(sm, Physical Group test of dimension 2 with 4 entities): position no is not all, min, or max, thus has no boundary."
+            "get_boundary(sm, Physical Group test of dimension 2 with 3 entities): position no is not all, min, or max, thus has no boundary."
         ) SolidModels.get_boundary(sm["test", 2]; direction="X", position="no")
     )
 
@@ -798,8 +798,11 @@
             p[1].seg = Paths.offset(p[1].seg, 5μm)
             p
         end
-        @test length(pathtopolys(build_off(); atol=1nm)) >
-              length(pathtopolys(build_off(); atol=5μm))
+        # The approximation's pieces are one region, so count their curves
+        ncurves(e::CurvilinearPolygon) = length(e.curves)
+        ncurves(e::CurvilinearRegion) = length(e.exterior.curves)
+        @test sum(ncurves, pathtopolys(build_off(); atol=1nm)) >
+              sum(ncurves, pathtopolys(build_off(); atol=5μm))
     end
 
     # A 2π rotation should do nothing
@@ -1982,12 +1985,168 @@
     end
 end
 
+@testitem "GmshNative renders regions with holes" setup = [CommonTestSetup, QuietGmshSetup] begin
+    # gmsh's built-in kernel can't mesh a keyhole polygon, so a region's holes stay
+    # separate loops of its plane surface.
+    gmsh = SolidModels.gmsh
+    function mesh_area(tag)
+        _, _, enodes = gmsh.model.mesh.getElements(2, tag)
+        ntags, coords, _ = gmsh.model.mesh.getNodes(2, tag, true)
+        xy = Dict(t => (coords[3i - 2], coords[3i - 1]) for (i, t) in enumerate(ntags))
+        a = 0.0
+        for en in enodes, k = 1:3:length(en)
+            (x1, y1), (x2, y2), (x3, y3) = xy[en[k]], xy[en[k + 1]], xy[en[k + 2]]
+            a += abs((x2 - x1) * (y3 - y1) - (x3 - x1) * (y2 - y1)) / 2
+        end
+        return a
+    end
+    region = only(difference2d_curved(centered(Rectangle(20.0μm, 20.0μm)), Circle(5.0μm)))
+    @test length(region.holes) == 1
+    cs = CoordinateSystem("holes", nm)
+    place!(cs, region, SemanticMeta(:x))
+    sm = SolidModel("holes", SolidModels.GmshNative(); overwrite=true)
+    render!(sm, cs, zmap=(_) -> 0.0μm)
+    tag = only(SolidModels.entitytags(sm["x", 2]))
+    gmsh.option.setNumber("Mesh.MeshSizeMax", 1.0)
+    gmsh.model.mesh.generate(2)
+    @test mesh_area(tag) ≈ 400 - 25π rtol = 1e-3
+
+    # So do clipped polygons, styled or not
+    clipped = difference2d(
+        centered(Rectangle(20.0μm, 20.0μm)),
+        centered(Rectangle(10.0μm, 10.0μm))
+    )
+    for (name, ent) in [("clipped", clipped), ("rounded", Rounded(1.0μm)(clipped))]
+        local cs = CoordinateSystem(name, nm)
+        place!(cs, ent, SemanticMeta(:x))
+        local sm = SolidModel(name, SolidModels.GmshNative(); overwrite=true)
+        render!(sm, cs, zmap=(_) -> 0.0μm)
+        gmsh.model.mesh.generate(2)
+        # Rounding takes as much area at the outer corners as it adds at the inner ones
+        @test sum(mesh_area, SolidModels.entitytags(sm["x", 2])) ≈ 300 rtol = 1e-3
+    end
+
+    # Path nodes flatten the same way, e.g. the ring of a full turn
+    cs = CoordinateSystem("ring", nm)
+    pa = Path(Point(0.0μm, 0.0μm))
+    turn!(pa, 360°, 100.0μm, Paths.Trace(10.0μm))
+    place!(cs, pa, SemanticMeta(:x))
+    sm = SolidModel("ring", SolidModels.GmshNative(); overwrite=true)
+    render!(sm, cs, zmap=(_) -> 0.0μm)
+    gmsh.option.setNumber("Mesh.MeshSizeMax", 5.0)
+    gmsh.model.mesh.generate(2)
+    area = sum(mesh_area, SolidModels.entitytags(sm["x", 2]))
+    @test area ≈ 2π * 100 * 10 rtol = 1e-3
+end
+
+@testitem "Compound path nodes render one surface per side" setup =
+    [CommonTestSetup, QuietGmshSetup] begin
+    # A compound node lowers to the union of its pieces in a SolidModel as in a Cell
+    cs = CoordinateSystem("compound", nm)
+    pa = Path(Point(0.0μm, 0.0μm))
+    straight!(pa, 100.0μm, Paths.CPW(10.0μm, 6.0μm))
+    turn!(pa, 90°, 50.0μm)
+    straight!(pa, 100.0μm)
+    simplify!(pa)
+    place!(cs, pa, SemanticMeta(:gap))
+    sm = SolidModel("compound"; overwrite=true)
+    render!(sm, cs, zmap=(_) -> 0.0μm)
+    tags = SolidModels.entitytags(sm["gap", 2])
+    area = sum(SolidModels.gmsh.model.occ.getMass(2, t) for t in tags; init=0.0)
+    @test length(tags) == 2
+    @test area ≈ 2 * 6 * (200 + 50π / 2) rtol = 1e-6
+
+    # A CompoundStyle whose tag doesn't match the segment's follows its own grid
+    cs = CoordinateSystem("grid", nm)
+    pa = Path(Point(0.0μm, 0.0μm))
+    straight!(pa, 20.0μm, Paths.Trace(1.0μm))
+    straight!(pa, 30.0μm, Paths.Trace(2.0μm))
+    simplify!(pa)
+    grid_style = Paths.CompoundStyle(
+        Paths.Style[Paths.Trace(1.0μm), Paths.Trace(2.0μm)],
+        [0.0μm, 25.0μm, 50.0μm],
+        gensym()
+    )
+    setstyle!(pa[1], grid_style)
+    place!(cs, pa, SemanticMeta(:trace))
+    sm = SolidModel("grid"; overwrite=true)
+    render!(sm, cs, zmap=(_) -> 0.0μm)
+    tags = SolidModels.entitytags(sm["trace", 2])
+    area = sum(SolidModels.gmsh.model.occ.getMass(2, t) for t in tags; init=0.0)
+    @test area ≈ 25 * 1 + 25 * 2 rtol = 1e-6
+
+    function render_area(pa, name)
+        cs = CoordinateSystem(name, nm)
+        place!(cs, pa, SemanticMeta(:x))
+        sm = SolidModel(name; overwrite=true)
+        render!(sm, cs, zmap=(_) -> 0.0μm)
+        tags = SolidModels.entitytags(sm["x", 2])
+        return sum(SolidModels.gmsh.model.occ.getMass(2, t) for t in tags; init=0.0)
+    end
+    function cell_area(pa)
+        c = Cell("c", nm)
+        render!(c, pa, GDSMeta())
+        return sum(p -> ustrip(μm^2, DeviceLayout.Polygons.area(p)), c.elements)
+    end
+    # The union of overlapping pieces can have slivers whose points merge into a loop that
+    # bounds no area; the curve-preserving union drops it rather than passing OpenCASCADE an
+    # empty loop. These B-splines bend tighter than their styles, so each path overlaps
+    # itself; these test `union2d_curved` on such pieces directly.
+    function union_area(pa, name)
+        pieces = reduce(vcat, [vcat(pathtopolys(n)) for n in Paths.nodes(pa)])
+        regions = union2d_curved(pieces)
+        @test all(regions) do r
+            return all([r.exterior; r.holes]) do l
+                n = length(points(l))
+                return n >= 3 || (n == 2 && !isempty(l.curves))
+            end
+        end
+        cs = CoordinateSystem(name, nm)
+        place!.(cs, regions, SemanticMeta(:x))
+        sm = SolidModel(name; overwrite=true)
+        render!(sm, cs, zmap=(_) -> 0.0μm)
+        tags = SolidModels.entitytags(sm["x", 2])
+        occ = sum(SolidModels.gmsh.model.occ.getMass(2, t) for t in tags; init=0.0)
+        polys = reduce(vcat, vcat.(to_polygons.(regions)))
+        cell = sum(p -> ustrip(μm^2, DeviceLayout.Polygons.area(p)), polys; init=0.0)
+        return occ, cell
+    end
+    pa = Path(Point(0.0μm, 0.0μm))
+    turn!(pa, 75°, 21.5μm, Paths.Trace(4.0μm))
+    bspline!(pa, [Paths.p1(pa) + Point(-79.0μm, 35.0μm)], 15°; auto_speed=true)
+    occ, cell = union_area(pa, "sliver")
+    @test occ ≈ cell rtol = 1e-2
+    pa = Path(Point(0.0μm, 0.0μm))
+    straight!(pa, 31.0μm, Paths.CPW(3.0μm, 4.0μm))
+    bspline!(pa, [Paths.p1(pa) + Point(4.0μm, 9.0μm)], -15°; endpoints_speed=sqrt(97) * μm)
+    straight!(pa, 9.0μm)
+    occ, cell = union_area(pa, "point")
+    @test occ ≈ cell rtol = 1e-6
+
+    # Periodic styles lower to one region per side too
+    base = Path(Point(0.0μm, 0.0μm))
+    straight!(base, 5.0μm, Paths.CPW(10.0μm, 6.0μm))
+    straight!(base, 5.0μm, Paths.Trace(22.0μm))
+    pa = Path(Point(0.0μm, 0.0μm))
+    turn!(pa, 90°, 60.0μm, Paths.PeriodicStyle(base))
+    @test render_area(pa, "periodic") ≈ cell_area(pa) rtol = 1e-4
+
+    # Rounding a compound node rounds its corners, not the seams between its pieces
+    pa = Path(Point(0.0μm, 0.0μm))
+    straight!(pa, 20.0μm, Paths.Trace(10.0μm))
+    straight!(pa, 20.0μm, Paths.Trace(20.0μm))
+    straight!(pa, 20.0μm, Paths.Trace(10.0μm))
+    simplify!(pa)
+    rounded = styled(pa[1], Rounded(2.0μm))
+    @test render_area(rounded, "rounded") ≈ cell_area(rounded) rtol = 1e-4
+end
+
 @testitem "Full turns render in SolidModel (#252)" setup = [CommonTestSetup, QuietGmshSetup] begin
     # A 360° turn previously reached OpenCASCADE as a collapsed 2-point polygon and
-    # produced a silent zero-area surface; it now renders as two half-annulus surfaces.
+    # produced a silent zero-area surface; it now renders as one annulus surface per side.
     for (sty, nsurf, expected) in [
-        (Paths.Trace(10.0μm), 2, 2π * 100 * 10),
-        (Paths.CPW(10.0μm, 6.0μm), 4, 2 * 2π * 100 * 6)
+        (Paths.Trace(10.0μm), 1, 2π * 100 * 10),
+        (Paths.CPW(10.0μm, 6.0μm), 2, 2 * 2π * 100 * 6)
     ]
         cs = CoordinateSystem("ring", nm)
         pa = Path(Point(0.0μm, 0.0μm))
@@ -2744,6 +2903,8 @@ end
         d::typeof(1.0μm)
     end
     DeviceLayout.to_polygons(p::Polygon, s::Bias; kwargs...) = only(offset(p, s.d))
+    DeviceLayout.to_polygons(n::Paths.Node, s::Bias; kwargs...) =
+        offset(to_polygons(n; kwargs...), s.d)
 
     sm = SolidModel("styles_occ"; overwrite=true)
     smg = SolidModel("styles_native", GmshNative(); overwrite=true)
@@ -2771,6 +2932,88 @@ end
         coarse = to_polygons(c; atol=100nm)
         @test points(to_primitives(smg, ToTolerance(100nm)(c))) == points(coarse)
         @test to_primitives(sm, ToTolerance(100nm)(c)) === c # Native circle kept
+        creg = only(
+            difference2d_curved(
+                CurvilinearPolygon(Circle(10.0μm)),
+                CurvilinearPolygon(Circle(4.0μm))
+            )
+        )
+        @test to_primitives(sm, ToTolerance(100nm)(creg)) === creg
+    end
+
+    @testset "Styles without a `styled_loop` method apply as in a `Cell`" begin
+        # A bias on a region grows it and shrinks its hole. In a `StyleDict` on a clipped
+        # polygon it applies to each contour as a polygon, so the hole grows.
+        clipped = difference2d(
+            centered(Rectangle(20.0μm, 20.0μm)),
+            centered(Rectangle(10.0μm, 10.0μm))
+        )
+        creg = only(
+            difference2d_curved(
+                CurvilinearPolygon(Circle(10.0μm)),
+                CurvilinearPolygon(Circle(4.0μm))
+            )
+        )
+        area_of(p::Polygon) = Polygons.area(p)
+        area_of(reg::CurvilinearRegion) =
+            Polygons.area(to_polygons(reg.exterior)) -
+            sum(h -> Polygons.area(to_polygons(h)), reg.holes; init=0.0μm^2)
+        total_area(ents) = sum(area_of, vcat(ents); init=0.0μm^2)
+        # Curves are discretized, with a warning on OpenCascade
+        empty!(DeviceLayout.Curvilinear._curve_loss_warned)
+        for ent in (Bias(1μm)(creg), StyleDict(Bias(1μm))(creg))
+            @test_logs (:warn, r"discretizes their curves") to_primitives(sm, ent)
+            @test_logs to_primitives(smg, ent)
+        end
+        for (ent, a) in (
+            (Bias(1μm)(clipped), 22^2 - 8^2),
+            (StyleDict(Bias(1μm))(clipped), 22^2 - 12^2),
+            (StyleDict(ToTolerance(100nm))(clipped), 300),
+            (Bias(1μm)(creg), π * (11^2 - 3^2)),
+            (StyleDict(Bias(1μm))(creg), π * (11^2 - 3^2))
+        )
+            cell_area = total_area(to_polygons(ent))
+            @test cell_area ≈ a * μm^2 rtol = 1e-4 # The circles are discretized
+            for m in (sm, smg)
+                @test total_area(to_primitives(m, ent)) ≈ cell_area rtol = 1e-9
+            end
+        end
+        # Regions keep their holes as loops, which GmshNative needs
+        for m in (sm, smg),
+            ent in (StyleDict(Bias(1μm))(clipped), StyleDict(Bias(1μm))(creg))
+
+            @test length(only(vcat(to_primitives(m, ent))).holes) == 1
+        end
+        for ent in (Bias(1μm)(clipped), Bias(1μm)(creg))
+            @test length(only(vcat(to_primitives(smg, ent))).holes) == 1
+        end
+        # Styles per hole of a `CurvilinearRegion` apply only through `styled_loop`, as with
+        # `Rounded`; other styles throw, pointing to `ClippedPolygon`
+        per_hole = StyleDict(Plain())
+        per_hole[1, 1] = Bias(1μm)
+        @test_throws r"convert the entity to a `ClippedPolygon`" to_polygons(per_hole(creg))
+        @test_throws ArgumentError to_primitives(smg, per_hole(creg))
+    end
+
+    @testset "Styled path nodes keep their holes" begin
+        # A full turn's ring reaches the style as a keyhole polygon, which neither kernel
+        # can take, so the styled result is split into regions
+        pa = Path(Point(0.0μm, 0.0μm))
+        turn!(pa, 360°, 100.0μm, Paths.Trace(10.0μm))
+        ent = Bias(1μm)(pa[1])
+        area_of(p::Polygon) = Polygons.area(p)
+        area_of(reg::CurvilinearRegion) =
+            Polygons.area(to_polygons(reg.exterior)) -
+            sum(h -> Polygons.area(to_polygons(h)), reg.holes; init=0.0μm^2)
+        cell_area = sum(area_of, vcat(to_polygons(ent)))
+        @test cell_area ≈ 2π * 100 * 12 * μm^2 rtol = 1e-4
+        empty!(DeviceLayout.Curvilinear._curve_loss_warned)
+        occ = @test_logs (:warn, r"discretizes their curves") to_primitives(sm, ent)
+        for prims in (occ, to_primitives(smg, ent))
+            region = only(vcat(prims))
+            @test length(region.holes) == 1
+            @test area_of(region) ≈ cell_area rtol = 1e-9
+        end
     end
 
     @testset "Geometry-transparent styles keep native curves" begin
@@ -2790,7 +3033,7 @@ end
         cp = CurvilinearPolygon(points(r))
         @test length(to_primitives(sm, sd(cp)).exterior.curves) == 4
         native_reg = to_primitives(smg, sd(CurvilinearRegion(cp)))
-        @test Polygons.area(only(native_reg)) ≈ Polygons.area(native)
+        @test Polygons.area(native_reg) ≈ Polygons.area(native)
         # Other entities: a `Rectangle` keeps exact arcs and a circle stays an exact
         # ellipse on OpenCascade; on GmshNative they are rounded via `to_polygons`
         @test length(to_primitives(sm, sd(r)).exterior.curves) == 4

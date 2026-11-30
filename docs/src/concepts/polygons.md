@@ -156,8 +156,8 @@ myring(r_outer, r_inner) = RelativeRounded(0.5)(
 )
 ```
 
-(A ring can also be drawn as a `Path` with a full 360° turn, which renders as two
-half-annulus polygons.)
+(A ring can also be drawn as a `Path` with a full 360° turn, which renders as one
+ring with a hole: a keyhole polygon in a `Cell`, an annulus surface in a `SolidModel`.)
 
 #### Selecting line-arc corners
 

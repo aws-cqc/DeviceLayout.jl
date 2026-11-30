@@ -3,8 +3,8 @@
 These are property-based tests for DeviceLayout's 2D polygon operations: the boolean
 operations (`union2d`, `intersect2d`, `difference2d`, `xor2d`, `clip`, `clip_tiled`),
 `offset`, the keyhole cuts that `to_polygons` makes in polygons with holes, path `halo`s,
-and the coordinate handling around them (rigid transforms, units, and the conversion to
-Clipper's integer grid).
+the regions that path nodes lower to, and the coordinate handling around them (rigid
+transforms, units, and the conversion to Clipper's integer grid).
 
 Instead of checking fixed inputs against expected outputs, each test states a *law*
 that should hold for every input, such as "union is commutative" or "a point is in
@@ -73,8 +73,8 @@ units, an offset done in two steps), or with the input where an identity gives t
 answer (`A ∪ A = A`), or with each other (areas that must add up). They catch defects
 that depend on operand order, decomposition, coordinate type, position, or
 orientation. A defect that affects both sides alike passes them: an `xor2d` that
-returned the union would still be commutative. B1–B6, B9, B10, O1, O2, O4–O6, T1, T2,
-and D1 are algebraic laws.
+returned the union would still be commutative. B1–B6, B9, B10, O1, O2, O4–O6, P1, T1,
+T2, and D1 are algebraic laws.
 
 **Oracle laws** compare the kernel's output with the true answer, computed exactly from
 the operands without the kernel: point membership for the boolean operations (B7, B12),
@@ -85,8 +85,9 @@ bound on the halo is the kernel's miter `offset` of the footprint. Other laws co
 both operations.
 
 **Validity laws** check the structure of the output: contours that don't cross
-themselves, outer/hole winding, holes inside their parents (B8), and well-formed keyhole
-polygons (B11).
+themselves, outer/hole winding, holes inside their parents (B8, P3), well-formed keyhole
+polygons (B11), and one region per side of a path, none overlapping another and none with
+a loop that bounds no area (P2, P4, P5).
 
 Two more things set the strength of a verdict:
 
@@ -191,6 +192,9 @@ Clipper returns them.
 | `int_necked_polygon`, `int_cavity_polygon`     | Rectilinear dumbbells and cavities, whose offsets change topology: erosion splits a dumbbell at its neck, growth closes a cavity's mouth into a hole                                                                                                                          |
 | `int_holed_polygon`, `int_multi_holed_polygon` | `ClippedPolygon` trees built directly (not by clipping): one hole; or 2–6 holes in a grid of cells, some with islands, so that one hole's keyhole cut runs into another hole                                                                                                  |
 | `path_case`, `taper_case`                      | Paths of 1–3 straight or turning `Trace` or `CPW` segments, and straight tapers                                                                                                                                                                                               |
+| `compound_case`, `fullturn_case`               | Compound nodes of 1–3 straight or turning segments, simplified or under one style, and turns through ±360° or ±720°, in `Trace`, `CPW`, two-strand `Strands`, and `TaperTrace` styles, with turn radii beyond the style's extent                                              |
+| `winding_compound_case`                        | Compound nodes of 2–4 straight or turning segments of up to ±180°, which wind back close to themselves without overlapping, with `Trace` and `CPW` turns tighter than the style                                                                                               |
+| `bspline_compound_case`                        | Compound nodes of 2–3 straight, turning, or B-spline segments, at least one a B-spline, in `Trace` and `CPW` styles, that don't overlap themselves                                                                                                                            |
 | `rigid_transform`                              | Translations, quarter turns, and reflections; the float laws add arbitrary rotations                                                                                                                                                                                          |
 
 Angles, radii, and offsets are drawn as integers and scaled, rather than with
@@ -244,6 +248,24 @@ ends by about δ/(2L) (ledger L9).
 "O3 reproducer" pins two thin triangles whose erosion Clipper2 gets wrong, found by
 comparing Clipper1 with Clipper2.
 
+### Path lowering (`test_lowering.jl`)
+
+`pathtopolys` lowers a path node to the regions it renders, which `to_polygons`
+discretizes for a `Cell` and a `SolidModel` keeps as curves. The laws discretize to
+10 nm, as for halos. P1 compares two discretizations of the same curves, which the
+marching discretizer doesn't make identical when it walks a curve in opposite
+directions, and an exact certificate over the slivers between them takes tens of
+seconds. It erodes their xor instead, with the kernel's `xor2d` and round `offset`.
+
+| Law | Statement                                                                                                                                   | Inputs and comparison                                                                                                                   |
+|:--- |:------------------------------------------------------------------------------------------------------------------------------------------- |:--------------------------------------------------------------------------------------------------------------------------------------- |
+| P1  | A compound node renders the same region as its segments, and a turn through a multiple of 360° the same region as its quarters              | Compound nodes, winding compound nodes, B-spline compound nodes, and full turns: the xor of the two, eroded by 20 nm, is empty          |
+| P2  | A node lowers to one region per side of its style (one for a trace, two for a CPW, two per strand), a ring for a full turn                  | Compound nodes and full turns                                                                                                           |
+| P3  | Every loop of the lowering is simple, exteriors counterclockwise and holes clockwise inside their exterior                                  | Compound nodes and full turns: strictly simple. Winding compound nodes: weakly simple (L2)                                              |
+| P4  | No two regions of the lowering overlap                                                                                                      | Compound nodes, winding compound nodes, B-spline compound nodes, and full turns: the intersection of any two, eroded by 20 nm, is empty |
+| P5  | Every loop of the lowering bounds an area: three vertices, or two joined by a curve                                                         | Winding compound nodes and B-spline compound nodes                                                                                      |
+| P6  | Where a node's segments stitch into one loop per side without a union, the loops are strictly simple, don't overlap, and cover the segments | Compound nodes, winding compound nodes, and B-spline compound nodes: simple exactly, overlap and xor eroded by 20 nm                    |
+
 ### Transforms, units, and round trips (`test_transform.jl`)
 
 | Law | Statement                                                                                            | Inputs and comparison                                                                                                                                                        |
@@ -285,16 +307,23 @@ generative checks they affect are skipped through `KNOWN_BROKEN` in `lawslib.jl`
 | L13   | Halos with an inner offset are open at the path ends                                    | `halo`         | Broken (#8)                                      |
 | L14   | A cut next to another hole's cut can cross that hole without a warning                  | `interiorcuts` | Broken                                           |
 | L15   | After a warned cut, a later hole can fail to attach, and `to_polygons` throws           | `interiorcuts` | Accepted; B11 treats the error as the warning    |
+| L16   | A compound node lowers to one region per segment                                        | `pathtopolys`  | Fixed; regression test                           |
+| L17   | A full turn lowers to two half rings per side                                           | `pathtopolys`  | Fixed; regression test                           |
+| L18   | `xor2d` returns a contour along a hole that one operand covers twice                    | Clipper1       | Broken; P1 unions both operands first            |
+| L19   | The union of a node's pieces has loops with no points                                   | `pathtopolys`  | Fixed; regression test                           |
+| L20   | The union of a node's pieces has a hole of one point                                    | `pathtopolys`  | Fixed; regression test                           |
 
 ## What isn't covered
 
-**Operations.** Curves are not tested: `CurvilinearPolygon` discretization, the
-`*_curved` booleans, and curve recovery. Nor are `*_layerwise` operations, `render!`,
+**Operations.** Curves are tested only through path lowering (P1–P6), not
+`CurvilinearPolygon` discretization in general, the `*_curved` booleans, or curve
+recovery. Nor are `*_layerwise` operations, `render!`,
 GDS input and output, or solid models. Fill rules other than the default are tested
 only with union (`clip(ClipTypeUnion, ...)`). `offset` is tested only on closed
 polygons, not open paths, and there is no law about the miter limit, which `offset`
 doesn't document. Halos are tested only for `Trace`, `CPW`, and taper paths of
-straight and turning segments. Transforms are rigid only: no magnification. Unitful
+straight and turning segments, and path lowering with turns tighter than the style only
+for `Trace` and `CPW`. Transforms are rigid only: no magnification. Unitful
 coordinates appear only in T2 and D1. No law asserts when `to_polygons` should warn.
 
 **Input sizes.** Generated polygons have at most 15 vertices, apart from discretized
@@ -337,12 +366,12 @@ comparison, not a call into Clipper, so a kernel call that hangs hangs the test.
 
 ## Files
 
-| File                                                     | Contents                                                                                    |
-|:-------------------------------------------------------- |:------------------------------------------------------------------------------------------- |
-| `setup.jl`                                               | The `LawsSetup` test snippet, which includes `lawslib.jl`                                   |
-| `lawslib.jl`                                             | Budget and seed, `KNOWN_BROKEN`, exact predicates, comparisons, validity checks, generators |
-| `region_oracle.jl`                                       | The rational sweep, region certificates, containment, and O8's chord check                  |
-| `test_boolean.jl`, `test_offset.jl`, `test_transform.jl` | The laws                                                                                    |
-| `test_ledger.jl`                                         | Known failures                                                                              |
-| `test_fixtures.jl`, `test_oracle_regressions.jl`         | Tests of the predicates, generators, and comparisons                                        |
-| `explore.jl`                                             | Exploration runner, used by the weekly workflow                                             |
+| File                                                                         | Contents                                                                                    |
+|:---------------------------------------------------------------------------- |:------------------------------------------------------------------------------------------- |
+| `setup.jl`                                                                   | The `LawsSetup` test snippet, which includes `lawslib.jl`                                   |
+| `lawslib.jl`                                                                 | Budget and seed, `KNOWN_BROKEN`, exact predicates, comparisons, validity checks, generators |
+| `region_oracle.jl`                                                           | The rational sweep, region certificates, containment, and O8's chord check                  |
+| `test_boolean.jl`, `test_offset.jl`, `test_lowering.jl`, `test_transform.jl` | The laws                                                                                    |
+| `test_ledger.jl`                                                             | Known failures                                                                              |
+| `test_fixtures.jl`, `test_oracle_regressions.jl`                             | Tests of the predicates, generators, and comparisons                                        |
+| `explore.jl`                                                                 | Exploration runner, used by the weekly workflow                                             |
