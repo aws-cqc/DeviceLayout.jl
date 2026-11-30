@@ -965,18 +965,17 @@
         c = Cell("halo", nm)
         render!(c, hp)
         flatten!(c)
-        @test length(c.elements) == 5 # 3 rectangles + 1 double halo rectangle + one overlay + 0 terminations
-        # Overlays on the path's own (simplified) node get terminations at both ends, but
-        # overlays inside its compound style don't track their neighbors and get none
+        @test length(c.elements) == 6 # 3 rectangles + 1 double halo rectangle + one overlay + 1 termination
+        # Overlays at the ends of the path, including inside its compound style, get terminations
         hp = halo(path, 2μm)
         c = Cell("halo", nm)
         render!(c, hp)
         flatten!(c)
-        @test length(c.elements) == 19 # 4 rectangles + 11 traces + 4 terminations
+        @test length(c.elements) == 23 # 4 rectangles + 11 traces + 8 terminations
         @test count(c.element_metadata .== GDSMeta(0)) == 5 # original path + terminations
         @test count(c.element_metadata .== GDSMeta(1)) == 4 # rectangles
-        @test count(c.element_metadata .== GDSMeta(2)) == 4 # 3 overlays + halo overlay reference
-        @test count(c.element_metadata .== GDSMeta(3)) == 1 # 1 overlay
+        @test count(c.element_metadata .== GDSMeta(2)) == 7 # 3 overlays + halo overlay reference + terminations
+        @test count(c.element_metadata .== GDSMeta(3)) == 2 # 1 overlay + termination
         @test count(c.element_metadata .== GDSMeta(4)) == 5 # final overlay + terminations
     end
 

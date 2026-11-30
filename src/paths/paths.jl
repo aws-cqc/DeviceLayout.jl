@@ -1561,8 +1561,8 @@ end
 Return a `Path` forming the halo of `pa`, equivalent to offsetting the geometry by `outer_delta`, then subtracting the offset by `inner_delta` if it is not `nothing`.
 
 Extends the start and/or end by `outer_delta` when the halo has nonzero extent at the endpoints.
-The halos of overlays on the first and last segments are extended in the same way, with the
-overlays' metadata.
+The halos of overlays at the start and end, including those inside the compound style of a
+simplified segment, are extended in the same way, with the overlays' metadata.
 Each segment's style is the halo style of the original segment. `inner_delta` is not supported
 for paths with sharp corners (`corner!` with `Paths.SimpleTraceCorner`). If `pa` ends in a
 corner turning by more than 90°, the halo reaches `outer_delta * (tan(|α|/2) - 1)` past the
@@ -1605,10 +1605,22 @@ function halo(
 
     # If the halo has nonzero extent at the start, extend it before the start
     cap0 = halo_cap(pa[1], zero(outer_delta), outer_delta, inner_delta)
-    overlay_caps0 =
-        overlay_halo_caps(pa[1], zero(outer_delta), outer_delta, inner_delta, inclusion)
-    overlay_caps1 =
-        overlay_halo_caps(pa[end], pathlength(pa[end]), outer_delta, inner_delta, inclusion)
+    overlay_caps0 = overlay_halo_caps(
+        pa[1],
+        zero(outer_delta),
+        true,
+        outer_delta,
+        inner_delta,
+        inclusion
+    )
+    overlay_caps1 = overlay_halo_caps(
+        pa[end],
+        pathlength(pa[end]),
+        false,
+        outer_delta,
+        inner_delta,
+        inclusion
+    )
     p0 = (
         (exclude || isnothing(cap0)) && isempty(overlay_caps0) ? pa.p0 :
         pa.p0 - Point{T}(outer_delta * cos(pa.α0), outer_delta * sin(pa.α0))
@@ -1644,6 +1656,7 @@ function halo(
         straight!(halopath, zero(outer_delta), Paths.NoRender())
         attach!(halopath, sref(cs), zero(pa.p0[1]))
 
+        restore_generic_tapers!(pa, taper_inds)
         return halopath
     end
 
@@ -1707,23 +1720,75 @@ function halo_cap!(halopath::Path, cap, overlay_caps)
     return halopath
 end
 
-# Extensions of the halo past `node` at `t` (its start or end) for each overlay on `node`
-# whose metadata `inclusion` accepts, as `(length, style, metadata)`. Overlays render without
-# neighbors, so their halos get these extensions only from the path's halo.
+# Extensions of the halo past `node` at `t`, its start (`initial`) or end, for each overlay drawn
+# there whose metadata `inclusion` accepts, as `(length, style, metadata)`. Overlays render
+# without neighbors, so their halos get these extensions only from the path's halo.
 function overlay_halo_caps(
     node::Paths.Node{T},
     t,
+    initial,
     outer_delta,
     inner_delta,
     inclusion
 ) where {T}
     caps = Tuple{T, Style, DeviceLayout.Meta}[]
-    sty = without_attachments(node.sty)
+    _overlay_halo_caps!(
+        caps,
+        node.seg,
+        node.sty,
+        t,
+        initial,
+        outer_delta,
+        inner_delta,
+        inclusion
+    )
+    return caps
+end
+
+# Overlays can be nested in the base style or the overlays of an `OverlayStyle`, or in the
+# substyle of a compound style at `t`
+function _overlay_halo_caps!(
+    caps,
+    seg::Segment{T},
+    sty,
+    t,
+    initial,
+    outer_delta,
+    inner_delta,
+    inclusion
+) where {T}
+    sty = without_attachments(sty)
+    if sty isa AbstractCompoundStyle
+        substy, t_into = substyle_at(sty, t, initial)
+        # `seg` stays whole: `halo_cap` uses the segment only for corners, which aren't compound
+        return _overlay_halo_caps!(
+            caps,
+            seg,
+            substy,
+            t_into,
+            initial,
+            outer_delta,
+            inner_delta,
+            inclusion
+        )
+    end
     sty isa OverlayStyle || return caps
+    _overlay_halo_caps!(caps, seg, sty.s, t, initial, outer_delta, inner_delta, inclusion)
     for (oversty, meta) in zip(sty.overlay, sty.overlay_metadata)
-        inclusion(meta) || continue
-        cap = halo_cap(Node{T}(node.seg, oversty), t, outer_delta, inner_delta)
-        isnothing(cap) || push!(caps, (cap..., meta))
+        if inclusion(meta)
+            cap = halo_cap(Node{T}(seg, oversty), t, outer_delta, inner_delta)
+            isnothing(cap) || push!(caps, (cap..., meta))
+        end
+        _overlay_halo_caps!(
+            caps,
+            seg,
+            oversty,
+            t,
+            initial,
+            outer_delta,
+            inner_delta,
+            inclusion
+        )
     end
     return caps
 end

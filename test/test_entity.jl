@@ -469,11 +469,16 @@ end
     xor_area(a, b) =
         sum(abs.(DeviceLayout.Polygons.area.(to_polygons(xor2d(a, b)))); init=0.0μm^2)
 
-    for build in (cpw_path, corner_path), deltas in ((2μm,), (2μm, 1μm))
+    # Simplifying moves the overlays inside a compound style
+    for build in (cpw_path, corner_path),
+        finish! in (identity, simplify!),
+        deltas in ((2μm,), (2μm, 1μm))
+
         build === corner_path && length(deltas) == 2 && continue # rings unsupported
-        plain = halo_by_meta(build(), deltas...)[base_meta]
+        build === corner_path && finish! === simplify! && continue # corners can't be simplified
+        plain = halo_by_meta(finish!(build()), deltas...)[base_meta]
         @test !isempty(to_polygons(plain))
-        overlaid = halo_by_meta(overlay_copy!(build()), deltas...)
+        overlaid = halo_by_meta(finish!(overlay_copy!(build())), deltas...)
         # The overlay doesn't change the path's own halo.
         @test xor_area(overlaid[base_meta], plain) < 1e-3μm^2
         @test xor_area(overlaid[copy_meta], plain) < 1e-3μm^2
@@ -482,12 +487,15 @@ end
             (; only_layers=[copy_meta]),
             (; ignore_layers=[:base])
         )
-            filtered = halo_by_meta(overlay_copy!(build()), deltas...; kwargs...)
+            filtered = halo_by_meta(finish!(overlay_copy!(build())), deltas...; kwargs...)
             @test isempty(to_polygons(filtered[base_meta]))
             @test xor_area(filtered[copy_meta], plain) < 1e-3μm^2
         end
-        ignored =
-            halo_by_meta(overlay_copy!(build()), deltas...; ignore_layers=[:base_copy])
+        ignored = halo_by_meta(
+            finish!(overlay_copy!(build())),
+            deltas...;
+            ignore_layers=[:base_copy]
+        )
         @test xor_area(ignored[base_meta], plain) < 1e-3μm^2
         @test isempty(to_polygons(ignored[copy_meta]))
     end
@@ -502,6 +510,9 @@ end
     corner_index = findfirst(node -> segment(node) isa Paths.Corner, tapered.nodes)
     overlay!(tapered, Paths.SimpleTraceCorner(), copy_meta; i=corner_index)
     @test_throws ArgumentError halo(tapered, 4μm, 2μm)
+    @test style(tapered[2]) isa Paths.Taper
+    # Generic tapers are also restored when the path's own layer is excluded
+    halo(tapered, 4μm; only_layers=[:base_copy])
     @test style(tapered[2]) isa Paths.Taper
 
     # An overlay on a path that doesn't render gets the extensions of its own style.
