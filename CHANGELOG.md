@@ -14,26 +14,13 @@ The format of this changelog is based on
     (`Geometry.OCCParallel`). In fragment timings they used 2× to 12× the CPU without
     reducing wall time. To turn them back on, call
     `SolidModels.gmsh.option.setNumber("Geometry.OCCParallel", 1)` after creating the model.
-  - `gridpoints_in_polygon` and `autofill!` are faster. For polygons with many edges it
-    is up to 40 times faster on one thread (10 times on the DemoQPU17 ground-plane fill) and
-    allocates up to 600 times less memory. For large inputs, the result is computed on
-    several threads when Julia has more than one. The result is unchanged.
-  - `check!` runs every rule and reports every violation before failing, instead of stopping at
-    the first. Rules log each violation with `@error`, which goes to the console and to the
-    schematic's log file under the `check` stage, and `check!` then throws an `ErrorException`
-    pointing to the log. A rule that throws is reported the same way without stopping the other
-    rules. Previously, a failing rule threw an `AssertionError`, and a rule's own exception
-    propagated.
-    `rotations_valid` logs each misoriented component, with its rotation and the allowed
-    rotations, and returns `false` instead of throwing.
-  - The style of `p0_hook` and `p1_hook`, and so of `hooks(::Path)`, is the cross section drawn
-    at that end of the path. Virtual segments are skipped, attachments are dropped, and varying
-    styles give a constant style matching that end: for example, a `GeneralTrace` gives a
-    `SimpleTrace` with its width at that end, and a `PeriodicStyle` gives the substyle drawn at
-    that end, also inside a compound style from `simplify!`. Previously `p1_hook` used
-    `nextstyle(pa)`, which repeats a `GeneralTrace` or `PeriodicStyle`, and `p0_hook` used
-    `nextstyle` of the reversed first segment, which gave a reversed `GeneralTrace` or the whole
-    `CompoundStyle` of a simplified path, and did not skip virtual segments.
+  - `gridpoints_in_polygon` and `autofill!` are much faster and use much less memory. They
+    also now use several threads when Julia has more than one. The result is unchanged.
+  - `check!` no longer throws on the first rule violation it encounters. It logs all violations
+    instead.
+  - The styles of `Path` hooks are the cross sections at the ends of the path, rather than
+    `nextstyle` of the path or reversed first segment, which could be incorrect for some styles
+    including `GeneralTrace` and `PeriodicStyle`.
   - Once a route's path is built, `RouteComponent` hook styles are its end cross sections, so
     they account for styles that depend on the route's length. Calling `hooks` on a route added
     with `route!` that has not been planned logs a warning.
@@ -46,30 +33,10 @@ The format of this changelog is based on
 
 ### Added
 
-  - `render!` and `SolidModels.populate_size_fields!` warn about each keyword argument they
-    don't recognize, which they would otherwise ignore silently, once per session and once per
-    `Schematic` render. `OptionalStyle` flags are recognized automatically, and
-    `DeviceLayout.register_render_kwarg!` registers other custom rendering options.
   - `save_render` writes a PNG, SVG, PDF, or EPS image together with a versioned JSON
     manifest containing the exact viewport-to-canvas transform, selected output metadata,
     resolved colors, rendering options, and image SHA-256. Overloads for a `CoordinateSystem`
-    or `Schematic` and a `LayoutTarget` record per-call semantic-to-GDS mappings without
-    serializing the target's mutable mapping cache, and return the rendered `Cell` so it can
-    be saved as GDS without rendering again.
-  - Converting a B-spline path segment to polygons (for example, rendering it to a `Cell`)
-    warns when an edge on the inside of a bend is farther from the centerline than the
-    centerline's radius of curvature, as when half the trace plus the gap of a `Paths.CPW`
-    is larger than the tightest bend radius. Such an edge runs backward along the path, so
-    the polygon may fold or cross itself and operations like `union2d_curved` may not handle
-    it as expected. (#247)
-      + The warning is logged at each conversion, so `bounds` and `render!` on the same path
-        each warn, and rendering a schematic with `strict=:warn` throws.
-  - `render!(sm::SolidModel, sch::Schematic, target)` warns for each pair of the target's
-  `retained_physical_groups` of dimension 1, 2 or 3 that overlap, such as a port that was
-  not subtracted from the metal around it. With `strict=:warn`, this is an error. (#10)
-  - A retained group that another retained group contains, such as bridge metal that is
-    also part of a retained conductor group, warns too, so `strict=:warn` renders with
-    such a target now fail. Retain only one of the two.
+    or `Schematic` and a `LayoutTarget` record per-call semantic-to-GDS mappings.
   - `SchematicDrivenLayout.hook_styles_match`, a design rule for `check!` that verifies that
     wherever two `StyledHook`s are fused, including inside composite components, their cross
     sections match: the same path style (up to 1e-6 nm) and the same metadata, including overlay
@@ -84,37 +51,39 @@ The format of this changelog is based on
     metadata, and `RouteComponent` hooks use the route's.
   - Graph-level `terminate!` accepts a `metadata` keyword. Without it, the termination uses the
     hook's metadata rather than `UNDEF_META`.
+  - `render!` and `SolidModels.populate_size_fields!` warn about each keyword argument they
+    don't recognize, which they would otherwise ignore silently, once per session and once per
+    `Schematic` render. `OptionalStyle` flags are recognized automatically, and
+    `DeviceLayout.register_render_kwarg!` registers other custom rendering options.
+  - Converting a B-spline path segment to polygons warns when the extent of the style exceeds
+    the centerline's radius of curvature, creating an inverted edge. (#247)
+      + The warning is logged at each conversion, so `bounds` and `render!` on the same path
+        each warn, and rendering a schematic with `strict=:warn` throws.
+  - `render!(sm::SolidModel, sch::Schematic, target)` warns for each pair of the target's
+    `retained_physical_groups` of dimension 1, 2 or 3 that overlap (share fragments), such as
+    a port that was not subtracted from the metal around it.
+    With `strict=:warn`, this is an error. (#10)
 
 ### Fixed
 
   - `SolidModels.mesh_scale` and `SolidModels.mesh_grading_default` store an integer
     argument as a `Float64`. Previously, after `mesh_scale(1)` or `mesh_grading_default(1)`,
-    every later call to the same function threw a `TypeError`, including the call to
-    `mesh_scale()` in the mesh-size callback.
+    every later call to the same function threw a `TypeError`.
   - `SolidModelsExperimental` locators wrapped in a style, for example by `only_simulated!`
     or `not_simulated!`, resolve like plain locators instead of throwing an `ArgumentError`.
     Styles, including `OptionalStyle`s, don't affect selection; the `select_*` keywords of
     `render!` turn it off.
-  - Graphics export now clips viewport content to the top-left content rectangle when explicit
-    canvas dimensions have a different aspect ratio from the viewport, preventing geometry from
-    painting into the unused canvas area.
-  - Converting a curve with a cusp to polygons could run without end and exhaust memory, as for
-    an edge of a path's style on a B-spline segment that is farther from the centerline than
-    the radius of curvature on the inside of a bend. Discretization now stops refining at the
-    tolerance.
+  - Converting a curve with a cusp to polygons could run without end and exhaust memory.
+    Discretization now stops refining at the tolerance.
   - `hooks` of a `@composite_variant` no longer errors when the base component has a
     vector-valued hook.
   - `@composite_variant` resolves its `new_defaults` and `map_meta` in the module that calls
     it, as `@variant` does, so they can use names that `SchematicDrivenLayout` doesn't define.
   - A failing `check!` leaves the schematic unchecked even if an earlier `check!` passed.
-  - `map_metadata!` of a path maps overlay metadata on segments that also have attachments,
-    so `@variant` with `map_meta` maps it too. It gives each segment a new style instead of
-    changing the overlay style in place, so a style that a segment shares with other segments
-    or with a component parameter is mapped once for each segment and leaves the parameter
-    unchanged.
-  - `copy` of a `Paths.SimpleTrace` keeps the type of its width. Previously it converted an
-    integer width to floating point, so on Julia 1.10 `deepcopy` of a path with such a style
-    threw a `TypeError`, as did `Paths.PeriodicStyle(pa)`, which copies `pa`.
+  - `map_metadata!` of a path maps overlay metadata on segments that also have attachments;
+    `@variant` with `map_meta` maps it too. It gives each segment a new style instead of
+    changing the overlay style in place.
+  - `copy` of a `Paths.SimpleTrace` keeps the type of its width.
 
 ## 1.22.0 (2026-11-16)
 
