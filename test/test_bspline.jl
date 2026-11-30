@@ -325,6 +325,8 @@ end
     @test_logs match_mode = :any (:warn, r"runs backward") render!(c, pa, GDSMeta())
     @test length(c.elements) == 4
     @test all(p -> length(points(p)) < 1000, c.elements)
+    simplify!(pa)
+    @test length(pathtopolys(pa[1])) == 2
 
     # A cusp at the end of the curve: the floored step stops at the end
     pa = Path(Point(0.0μm, 0.0μm))
@@ -347,6 +349,8 @@ end
     @test_logs match_mode = :any (:warn, r"runs backward") render!(c, pa, GDSMeta())
     @test length(c.elements) == 4
     @test all(p -> length(points(p)) < 1000, c.elements)
+    simplify!(pa)
+    @test length(pathtopolys(pa[1])) == 2
 end
 
 @testitem "BSpline approximation" setup = [CommonTestSetup] begin
@@ -725,4 +729,19 @@ end
     @test p1(pu) ≈ Point(100.0, 100.0)
     @test Paths.Interpolations.gradient(pu[1].seg.r, 0.0)[1] ≈
           Point(4 * 100 * tan(π / 8), 0.0) rtol = 1e-9
+end
+
+@testitem "discretize_curve with a second derivative in t" setup = [CommonTestSetup] begin
+    # The generic method's `ddf` is a second derivative in `t`, not a curvature, so it gets
+    # no step floor
+    R = 1000.0
+    for (scale, tol) in ((1.0, 0.001), (1.0μm, 1.0nm))
+        f(t) = R * scale * Point(cos(2π * t), sin(2π * t))
+        ddf(t) = -(2π)^2 * f(t)
+        pts = DeviceLayout.discretize_curve(f, ddf, tol)
+        sagitta =
+            maximum(R * scale - norm((pts[i] + pts[i + 1]) / 2) for i = 1:(length(pts) - 1))
+        @test sagitta <= 1.01 * tol
+        @test pts[1] ≈ pts[end]
+    end
 end

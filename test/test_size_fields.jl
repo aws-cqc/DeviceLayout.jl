@@ -55,6 +55,17 @@
     @test isempty(collected)
     @test isempty(seen)
 
+    # A full turn's ring has two vertices per loop, joined by arcs, and its perimeter is
+    # sampled like any other
+    SolidModels.clear_mesh_control_points!()
+    pa = Path(Point(0.0μm, 0.0μm))
+    turn!(pa, 360°, 100.0μm, Paths.Trace(10.0μm))
+    ring = only(pathtopolys(pa[1]))
+    @test length(points(ring.exterior)) == 2
+    SolidModels._collect_mesh_control_points!([ring], 2.0, 1.0, 0.0)
+    nsamples = sum(length, values(SolidModels.mesh_control_points()); init=0)
+    @test nsamples ≈ 2π * (105 + 95) / 2 rtol = 0.05
+
     circle_cs = CoordinateSystem("circle_size_fields", nm)
     render!(circle_cs, Circle(Point(3μm, 4μm), 2μm), SemanticMeta(:circle))
     render!(circle_cs, Circle(Point(3μm, 4μm), 2μm), SemanticMeta(:circle_copy))

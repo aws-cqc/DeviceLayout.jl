@@ -17,6 +17,12 @@ The format of this changelog is based on
     - Short routes no longer get the hairpins and detours the fixed speed produced, and long routes no longer bend tightly at their ends
     - Under the default, a `bspline!` whose first or last span has zero length throws; remove the repeated point
     - `BSplineRouting()` now works with unitless coordinates
+  - A path node that lowers in pieces renders as the union of its pieces, one region per side of its style (#293). This covers compound nodes (from `simplify`, or a `CompoundSegment` with one style), nodes with a `PeriodicStyle` or `CompoundStyle`, and turns through a multiple of 360° (#252). The rendered region is unchanged, but:
+      + **A `Cell` gets fewer polygons, in a different order**: one per region, with a keyhole cut for a region with holes, such as the ring of a full turn. As for any polygon, a region of more than 8190 points is cut into several. A `SolidModel` gets one surface per region.
+      + **`pathtopolys` returns `CurvilinearRegion`s for these nodes**, not `Polygon`s or `CurvilinearPolygon`s.
+      + **A path that overlaps or touches itself isn't supported**, such as one that crosses itself, one whose rows touch, or a CPW on a B-spline that bends tighter than its extent. Its regions can cross or touch themselves, where the pieces used to overlap or touch.
+      + `Rounded` on a path node rounds each region of its lowering without a union first.
+      + Nodes in other styles than `Trace` and `CPW` of constant or tapered width, turns no wider than their style, nodes with a step in width so large that a side's pieces don't meet, and nodes that close a ring, such as full turns, are unioned. They take longer to render, and so does their `bounds`, and curves that the union cuts, where a turn's laps coincide, become polylines within 1 nm of the curve, whatever the `atol`.
 
 ### Changed
 
@@ -37,6 +43,25 @@ The format of this changelog is based on
   - `zero(::Segment)` and `zero(::Type{Segment{T}})` (deprecated in favor of `zero(eltype(seg))` or `zero(T)`)
   - Keyword synonyms in `sref`, `aref`, `StructureReference`, `ArrayReference`, `addref!`, and `addarr!` (deprecated in favor of `xrefl`, `mag`, `rot`, `dc`, `dr`, `nc`, and `nr`). Unsupported keywords now throw a `MethodError` instead of being silently ignored
   - The no-op `detect_non_boundary_contacts` and `non_boundary_contact_tol` keywords of `SolidModels.connected_components` and `SolidModels.check_port_connectivity` (deprecated in 1.21.0); non-boundary contacts through embedded curves are always detected
+
+### Fixed
+
+  - `SolidModel` rendering of a compound node whose `CompoundStyle` doesn't match its
+    segments, as after `setstyle!` with a new `CompoundStyle`, follows the style's grid as
+    `Cell` rendering does. It paired styles with segments in order.
+  - `Rounded` on a compound node in an OpenCASCADE `SolidModel` rounds the node's corners,
+    not the seams between its segments, as in a `Cell`.
+  - `SolidModel`s with the `GmshNative` kernel mesh regions with holes:
+    `CurvilinearRegion`s and `ClippedPolygon`s, styled or not. These were flattened to
+    keyhole polygons, which gmsh's built-in kernel meshes to nothing.
+  - A `ClippedPolygon` or `CurvilinearRegion` styled with `ToTolerance` or a user's style,
+    directly or in a `StyleDict`, renders to a `SolidModel` as it does to a `Cell`. Most of
+    these threw a `MethodError`.
+  - In a `Cell`, a `StyleDict` style that reverses a contour of a `ClippedPolygon`, as a
+    bias implemented with `offset` does to a hole, keeps the contour's winding. The hole
+    was rendered as a malformed keyhole.
+  - The curve-preserving booleans, such as `union2d_curved`, drop contours so small that
+    their points merge into a loop that bounds no area. OpenCASCADE couldn't render them.
 
 ## Unreleased
 

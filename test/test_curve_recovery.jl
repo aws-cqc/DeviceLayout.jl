@@ -87,6 +87,19 @@ end
     @test count(t -> t[1] == :clipped, report) == 0
 end
 
+@testitem "Curve recovery — dropped contours aren't counted" setup = [CommonTestSetup] begin
+    using DeviceLayout: Point, Polygon, Circle, union2d_curved
+    # Clipper keeps the sliver as a contour ahead of the circle's. It bounds no area and is
+    # dropped, so the circle's arcs are on the first output contour
+    o = Point(-20.0, 10.0)
+    sliver = Polygon([o, o + Point(1e-6, 0.0), o + Point(0.0, 1e-6)])
+    report = Tuple[]
+    out = union2d_curved([sliver, Circle(5.0)]; report=report)
+    @test length(out) == 1
+    @test length(report) == 4
+    @test all(t -> t[1] == :recovered && t[3] == 1, report)
+end
+
 @testitem "Curve recovery — substitute_curves recovers two arcs in order" setup =
     [CommonTestSetup] begin
     using DeviceLayout:
@@ -682,10 +695,11 @@ end
     # Works for Straight
     pa1 = Path()
     straight!(pa1, 2μm, Paths.CPW(2μm, 2μm))
-    @test sum(Polygons.area.(only.(to_polygons.(to_curvilinear(pa1[1], Rounded(1μm)))))) ≈
+    # Each side of the CPW is rounded on its own, as `pathtopolys` returns it
+    @test sum(Polygons.area.(to_polygons.(to_curvilinear(pa1[1], Rounded(1μm))))) ≈
           2 * pi * (1μm)^2 atol = (2 * 2pi * 1μm * 1nm)
     opt_rnd = OptionalStyle(Rounded(1μm), :test)
-    @test sum(Polygons.area.(only.(to_polygons.(to_curvilinear(pa1[1], opt_rnd))))) ≈
+    @test sum(Polygons.area.(to_polygons.(to_curvilinear(pa1[1], opt_rnd)))) ≈
           2 * pi * (1μm)^2 atol = (2 * 2pi * 1μm * 1nm)
 
     # No effect on BSplines or variable width Turn

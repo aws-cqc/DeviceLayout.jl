@@ -220,7 +220,7 @@
         attach!(pa, cref, range(0μm, stop=pathlength(pa), length=3), location=:left)
         render!(c, pa)
 
-        @test length(c.elements) == 3
+        @test length(c.elements) == 1 # One trace for the whole compound node
         @test length(c.refs) == 3
         empty!(c.elements)
         empty!(c.element_metadata)
