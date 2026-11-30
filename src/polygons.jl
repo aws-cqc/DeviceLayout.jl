@@ -1738,9 +1738,8 @@ function _single_contour_style(s::StyleDict)
     others = sort!([k for k in keys(s.styles) if k != [1]])
     isempty(others) || throw(
         ArgumentError(
-            "this `StyleDict` has styles at $(join(others, ", ")), but only a " *
-            "`ClippedPolygon` or `CurvilinearRegion` has contours to index. Other entities " *
-            "are styled as a single contour, `[1]`. To style contours separately, convert " *
+            "this `StyleDict` has styles at $(join(others, ", ")), but here it styles its " *
+            "entity as a single contour, `[1]`. To style contours separately, convert " *
             "the entity to a `ClippedPolygon` first, for example with `union2d`."
         )
     )
@@ -1754,7 +1753,14 @@ to_polygons(p::Polygon, s::StyleDict; kwargs...) =
 function to_polygons(p::ClippedPolygon, s::StyleDict; kwargs...)
     p = deepcopy(p) # deepcopy so as not to modify
     function stylenode!(n::Clipper.PolyNode)
-        n.contour = points.(to_polygons(Polygon(n.contour), s[n]))
+        styled = points.(to_polygons(Polygon(n.contour), s[n]))
+        # A style can reverse a lone polygon, as `offset` does to a hole. Keep the contour's
+        # winding, so that a hole stays a hole.
+        if !isempty(styled) &&
+           orientation(Polygon(styled)) == -orientation(Polygon(n.contour))
+            reverse!(styled)
+        end
+        n.contour = styled
         return stylenode!.(n.children)
     end
     stylenode!.(p.tree.children)

@@ -513,3 +513,53 @@ end
         auto_speed=true
     )
 end
+
+@testitem "Discretizing an offset B-spline through a cusp" setup = [CommonTestSetup] begin
+    # The CPW's outer edges are offset by more than the B-splines' radius of curvature
+    # where they bend, so their offset curves have cusps, at which the offset curvature
+    # diverges
+    pa = Path(Point(0.0μm, 0.0μm))
+    sty = Paths.CPW(8μm, 5μm)
+    bspline!(pa, [Point(0.0μm, -18.0μm)], -90°, sty; endpoints_speed=18μm)
+    bspline!(pa, [Point(16.0μm, -4.0μm)], 105°, sty; endpoints_speed=sqrt(452) * μm)
+    c = Cell("cusp", nm)
+    render!(c, pa, GDSMeta())
+    @test length(c.elements) == 4
+    @test all(p -> length(points(p)) < 1000, c.elements)
+    simplify!(pa)
+    @test length(pathtopolys(pa[1])) == 2
+
+    # A cusp near the end of the curve: the step floor stops at the end
+    pa = Path(Point(0.0μm, 0.0μm))
+    bspline!(
+        pa,
+        [Point(0.0μm, 35.0μm)],
+        150°,
+        Paths.CPW(6.0μm, 4.0μm);
+        endpoints_speed=35.0μm
+    )
+    c = Cell("endcusp", nm)
+    render!(c, pa, GDSMeta())
+    @test length(c.elements) == 2
+    pa = Path(Point(0.0, 0.0))
+    sty = Paths.CPW(6.0, 4.0)
+    bspline!(pa, [Point(0.0, 35.0)], 150°, sty; endpoints_speed=35.0)
+    straight!(pa, 10.0, sty)
+    simplify!(pa)
+    @test length(pathtopolys(pa[1])) == 2
+end
+
+@testitem "discretize_curve with a second derivative in t" setup = [CommonTestSetup] begin
+    # The generic method's `ddf` is a second derivative in `t`, not a curvature, so it gets
+    # no step floor
+    R = 1000.0
+    for (scale, tol) in ((1.0, 0.001), (1.0μm, 1.0nm))
+        f(t) = R * scale * Point(cos(2π * t), sin(2π * t))
+        ddf(t) = -(2π)^2 * f(t)
+        pts = DeviceLayout.discretize_curve(f, ddf, tol)
+        sagitta =
+            maximum(R * scale - norm((pts[i] + pts[i + 1]) / 2) for i = 1:(length(pts) - 1))
+        @test sagitta <= 1.01 * tol
+        @test pts[1] ≈ pts[end]
+    end
+end

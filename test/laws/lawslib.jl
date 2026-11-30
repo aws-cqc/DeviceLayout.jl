@@ -1229,3 +1229,254 @@ function inner_halo_is_difference(pa, δ, δi)
     end
     return true
 end
+
+# Path lowering (test_lowering.jl). A style from each family that `pathtopolys` lowers
+# differently, with the number of sides it renders (separate regions across the path)
+# and its extent, the farthest any of its edges lies from the centerline.
+const LOWERING_FAMILIES = (:trace, :cpw, :strands, :taper)
+function lowering_style(family, w, gap)
+    w, gap = Float64(w), Float64(gap)
+    family === :trace && return Paths.Trace(w), 1, w / 2
+    family === :cpw && return Paths.CPW(w, gap), 2, w / 2 + gap
+    family === :strands && return Paths.Strands(gap, w, gap, 2), 4, 2gap + 2w
+    return Paths.TaperTrace(w, w + gap), 1, (w + gap) / 2
+end
+# A compound node of one to three straight or turning segments, either from `simplify`
+# (one style per segment) or with one style over the whole compound. As in `path_case`,
+# the tangent stays within 90° of the start direction and turn radii exceed the style's
+# extent, so the path never overlaps itself and no inner edge collapses to a turn's
+# center. A taper style per segment jumps back to its initial width at each junction.
+# Returned with the pieces the node must cover: each segment with its own style, or
+# with the compound's style pinned to the segment's span.
+compound_case = @composed function _compound_case(
+    nseg=Data.Integers(1, 3),
+    turn=Data.Vectors(Data.Integers(-6, 6); min_size=3, max_size=3),
+    len=Data.Vectors(Data.Integers(1, 20); min_size=3, max_size=3),
+    slack=Data.Vectors(Data.Integers(1, 20); min_size=3, max_size=3),
+    family=Data.SampledFrom(LOWERING_FAMILIES),
+    w=Data.Integers(1, 10),
+    gap=Data.Integers(1, 5),
+    pinned=Data.Booleans()
+)
+    all(k -> abs(sum(turn[1:k])) <= 6, 1:nseg) || reject!()
+    _, nsides, extent = lowering_style(family, w, gap)
+    pa = Path(Point(0.0, 0.0))
+    for i = 1:nseg
+        # A fresh style per segment: tapers take their length from the segment.
+        sty = first(lowering_style(family, w, gap))
+        if turn[i] == 0
+            straight!(pa, Float64(len[i]), sty)
+        else
+            turn!(pa, turn[i] * π / 12, extent + slack[i], sty)
+        end
+    end
+    pieces = collect(Paths.nodes(pa))
+    simplify!(pa)
+    node = pa[1]
+    if pinned
+        setstyle!(node, first(lowering_style(family, w, gap)))
+        stops = cumsum(pathlength.(node.seg.segments))
+        starts = [0.0; stops[1:(end - 1)]]
+        pieces = [
+            Paths.Node(s, Paths.pin(node.sty; start=a, stop=b)) for
+            (s, a, b) in zip(node.seg.segments, starts, stops)
+        ]
+    end
+    return (; node, pieces, nsides, nholes=0)
+end
+# A path overlaps itself where two of its pieces that don't meet end to end come within
+# twice the discretization tolerance, where two that do overlap at all, or where a piece's
+# outline crosses itself or turns inside out. Consecutive pieces share their end exactly,
+# so even a sliver between them is an edge that folds back, as where a B-spline bends
+# tighter than its style's extent. That is the user's error, which path lowering doesn't
+# handle, so the generators below reject it.
+function overlaps_itself(pieces)
+    polys = [vcat(to_polygons(n; atol=HALO_ATOL)) for n in pieces]
+    all(valid_polygon, Iterators.flatten(polys)) || return true
+    regions = union2d.(polys)
+    for i in eachindex(regions), j = (i + 1):length(regions)
+        if j == i + 1
+            x = to_polygons(intersect2d(regions[i], regions[j]))
+            sum(Polygons.area, x; init=0.0) > 1e-6 * HALO_ATOL^2 && return true
+        else
+            grown = offset(to_polygons(regions[i]), 2 * HALO_ATOL; j=Clipper.JoinTypeRound)
+            isempty(to_polygons(intersect2d(grown, regions[j]))) || return true
+        end
+    end
+    return false
+end
+# A compound node of two to four straight or turning segments of up to ±180° each, so the
+# path can wind back close to itself, without overlapping itself. `Trace` and `CPW` turns
+# can be tighter than the style's extent, so that an inner edge collapses to the turn's
+# center; the other styles don't clip their inner edges, so their turns stay wider.
+# Returned with its segments as pieces.
+winding_compound_case = @composed function _winding_compound_case(
+    nseg=Data.Integers(2, 4),
+    turn=Data.Vectors(Data.Integers(-12, 12); min_size=4, max_size=4),
+    len=Data.Vectors(Data.Integers(1, 20); min_size=4, max_size=4),
+    radius=Data.Vectors(Data.Integers(1, 40); min_size=4, max_size=4),
+    family=Data.SampledFrom(LOWERING_FAMILIES),
+    w=Data.Integers(1, 10),
+    gap=Data.Integers(1, 5)
+)
+    _, nsides, extent = lowering_style(family, w, gap)
+    clips = family in (:trace, :cpw)
+    pa = Path(Point(0.0, 0.0))
+    for i = 1:nseg
+        sty = first(lowering_style(family, w, gap))
+        if turn[i] == 0
+            straight!(pa, Float64(len[i]), sty)
+        else
+            r = clips ? radius[i] / 4 : extent + radius[i] / 4
+            turn!(pa, turn[i] * π / 12, r, sty)
+        end
+    end
+    pieces = collect(Paths.nodes(pa))
+    overlaps_itself(pieces) && reject!()
+    simplify!(pa)
+    return (; node=pa[1], pieces, nsides, nholes=0)
+end
+# A compound node of two or three segments, at least one of them a B-spline whose speeds,
+# like those of `auto_speed`, follow its chord. Its curvature can then come close to the
+# style's extent, and an offset edge close to another piece, without overlapping it.
+# `Trace` and `CPW` only, as for tight turns. Returned with its segments as pieces.
+bspline_compound_case = @composed function _bspline_compound_case(
+    nseg=Data.Integers(2, 3),
+    kind=Data.Vectors(
+        Data.SampledFrom((:straight, :turn, :bspline));
+        min_size=3,
+        max_size=3
+    ),
+    turn=Data.Vectors(Data.Integers(-12, 12); min_size=3, max_size=3),
+    len=Data.Vectors(Data.Integers(1, 40); min_size=3, max_size=3),
+    dx=Data.Vectors(Data.Integers(-40, 40); min_size=3, max_size=3),
+    dy=Data.Vectors(Data.Integers(-40, 40); min_size=3, max_size=3),
+    family=Data.SampledFrom((:trace, :cpw)),
+    w=Data.Integers(1, 10),
+    gap=Data.Integers(1, 5)
+)
+    :bspline in kind[1:nseg] || reject!()
+    _, nsides, extent = lowering_style(family, w, gap)
+    pa = Path(Point(0.0, 0.0))
+    for i = 1:nseg
+        sty = first(lowering_style(family, w, gap))
+        if kind[i] === :straight
+            straight!(pa, Float64(len[i]), sty)
+        elseif kind[i] === :turn
+            turn!(pa, turn[i] * π / 12, extent + len[i] / 4, sty)
+        else
+            d = Point(Float64(dx[i]), Float64(dy[i]))
+            iszero(d) && reject!()
+            bspline!(pa, [Paths.p1(pa) + d], turn[i] * π / 12, sty; endpoints_speed=norm(d))
+        end
+    end
+    pieces = collect(Paths.nodes(pa))
+    overlaps_itself(pieces) && reject!()
+    simplify!(pa)
+    return (; node=pa[1], pieces, nsides, nholes=0)
+end
+# A single turn through ±360° or ±720° with radius beyond the style's extent, so every
+# side is a ring with one hole. Returned with the pieces it must cover: its quarters,
+# none of which is a full turn.
+fullturn_case = @composed function _fullturn_case(
+    nturns=Data.SampledFrom([-2, -1, 1, 2]),
+    slack=Data.Integers(1, 20),
+    family=Data.SampledFrom(LOWERING_FAMILIES),
+    w=Data.Integers(1, 10),
+    gap=Data.Integers(1, 5)
+)
+    sty, nsides, extent = lowering_style(family, w, gap)
+    pa = Path(Point(0.0, 0.0))
+    turn!(pa, nturns * 2π, extent + slack, sty)
+    node = pa[1]
+    pieces = collect(split(node, pathlength(node.seg) .* [0.25, 0.5, 0.75]))
+    return (; node, pieces, nsides, nholes=1)
+end
+# A node's lowering as regions, each an exterior loop with its holes, discretized at
+# `HALO_ATOL`.
+lowered_loop(e::Polygon) = e
+lowered_loop(e::CurvilinearPolygon) = to_polygons(e; atol=HALO_ATOL)
+lowered_region(e::Union{Polygon, CurvilinearPolygon}) =
+    (exterior=lowered_loop(e), holes=Polygon{Float64}[])
+lowered_region(e::CurvilinearRegion) = (
+    exterior=lowered_loop(e.exterior),
+    holes=Polygon{Float64}[lowered_loop(h) for h in e.holes]
+)
+lowered_regions(n::Paths.Node) = lowered_region.(vcat(pathtopolys(n)))
+# Every loop of the lowering bounds an area: it has three vertices, or two joined by a
+# curve. A loop with fewer renders nothing in a `Cell`, but OpenCASCADE can't make a wire
+# from it, and the `Cell` sink can't cut a hole of it into its exterior.
+loop_bounds_area(l::Polygon) = length(points(l)) >= 3
+loop_bounds_area(l::CurvilinearPolygon) =
+    length(points(l)) >= 3 || (length(points(l)) == 2 && !isempty(l.curves))
+function lowering_loops_bound_area(node)
+    for e in vcat(pathtopolys(node))
+        loops = e isa CurvilinearRegion ? [e.exterior; e.holes] : [e]
+        all(loop_bounds_area, loops) || return false
+    end
+    return true
+end
+# The lowering covers what its pieces cover, both through the `Cell` sink, `to_polygons`:
+# every point in exactly one of them lies within 2 `HALO_ATOL` of their boundaries, so
+# eroding their xor by that much leaves nothing. The two discretize the same curves, but
+# not always in the same direction, which the marching discretizer doesn't do
+# identically. Their boundaries then never cancel, and an exact certificate over the
+# slivers between two discretizations of a ring takes tens of seconds, so this uses the
+# kernel's `xor2d` and round `offset` (laws B and O) instead. Each side is unioned first:
+# the pieces of a turn through 720° coincide in pairs, and `xor2d` with such an operand
+# can return a spurious contour along the ring's hole.
+function lowering_covers_pieces(node, pieces)
+    lowered = union2d(vcat(to_polygons(node; atol=HALO_ATOL)))
+    x = xor2d(lowered, path_region(pieces))
+    return isempty(offset(x, -2 * HALO_ATOL; j=Clipper.JoinTypeRound))
+end
+# One region per side, each with the expected number of holes.
+lowering_has_regions(node, nsides, nholes) =
+    (regions = lowered_regions(node); length(regions) == nsides) &&
+    all(r -> length(r.holes) == nholes, regions)
+# Every loop of the lowering is simple, exteriors counterclockwise and holes clockwise
+# inside their exterior. `weak` allows a loop to touch itself, as union output can (ledger
+# L2).
+function valid_lowering(node; weak=false)
+    for (; exterior, holes) in lowered_regions(node)
+        g = togrid(exterior)
+        (is_simple_exact(g; weak) && signed_area2_exact(g) > 0) || return false
+        for h in holes
+            gh = togrid(h)
+            (is_simple_exact(gh; weak) && signed_area2_exact(gh) < 0) || return false
+            contour_contained(gh, g) || return false
+        end
+    end
+    return true
+end
+# No two regions of the lowering overlap: eroding the intersection of any two by 2
+# `HALO_ATOL` leaves nothing. Each region is its exterior and holes in one `union2d`, which
+# subtracts the clockwise holes.
+function disjoint_lowering(node)
+    R = [union2d([r.exterior; r.holes]) for r in lowered_regions(node)]
+    for i in eachindex(R), j = (i + 1):length(R)
+        x = intersect2d(R[i], R[j])
+        isempty(offset(x, -2 * HALO_ATOL; j=Clipper.JoinTypeRound)) || return false
+    end
+    return true
+end
+# Where the segments of a node stitch into one loop per side without a union, the loops
+# are strictly simple, don't overlap, and cover what the segments cover, as the union of
+# the pieces would.
+function stitched_lowering_is_union(pieces, nsides)
+    nodes = filter(n -> !iszero(pathlength(n.seg)), pieces)
+    stitched = DeviceLayout.Curvilinear._stitched_sides(Float64, nodes)
+    isnothing(stitched) && return true
+    length(stitched) == nsides || return false
+    loops = [lowered_loop(r.exterior) for r in stitched]
+    for l in loops
+        g = togrid(l)
+        (is_simple_exact(g) && signed_area2_exact(g) > 0) || return false
+    end
+    for i in eachindex(loops), j = (i + 1):length(loops)
+        x = intersect2d(loops[i], loops[j])
+        isempty(offset(x, -2 * HALO_ATOL; j=Clipper.JoinTypeRound)) || return false
+    end
+    x = xor2d(union2d(loops), path_region(pieces))
+    return isempty(offset(x, -2 * HALO_ATOL; j=Clipper.JoinTypeRound))
+end

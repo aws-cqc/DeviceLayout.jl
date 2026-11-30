@@ -93,9 +93,10 @@ operations: they check laws such as "`union2d` is commutative" on inputs generat
 [Supposition.jl](https://github.com/Seelengrab/Supposition.jl). In the regular suite they run
 at a fixed seed with 50 inputs per check, so they are deterministic; the environment variables
 `GEOMLAWS_SEED` and `GEOMLAWS_EXAMPLES` change that, and a weekly workflow runs them with fresh
-seeds and 2000 inputs per check. If you change clipping, offsetting, keyhole cuts, or halos,
-run them with `filter=ti -> :geomlaws in ti.tags`. `test/laws/README.md` describes every law,
-what a pass does and doesn't establish, the known failures, and how to reproduce a failure.
+seeds and 2000 inputs per check. If you change clipping, offsetting, keyhole cuts, halos, or
+how `pathtopolys` lowers path nodes, run them with `filter=ti -> :geomlaws in ti.tags`.
+`test/laws/README.md` describes every law, what a pass does and doesn't establish, the known
+failures, and how to reproduce a failure.
 
 ### [Writing tests](@id dev-writing-tests)
 

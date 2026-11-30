@@ -24,9 +24,15 @@ function to_primitives(sm::SolidModel, node::Paths.Node; kwargs...)
 end
 # GmshNative can't ingest native arcs/splines, so flatten all path nodes here.
 # Keeping this in to_primitives makes mesh-size sampling use the same polygons
-# that are added to the kernel.
-to_primitives(::SolidModel{GmshNative}, node::Paths.Node; kwargs...) =
-    to_polygons(node; kwargs...)
+# that are added to the kernel. Each piece flattens through `to_primitives`, which keeps
+# the holes of a full turn's rings.
+function to_primitives(sm::SolidModel{GmshNative}, node::Paths.Node{T}; kwargs...) where {T}
+    return reduce(
+        vcat,
+        (vcat(to_primitives(sm, e; kwargs...)) for e in vcat(pathtopolys(node; kwargs...)));
+        init=Polygon{T}[]
+    )
+end
 # Path nodes that can be drawn with only polygons.
 function to_primitives(::SolidModel, node::Paths.Node, ::Val{true}; kwargs...)
     return to_polygons(node; kwargs...)
@@ -36,7 +42,18 @@ end
 # rendering to a `Cell`. That is correct for any style that renders in 2D, at the cost of
 # discretizing curves, so warn when curves are lost.
 to_primitives(sm::SolidModel, ent::StyledEntity{T, U, S}; kwargs...) where {T, U, S} =
+    _styled_primitives(sm, ent; kwargs...)
+_styled_primitives(sm::SolidModel, ent::StyledEntity; kwargs...) =
     _apply_style(sm, ent; kwargs...)
+# A path node can lower to regions with holes, such as the ring of a full turn, which
+# `to_polygons` gives as keyhole polygons. Neither kernel takes a keyhole, so the result is
+# split into regions, whose holes are loops.
+_styled_primitives(
+    sm::SolidModel,
+    ent::StyledEntity{T, <:Paths.Node};
+    kwargs...
+) where {T} =
+    to_primitives(sm, _regions(union2d(_apply_style(sm, ent; kwargs...))); kwargs...)
 function _apply_style(::SolidModel, ent::StyledEntity; kwargs...)
     DeviceLayout.Curvilinear._maybe_warn_curve_loss(ent; context=:solidmodel)
     return to_polygons(ent; kwargs...)
@@ -94,8 +111,8 @@ function to_primitives(sm::SolidModel, ent::Vector{<:GeometryEntity}; kwargs...)
 end
 
 # Flatten the ClippedPolygon to a collection of non-overlapping CurvilinearRegion
-function to_primitives(::SolidModel, ent::ClippedPolygon{T}; kwargs...) where {T}
-    # Flatten the tree into a collection of CurvilinearRegion
+to_primitives(::SolidModel, ent::ClippedPolygon; kwargs...) = _regions(ent)
+function _regions(ent::ClippedPolygon{T}) where {T}
     flat = CurvilinearRegion{T}[]
     function add_region(node)
         push!(flat, CurvilinearRegion(contour(node), contour.(node.children)))
@@ -107,28 +124,57 @@ function to_primitives(::SolidModel, ent::ClippedPolygon{T}; kwargs...) where {T
     return flat
 end
 
-function to_primitives(
-    ::SolidModel,
+to_primitives(
+    sm::SolidModel,
     ent::StyledEntity{T, ClippedPolygon{T}, <:StyleDict};
     kwargs...
-) where {T}
-    return to_curvilinear(ent.ent, ent.sty; kwargs...)
-end
+) where {T} = _styled_regions(sm, ent; kwargs...)
 
-# GmshNative flattens clipped regions up front for the same reason as path nodes.
-to_primitives(::SolidModel{GmshNative}, ent::ClippedPolygon; kwargs...) =
-    to_polygons(ent; kwargs...)
+# A style that `styled_loop` applies loop by loop keeps each loop's curves. Any other style
+# applies to the whole entity, as in a `Cell`, and the result is split into regions so that
+# its holes stay loops, which GmshNative needs.
+function _styled_regions(sm::SolidModel, ent::StyledEntity; kwargs...)
+    _styles_each_loop(_loop_type(ent.ent), ent.sty) &&
+        return to_curvilinear(ent.ent, ent.sty; kwargs...)
+    return _regions(union2d(_apply_style(sm, ent; kwargs...)))
+end
+# `styled_loop` gets a clipped polygon's contours as `Polygon`s.
+_loop_type(::ClippedPolygon{T}) where {T} = Polygon{T}
+_loop_type(::CurvilinearRegion{T}) where {T} = CurvilinearPolygon{T}
+
+# GmshNative flattens clipped regions up front for the same reason as path nodes, through
+# the `CurvilinearRegion` method below, which keeps their holes.
+to_primitives(sm::SolidModel{GmshNative}, ent::ClippedPolygon; kwargs...) =
+    to_primitives(sm, _regions(ent); kwargs...)
 to_primitives(
-    ::SolidModel{GmshNative},
+    sm::SolidModel{GmshNative},
     ent::StyledEntity{T, ClippedPolygon{T}, <:StyleDict};
     kwargs...
-) where {T} = to_polygons(ent.ent, ent.sty; kwargs...)
-# `to_polygons` has no `StyleDict` method for regions, so apply the styles first.
+) where {T} = to_primitives(sm, _styled_regions(sm, ent; kwargs...); kwargs...)
 to_primitives(
-    ::SolidModel{GmshNative},
+    sm::SolidModel{GmshNative},
     ent::StyledEntity{T, CurvilinearRegion{T}, <:StyleDict};
     kwargs...
-) where {T} = to_polygons(to_curvilinear(ent.ent, ent.sty; kwargs...); kwargs...)
+) where {T} = to_primitives(sm, _styled_regions(sm, ent; kwargs...); kwargs...)
+# These entities go through the region method under any other style too, rather than
+# reaching the kernel as keyhole polygons.
+to_primitives(
+    sm::SolidModel{GmshNative},
+    ent::StyledEntity{T, ClippedPolygon{T}};
+    kwargs...
+) where {T} = to_primitives(sm, _styled_regions(sm, ent; kwargs...); kwargs...)
+to_primitives(
+    sm::SolidModel{GmshNative},
+    ent::StyledEntity{T, CurvilinearRegion{T}};
+    kwargs...
+) where {T} = to_primitives(sm, _styled_regions(sm, ent; kwargs...); kwargs...)
+# Rounding keeps the holes of a path node's regions, so it also goes through the region
+# method.
+to_primitives(
+    sm::SolidModel{GmshNative},
+    ent::StyledEntity{T, Paths.Node{T}, <:Rounded};
+    kwargs...
+) where {T} = to_primitives(sm, to_curvilinear(ent; kwargs...); kwargs...)
 
 function to_primitives(::SolidModel, ent::Ellipse; Δθ=nothing, kwargs...)
     isnothing(Δθ) && return ent  # Keep as ellipse primitive (default code path)
@@ -149,11 +195,26 @@ end
 # CurvilinearRegion is a primitive
 to_primitives(::SolidModel, ent::CurvilinearPolygon; kwargs...) = CurvilinearRegion(ent)
 to_primitives(::SolidModel, ent::CurvilinearRegion; kwargs...) = ent
-# GmshNative flattens curvilinear primitives before they reach the kernel.
+# GmshNative flattens curvilinear primitives before they reach the kernel. A region with
+# holes keeps them as separate loops: gmsh's built-in kernel can't mesh a keyhole polygon,
+# whose cut it traverses along two coincident lines.
 to_primitives(::SolidModel{GmshNative}, ent::CurvilinearPolygon; kwargs...) =
     to_polygons(ent; kwargs...)
-to_primitives(::SolidModel{GmshNative}, ent::CurvilinearRegion; kwargs...) =
-    to_polygons(ent; kwargs...)
+function to_primitives(
+    ::SolidModel{GmshNative},
+    ent::CurvilinearRegion{T};
+    kwargs...
+) where {T}
+    # Empty loops are `NoRender` sentinels
+    isempty(points(ent.exterior)) && return Polygon{T}[]
+    holes = filter(h -> !isempty(points(h)), ent.holes)
+    exterior = to_polygons(ent.exterior; kwargs...)
+    isempty(holes) && return exterior
+    return CurvilinearRegion(
+        points(exterior),
+        [points(hole_polygon(h; kwargs...)) for h in holes]
+    )
+end
 
 # LineSegment is a primitive
 to_primitives(::SolidModel, ent::LineSegment; kwards...) = ent
@@ -188,22 +249,28 @@ function to_primitives(
     return CurvilinearRegion(to_curvilinear(ent.ent, ent.sty; kwargs...))
 end
 
-# Convert a single style to a style dict
 function to_primitives(
     sm::SolidModel{OpenCascade},
     ent::StyledEntity{T, CurvilinearRegion{T}};
     kwargs...
 ) where {T}
-    return to_primitives(sm, StyleDict(ent.sty)(ent.ent); kwargs...)
+    return _styled_regions(sm, ent; kwargs...)
 end
 
 function to_primitives(
-    ::SolidModel{OpenCascade},
+    sm::SolidModel{OpenCascade},
     ent::StyledEntity{T, CurvilinearRegion{T}, <:StyleDict};
     kwargs...
 ) where {T}
-    return to_curvilinear(ent.ent, ent.sty; kwargs...)
+    return _styled_regions(sm, ent; kwargs...)
 end
+
+# As for other entities, `ToTolerance` keeps native curves.
+to_primitives(
+    sm::SolidModel{OpenCascade},
+    ent::StyledEntity{T, CurvilinearRegion{T}, <:DeviceLayout.ToTolerance};
+    kwargs...
+) where {T} = to_primitives(sm, ent.ent; kwargs..., atol=ent.sty.atol)
 
 ######## Ellipse
 function _add_to_current_solidmodel!(
@@ -238,7 +305,8 @@ end
 # Note: this is called during SolidModel rendering after flattening, so we don't worry about decorations
 # Similarly generic tapers have been resolved
 
-# Fallback: use pathtopolys to get CurvilinearPolygons
+# Fallback: use pathtopolys. Compound segments and styles and periodic styles go through it
+# too, so that they lower as for a `Cell`, to one region per side.
 function to_primitives(
     ::SolidModel,
     f::Paths.Segment{T},
@@ -250,59 +318,10 @@ function to_primitives(
     return pathtopolys(f, s; kwargs...)
 end
 
-function to_primitives(
-    sm::SolidModel,
-    f::Paths.CompoundSegment{T},
-    s::Paths.CompoundStyle;
-    kwargs...
-) where {T}
-    return vcat(to_primitives.(sm, f.segments, s.styles; kwargs...)...)
-end
-
-# Compound segment + single style: shared loop with the
-# SolidModel leaf `to_primitives(sm, …)`, which adds the zero-length guard the GDS leaf lacks.
-function to_primitives(
-    sm::SolidModel,
-    f::Paths.CompoundSegment{T},
-    s::Paths.Style;
-    kwargs...
-) where {T}
-    return _compound_pin_render(f, s, (se, sty) -> to_primitives(sm, se, sty; kwargs...))
-end
-
-function to_primitives(
-    sm::SolidModel,
-    f::Paths.Segment{T},
-    s::Paths.PeriodicStyle;
-    kwargs...
-) where {T}
-    subsegs, substys = Paths.resolve_periodic(f, s)
-    return vcat(to_primitives.(sm, subsegs, substys; kwargs...)...)
-end
-# Disambiguate
-function to_primitives(
-    sm::SolidModel,
-    f::Paths.CompoundSegment{T},
-    s::Paths.PeriodicStyle;
-    kwargs...
-) where {T}
-    subsegs, substys = Paths.resolve_periodic(f, s)
-    return vcat(to_primitives.(sm, subsegs, substys; kwargs...)...)
-end
-
 # Terminations generate up to two [Rounded] Polygons
 function to_primitives(
     sm::SolidModel,
     seg::Paths.Segment{T},
-    sty::Union{Paths.TraceTermination, Paths.CPWOpenTermination, Paths.CPWShortTermination};
-    kwargs...
-) where {T}
-    return to_primitives(sm, DeviceLayout._poly(seg, sty); kwargs...)
-end
-# Disambiguate
-function to_primitives(
-    sm::SolidModel,
-    seg::Paths.CompoundSegment{T},
     sty::Union{Paths.TraceTermination, Paths.CPWOpenTermination, Paths.CPWShortTermination};
     kwargs...
 ) where {T}
@@ -772,9 +791,9 @@ end
 # only encodes parametrisation direction relative to polygon traversal; the 3D
 # sample locations are direction-independent so we ignore it.
 function _sample_meshsize!(cp::CurvilinearPolygon, h::Float64, α::Float64, z::Float64)
+    _bounds_area(cp) || return
     pts = cp.p
     n = length(pts)
-    n >= 3 || return
     seg_at = Dict{Int, Paths.Segment}()
     for (k, csi) in enumerate(cp.curve_start_idx)
         seg_at[abs(csi)] = cp.curves[k]
@@ -1895,6 +1914,20 @@ function _add_to_current_solidmodel!(
         _mark_points_stale!(points_cache)
     end
     return (Int32(2), surftag)
+end
+# gmsh's built-in kernel has no `cut`, but a plane surface takes holes as extra loops.
+function _add_to_current_solidmodel!(
+    surf::CurvilinearRegion{T},
+    m::Meta,
+    k::GmshNative;
+    zmap=(_) -> zero(T),
+    points_cache=nothing,
+    atol=DeviceLayout.onenanometer(T),
+    kwargs...
+) where {T}
+    z = zmap(m)
+    loops = _add_loop!.([surf.exterior; surf.holes], k, z; points_cache, atol)
+    return (Int32(2), k.add_plane_surface(loops))
 end
 
 function _add_to_current_solidmodel!(
