@@ -1277,6 +1277,12 @@ Render `cs` to `sm`.
     fragmenting around it with [`fragment_near!`](@ref). Entities these operations add are
     not fragmented against the rest of the model unless an operation does so itself.
   - `retained_physical_groups`: Vector of `(name, dimension)` tuples specifying which physical groups to keep after rendering. All other groups are removed.
+  - `group_tags`: `Dict` from `(name, dimension)` to the tag a physical group keeps, such as
+    the [`SolidModels.physical_group_tags`](@ref) of an earlier render, so that a configuration
+    written for that render applies unchanged. The other groups are numbered from above the
+    largest of these tags, so that no group takes a tag another group had. Without it, a
+    render with `retained_physical_groups` numbers the groups by dimension and then by name,
+    so that adding a group can renumber others.
   - `zmap`: Function (m::SemanticMeta) -> `z` coordinate of corresponding elements. Default:
     Map all metadata to zero.
   - `gmsh_options`: Dictionary of gmsh option name-value pairs to set before meshing.
@@ -1324,6 +1330,7 @@ function render!(
     postrender_ops=[],
     post_fragment_ops=[],
     retained_physical_groups=[],
+    group_tags=Dict{Tuple{String, Int}, Int}(),
     zmap=(_) -> zero(T),
     gmsh_options=Dict{String, Union{String, Int, Float64}}(),
     meshing_parameters::Union{Nothing, MeshingParameters}=nothing,
@@ -1351,6 +1358,7 @@ function render!(
         postrender_ops=postrender_ops,
         post_fragment_ops=post_fragment_ops,
         retained_physical_groups=retained_physical_groups,
+        group_tags=group_tags,
         zmap=zmap,
         gmsh_options=gmsh_options,
         meshing_parameters=meshing_parameters,
@@ -1438,6 +1446,7 @@ function _render_orchestrator!(
     postrender_ops=[],
     post_fragment_ops=[],
     retained_physical_groups=[],
+    group_tags=Dict{Tuple{String, Int}, Int}(),
     zmap=(_) -> zero(T),
     gmsh_options=Dict{String, Union{String, Int, Float64}}(),
     meshing_parameters::Union{Nothing, MeshingParameters}=nothing,
@@ -1627,9 +1636,11 @@ function _render_orchestrator!(
                 remove_group!(sm[k, d], remove_entities=false)
             end
         end
-
-        # Reindex the physical groups to improve human readability
-        reindex_physical_groups!(sm)
+    end
+    # Reindex the physical groups to improve human readability, keeping the pinned tags.
+    # Without either, every intermediate group is kept with the tag gmsh gave it.
+    if !isempty(retained_physical_groups) || !isempty(group_tags)
+        reindex_physical_groups!(sm; group_tags)
     end
 
     _step(reporter, :render, "render!: done", _seconds_since(t_render), nothing)

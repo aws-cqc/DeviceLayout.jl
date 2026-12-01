@@ -2444,6 +2444,68 @@ end
     @test !((2, stale) in dimtags(sm["plane", 2]))
 end
 
+@testitem "Pinned physical group tags" setup = [CommonTestSetup, QuietGmshSetup] begin
+    using DeviceLayout.SolidModels
+    import DeviceLayout.SolidModels: gmsh, physical_group_tags, reindex_physical_groups!
+
+    function render_rectangles(modelname, layers; kwargs...)
+        cs = CoordinateSystem(modelname, nm)
+        for (i, ly) in enumerate(layers)
+            place!(cs, Rectangle(Point(10i, 0)μm, Point(10i + 5, 5)μm), ly)
+        end
+        sm = SolidModel(modelname; overwrite=true)
+        render!(sm, cs; kwargs...)
+        return sm
+    end
+    retain(layers) = [(string(ly), 2) for ly in layers]
+
+    first_tags = physical_group_tags(
+        render_rectangles("pins_a", [:b, :c]; retained_physical_groups=retain([:b, :c]))
+    )
+    @test first_tags == Dict(("b", 2) => 1, ("c", 2) => 2)
+
+    @testset "a new group renumbers the others, unless their tags are pinned" begin
+        layers = [:a, :b, :c]
+        sm = render_rectangles("pins_b", layers; retained_physical_groups=retain(layers))
+        @test physical_group_tags(sm) == Dict(("a", 2) => 1, ("b", 2) => 2, ("c", 2) => 3)
+        sm = render_rectangles(
+            "pins_c",
+            layers;
+            retained_physical_groups=retain(layers),
+            group_tags=first_tags
+        )
+        @test physical_group_tags(sm) == Dict(("b", 2) => 1, ("c", 2) => 2, ("a", 2) => 3)
+        @test SolidModels.attributes(sm) == Dict("b" => 1, "c" => 2, "a" => 3)
+        # Gmsh's groups, which a saved mesh holds, have the same tags and names.
+        @test Set(gmsh.model.getPhysicalGroups(2)) == Set([(2, 1), (2, 2), (2, 3)])
+        @test gmsh.model.getPhysicalName(2, 3) == "a"
+    end
+
+    @testset "pins apply without a retained list, and absent pinned groups reserve tags" begin
+        sm = render_rectangles(
+            "pins_d",
+            [:a, :c];
+            group_tags=Dict(("c", 2) => 2, ("gone", 3) => 5)
+        )
+        @test physical_group_tags(sm) == Dict(("c", 2) => 2, ("a", 2) => 6)
+    end
+
+    @testset "pinned tags are positive and distinct within a dimension" begin
+        sm = render_rectangles("pins_e", [:a, :b])
+        @test_throws "not positive" reindex_physical_groups!(
+            sm;
+            group_tags=Dict(("a", 2) => 0)
+        )
+        @test_throws "pinned to the same tag 4" reindex_physical_groups!(
+            sm;
+            group_tags=Dict(("a", 2) => 4, ("b", 2) => 4)
+        )
+        # Gmsh's tags are per dimension, so one tag may be pinned in two dimensions.
+        reindex_physical_groups!(sm; group_tags=Dict(("a", 2) => 4, ("b", 3) => 4))
+        @test physical_group_tags(sm) == Dict(("a", 2) => 4, ("b", 2) => 5)
+    end
+end
+
 @testitem "SolidModel verbose rendering (#266)" setup = [CommonTestSetup, QuietGmshSetup] begin
     using Logging
     cs = CoordinateSystem("verbose", nm)
