@@ -1301,6 +1301,11 @@ Render `cs` to `sm`.
     when their base layer is referenced. Default is `false`.
   - `preflattened`: If `true`, treat `cs` as already flat and skip flattening it. Default is
     `false`.
+  - `neighborhood`: A `Rectangle`. If given, only the elements whose bounds meet it are added
+    to the model, while the mesh-size control points come from all elements, so that the
+    mesh sizes near the rectangle are those of a render of the whole. Operations whose groups
+    are absent from such a partial render, as expected there, report it as debug messages
+    rather than errors. Default is `nothing`, which renders all elements.
   - `curvature_sizing`: If `true`, add radius-sized mesh control points at the centers of exact
     circular primitives preserved by the rendering backend. For `extrude_z!` postrender
     operations, generated perimeter and curvature controls are repeated at requested extrusion
@@ -1396,6 +1401,22 @@ function _fragment_three_pass!(sm::SolidModel; region=nothing, reporter=nothing)
     return sm
 end
 
+# Whether an element of a render of a neighborhood (a `Rectangle`, or `nothing` for the whole
+# model) is added to the model: whether its bounds meet the neighborhood.
+_in_neighborhood(_, ::Nothing) = true
+function _in_neighborhood(el, r::DeviceLayout.Rectangle)
+    b = DeviceLayout.bounds(el)
+    return _stp_float(b.ll.x) <= _stp_float(r.ur.x) &&
+           _stp_float(b.ur.x) >= _stp_float(r.ll.x) &&
+           _stp_float(b.ll.y) <= _stp_float(r.ur.y) &&
+           _stp_float(b.ur.y) >= _stp_float(r.ll.y)
+end
+
+# The dimension of the entities that a primitive (or a vector of them) adds to a model.
+_primitive_dim(p::AbstractVector) = isempty(p) ? 2 : _primitive_dim(first(p))
+_primitive_dim(::LineSegment) = 1
+_primitive_dim(_) = 2
+
 _entities_in_region(::SolidModel, dims, ::Nothing) = nothing   # all entities of `dims`
 function _entities_in_region(sm::SolidModel, dims, region)
     gmsh.model.set_current(name(sm))
@@ -1454,6 +1475,7 @@ function _render_orchestrator!(
     auto_union=false,
     skip_unused_layers=false,
     preflattened=false,
+    neighborhood=nothing,
     curvature_sizing=true,
     verbose=false,
     kwargs...
@@ -1528,12 +1550,26 @@ function _render_orchestrator!(
         els =
             get(() -> to_primitives.(sm, elements(flat)[idx]; kwargs...), primitives, meta)
         meshsizes = sizeandgrading.(elements(flat)[idx]; kwargs...)
+        # In a render of a neighborhood, the elements outside it add no entities, but their
+        # control points, recorded as those of the entities they would add.
+        emitted = _in_neighborhood.(elements(flat)[idx], Ref(neighborhood))
 
         # Add to model using kernel via the strategy-specific emit function.
-        group_dimtags_unflattened =
-            emit!(els, meta, kernel(sm); zmap=zmap, points_cache=points_cache, kwargs...)
+        group_dimtags_unflattened = Vector{Any}(undef, length(els))
+        group_dimtags_unflattened[emitted] = emit!(
+            els[emitted],
+            meta,
+            kernel(sm);
+            zmap=zmap,
+            points_cache=points_cache,
+            kwargs...
+        )
+        for i in findall(!, emitted)
+            group_dimtags_unflattened[i] = [(_primitive_dim(els[i]), Int32(0))]
+        end
 
-        group_dimtags = reduce(vcat, group_dimtags_unflattened, init=Tuple{Int32, Int32}[])
+        group_dimtags =
+            reduce(vcat, group_dimtags_unflattened[emitted], init=Tuple{Int32, Int32}[])
         # If group already exists, add to it
         for dim in unique(first.(group_dimtags))
             if hasgroup(sm, mapped_name, dim)
@@ -1603,8 +1639,9 @@ function _render_orchestrator!(
         _synchronize!(sm)
     end
     _note(reporter, "render!: running $(length(postrender_ops)) postrendering operations")
-    meshsize_composed =
-        _postrender!(sm, postrender_ops; mesh_points_by_group, mesh_seen, reporter)
+    meshsize_composed = task_local_storage(:_partial_render, !isnothing(neighborhood)) do
+        return _postrender!(sm, postrender_ops; mesh_points_by_group, mesh_seen, reporter)
+    end
     _synchronize!(sm)
     # Get rid of redundant entities and update groups accordingly.
     fragment!(sm; reporter)
@@ -1616,7 +1653,9 @@ function _render_orchestrator!(
             reporter,
             "render!: running $(length(post_fragment_ops)) post-fragment operations"
         )
-        _postrender!(sm, post_fragment_ops; reporter, phase=:post_fragment)
+        task_local_storage(:_partial_render, !isnothing(neighborhood)) do
+            return _postrender!(sm, post_fragment_ops; reporter, phase=:post_fragment)
+        end
         _synchronize!(sm)
     end
 

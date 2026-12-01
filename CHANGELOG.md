@@ -28,6 +28,11 @@ The format of this changelog is based on
     `SchematicDrivenLayout.write_design_record` and `DesignRecord` the record of an offline
     render that redesigns of the region are checked against: the region, the groups' tags,
     the mesh settings, the layer stack and the layout.
+  - `render!(sm::SolidModel, ...)` accepts `neighborhood`, a `Rectangle`: only the elements
+    whose bounds meet it are added to the model, while the mesh-size control points come
+    from all elements, so that the mesh sizes near it are those of a render of the whole.
+    Operations whose groups such a partial render lacks report it as debug messages instead
+    of errors.
 
 ### Changed
 

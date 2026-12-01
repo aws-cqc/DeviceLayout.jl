@@ -1,4 +1,16 @@
 ######## Postrendering
+# An operation reports a group it needs but the model lacks as an error, except in a render of
+# part of a model (`render!` with `neighborhood`), which leaves some of a target's operations
+# without their groups, as expected there.
+function _absent_group_error(message)
+    if get(task_local_storage(), :_partial_render, false)
+        @debug message
+    else
+        @error message
+    end
+    return nothing
+end
+
 function _postrender!(
     sm::SolidModel,
     operations;
@@ -298,7 +310,9 @@ function translate!(group, dx, dy, dz; copy=true)
 end
 function translate!(sm::SolidModel, groupname, dx, dy, dz, groupdim=2; copy=true)
     if !hasgroup(sm, groupname, groupdim)
-        @error "translate!(sm, $groupname, $dx, $dy, $dz, $groupdim; copy=$copy): ($groupname, $groupdim) is not a physical group."
+        _absent_group_error(
+            "translate!(sm, $groupname, $dx, $dy, $dz, $groupdim; copy=$copy): ($groupname, $groupdim) is not a physical group."
+        )
         return Tuple{Int32, Int32}[]
     end
     return translate!(sm[groupname, groupdim], dx, dy, dz; copy=copy)
@@ -357,7 +371,9 @@ function revolve!(g::AbstractPhysicalGroup, x, y, z, ax, ay, az, θ)
 end
 function revolve!(sm::SolidModel, groupname, groupdim, args...)
     if !hasgroup(sm, groupname, groupdim)
-        @error "revolve!(sm, $groupname, $groupdim, $args): ($groupname, $groupdim) is not a physical group."
+        _absent_group_error(
+            "revolve!(sm, $groupname, $groupdim, $args): ($groupname, $groupdim) is not a physical group."
+        )
         return Tuple{Int32, Int32}[]
     end
     return revolve!(sm[groupname, groupdim], args...)
@@ -477,7 +493,9 @@ function union_geom!(
         @info "union_geom!(sm, $object, $tool, $d1, $d2): ($tool, $d2) is not a physical group, using only ($object, $d1)."
         return union_geom!(sm[object, d1], sm[object, d1]; kwargs..., remove_tool=false)
     elseif !hasgroup(sm, object, d1) && !hasgroup(sm, tool, d2)
-        @error "union_geom!(sm, $object, $tool, $d1, $d2): ($object, $d1) and ($tool, $d2) are not physical groups."
+        _absent_group_error(
+            "union_geom!(sm, $object, $tool, $d1, $d2): ($object, $d1) and ($tool, $d2) are not physical groups."
+        )
         return Tuple{Int32, Int32}[]
     else
         return union_geom!(sm[object, d1], get(sm, tool, d2, sm[object, d1]); kwargs...)
@@ -496,7 +514,9 @@ function union_geom!(
 )
     # Check if there's only one dimtag in this group -- if so can skip!
     if !hasgroup(sm, object, d)
-        @error "union_geom!(sm, $object, $d): ($object, $d) is not a physical group."
+        _absent_group_error(
+            "union_geom!(sm, $object, $d): ($object, $d) is not a physical group."
+        )
     else
         dt = dimtags(sm[object, d])
         if length(dt) <= 1
@@ -631,10 +651,14 @@ function intersect_geom!(
     kwargs...
 )
     if !hasgroup(sm, object, d1)
-        @error "intersect_geom!(sm, $object, $tool, $d1, $d2): ($object, $d1) is not a physical group."
+        _absent_group_error(
+            "intersect_geom!(sm, $object, $tool, $d1, $d2): ($object, $d1) is not a physical group."
+        )
         return Tuple{Int32, Int32}[]
     elseif !hasgroup(sm, tool, d2)
-        @error "intersect_geom!(sm, $object, $tool, $d1, $d2): ($tool, $d2) is not a physical group."
+        _absent_group_error(
+            "intersect_geom!(sm, $object, $tool, $d1, $d2): ($tool, $d2) is not a physical group."
+        )
         return Tuple{Int32, Int32}[]
     end
     return intersect_geom!(sm[object, d1], sm[tool, d2]; kwargs...)
@@ -810,7 +834,9 @@ function difference_geom!(
     kwargs...
 )
     if !hasgroup(sm, object, d1)
-        @error "difference_geom!(sm, $object, $tool, $d1, $d2): ($object, $d1) is not a physical group."
+        _absent_group_error(
+            "difference_geom!(sm, $object, $tool, $d1, $d2): ($object, $d1) is not a physical group."
+        )
         return Tuple{Int32, Int32}[]
     elseif !hasgroup(sm, tool, d2)
         @info "difference_geom!(sm, $object, $tool, $d1, $d2): ($tool, $d2) is not a physical group, using only ($object, $d1)."
@@ -962,7 +988,9 @@ function fragment_geom!(
         @info "fragment_geom!(sm, $object, $tool, $d1, $d2): ($tool, $d2) is not a physical group, using only ($object, $d1)."
         return fragment_geom!(sm[object, d1], sm[object, d1]; kwargs..., remove_tool=false)
     elseif !hasgroup(sm, object, d1) && !hasgroup(sm, tool, d2)
-        @error "fragment_geom!(sm, $object, $tool, $d1, $d2): ($object, $d1) and ($tool, $d2) are not physical groups."
+        _absent_group_error(
+            "fragment_geom!(sm, $object, $tool, $d1, $d2): ($object, $d1) and ($tool, $d2) are not physical groups."
+        )
         return Tuple{Int32, Int32}[]
     else
         return fragment_geom!(sm[object, d1], get(sm, tool, d2, sm[object, d1]); kwargs...)
@@ -1238,7 +1266,9 @@ this does nothing. See also [`apply_precedence`](@ref).
 """
 function exclude_groups(sm::SolidModel, group::Union{String, Symbol}, excluded, d=2)
     if !hasgroup(sm, group, d)
-        @error "exclude_groups(sm, $group, $excluded, $d): ($group, $d) is not a physical group."
+        _absent_group_error(
+            "exclude_groups(sm, $group, $excluded, $d): ($group, $d) is not a physical group."
+        )
         return Tuple{Int32, Int32}[]
     end
     claimed = Set{Tuple{Int32, Int32}}()

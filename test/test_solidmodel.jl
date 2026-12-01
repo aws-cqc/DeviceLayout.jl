@@ -2506,6 +2506,33 @@ end
     end
 end
 
+@testitem "render! of a neighborhood" setup = [CommonTestSetup, QuietGmshSetup] begin
+    import DeviceLayout.SolidModels: dimtags
+    cs = CoordinateSystem("near", nm)
+    square = centered(Rectangle(10μm, 10μm))
+    place!(cs, MeshSized(2μm)(square), :a)
+    place!(cs, MeshSized(2μm)(square + Point(100μm, 0μm)), :a)
+    # An operation whose group the neighborhood lacks reports it as a debug message.
+    ops = [("b", SolidModels.intersect_geom!, ("missing", "a", 2, 2))]
+    near = centered(Rectangle(20μm, 20μm))
+    sm = SolidModel("near"; overwrite=true)
+    @test_logs min_level = Logging.Error render!(
+        sm,
+        cs;
+        neighborhood=near,
+        postrender_ops=ops
+    )
+    # Only the square meeting the neighborhood is in the model, with the size field of both.
+    @test length(dimtags(sm["a", 2])) == 1
+    controls = reduce(vcat, collect(values(SolidModels.mesh_control_points())))
+    @test any(p -> p[1] > 90, controls)
+    @test_logs (:error, r"\(missing, 2\) is not a physical group") min_level = Logging.Error render!(
+        SolidModel("whole"; overwrite=true),
+        cs;
+        postrender_ops=ops
+    )
+end
+
 @testitem "SolidModel verbose rendering (#266)" setup = [CommonTestSetup, QuietGmshSetup] begin
     using Logging
     cs = CoordinateSystem("verbose", nm)
