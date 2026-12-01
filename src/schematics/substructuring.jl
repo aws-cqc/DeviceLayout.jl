@@ -2,61 +2,6 @@
 # of the offline render, which redesigns of the region are checked against and keep the
 # numbering of (see `SolidModels.SubstructuringRegion`).
 
-"""
-    with_region(target::SolidModelTarget, region::SolidModels.SubstructuringRegion)
-
-A copy of `target` that splits `region` off the solid model, with the operations of
-[`SolidModels.substructuring_ops`](@ref): rendered with it, the parts inside the region of the
-groups of dimension 2 and 3 are the groups
-[`SolidModels.region_group`](@ref)`(region, name)`, retained where `target` retains `name`.
-
-The region's box is the last of the target's postrendering operations, before the
-intersections with the rendered volume, and the split the last of its `post_fragment_ops`
-(before those passed to `render!`).
-
-!!! warning "Experimental API"
-
-    See [`SolidModels.SubstructuringRegion`](@ref).
-"""
-function with_region(target::SolidModelTarget, region::SolidModels.SubstructuringRegion)
-    ops = SolidModels.substructuring_ops(region)
-    retained = get(
-        target.rendering_options,
-        :retained_physical_groups,
-        target.retained_physical_groups
-    )
-    inside = [
-        (SolidModels.region_group(region, groupname), dim) for
-        (groupname, dim) in retained if dim in (2, 3)
-    ]
-    # A new list, which the field and the rendering options share as `SolidModelTarget`'s
-    # constructor makes them, so that neither modifies `target`'s.
-    retained = Tuple{String, Int}[collect(retained); inside]
-    options = merge(
-        target.rendering_options,
-        (;
-            retained_physical_groups=retained,
-            post_fragment_ops=[
-                get(target.rendering_options, :post_fragment_ops, [])
-                ops.post_fragment
-            ]
-        )
-    )
-    return SolidModelTarget(
-        target.technology,
-        target.bounding_layers,
-        target.levelwise_layers,
-        target.indexed_layers,
-        target.substrate_layers,
-        target.wave_port_layers,
-        target.ignored_layers,
-        retained,
-        options,
-        [target.postrenderer; ops.postrender],
-        target.prerenderer
-    )
-end
-
 const _DESIGN_RECORD_VERSION = 1
 
 """
@@ -117,6 +62,113 @@ function DesignRecord(path::AbstractString)
         record["devicelayout"]
     )
 end
+
+"""
+    with_region(target::SolidModelTarget, region::SolidModels.SubstructuringRegion)
+    with_region(target::SolidModelTarget, record::DesignRecord)
+
+A copy of `target` that splits `region` off the solid model, with the operations of
+[`SolidModels.substructuring_ops`](@ref): rendered with it, the parts inside the region of the
+groups of dimension 2 and 3 are the groups
+[`SolidModels.region_group`](@ref)`(region, name)`, retained where `target` retains `name`.
+
+The region's box is the last of the target's postrendering operations, before the
+intersections with the rendered volume, and the split the last of its `post_fragment_ops`
+(before those passed to `render!`).
+
+With the [`SchematicDrivenLayout.DesignRecord`](@ref) of an offline render, the copy renders a
+redesign of the record's region: the model is restricted to the region's box, so that its
+groups are all the region's, and they keep the tags of the offline render. Groups the offline
+render lacks are numbered above these tags and above the tag reserved for the group of Γ's
+faces, [`SolidModels.interface_group`](@ref)`(region)`, which
+[`SolidModels.mesh_against_interface!`](@ref) creates. Render it with `neighborhood=true` to
+render only the elements whose bounds meet the region.
+
+!!! warning "Experimental API"
+
+    See [`SolidModels.SubstructuringRegion`](@ref).
+"""
+function with_region(target::SolidModelTarget, region::SolidModels.SubstructuringRegion)
+    retained = _retained_groups(target)
+    inside = [
+        (SolidModels.region_group(region, groupname), dim) for
+        (groupname, dim) in retained if dim in (2, 3)
+    ]
+    return _with_ops(
+        target,
+        SolidModels.substructuring_ops(region),
+        Tuple{String, Int}[collect(retained); inside]
+    )
+end
+
+function with_region(target::SolidModelTarget, record::DesignRecord)
+    region = record.region
+    inside = Tuple{String, Int}[
+        (SolidModels.region_group(region, groupname), dim) for
+        (groupname, dim) in _retained_groups(target) if dim in (2, 3)
+    ]
+    group_tags = merge(
+        record.group_tags,
+        Dict((SolidModels.interface_group(region), 2) => interface_tag(record))
+    )
+    return _with_ops(
+        target,
+        SolidModels.substructuring_ops(region; redesign=true),
+        inside;
+        group_tags,
+        substructuring_region=region
+    )
+end
+
+_retained_groups(target::SolidModelTarget) = get(
+    target.rendering_options,
+    :retained_physical_groups,
+    target.retained_physical_groups
+)
+
+# A copy of `target` with the operations `ops` and the retained groups `retained`, a new list
+# that the field and the rendering options share, as `SolidModelTarget`'s constructor makes
+# them, so that neither modifies `target`'s. `options` are further rendering options.
+function _with_ops(target::SolidModelTarget, ops, retained; options...)
+    rendering_options = merge(
+        target.rendering_options,
+        (;
+            retained_physical_groups=retained,
+            post_fragment_ops=[
+                get(target.rendering_options, :post_fragment_ops, [])
+                ops.post_fragment
+            ],
+            options...
+        )
+    )
+    return SolidModelTarget(
+        target.technology,
+        target.bounding_layers,
+        target.levelwise_layers,
+        target.indexed_layers,
+        target.substrate_layers,
+        target.wave_port_layers,
+        target.ignored_layers,
+        retained,
+        rendering_options,
+        [target.postrenderer; ops.postrender],
+        target.prerenderer
+    )
+end
+
+"""
+    interface_tag(record::DesignRecord)
+
+The tag of the group of Γ's faces in a redesign of the region of `record`: the attribute
+Palace gives Γ, one above the largest tag of the offline model's groups of dimension 2 (its
+boundary attributes).
+
+!!! warning "Experimental API"
+
+    See [`SolidModels.SubstructuringRegion`](@ref).
+"""
+interface_tag(record::DesignRecord) =
+    maximum((tag for ((_, dim), tag) in record.group_tags if dim == 2); init=0) + 1
 
 """
     write_design_record(path, sch::Schematic, sm::SolidModel, target::SolidModelTarget,
@@ -183,9 +235,19 @@ _entity_options(target::SolidModelTarget) = (;
     )...
 )
 
+# Index the target's indexed layers of `sch`, as `render!` does, so that the layout has the
+# group names (such as `port_1`) of the rendered model.
+function _index_layers!(sch::Schematic, target::SolidModelTarget)
+    for ly in indexed_layers(target)
+        haskey(sch.index_dict, ly) || index_layer!(sch, ly)
+    end
+    return sch
+end
+
 # The flattened layout of `sch`, each group of 2D entities `target` renders (by the group name
 # of the entity's metadata) on a GDS layer of its own, numbered in the order of the names.
 function _layout_cell(sch::Schematic, target::SolidModelTarget, layers=nothing)
+    _index_layers!(sch, target)
     flat = flatten(sch.coordinate_system)
     groupname = _map_meta_fn(target)
     names = String[]
@@ -212,4 +274,105 @@ function _write_layout(path, sch::Schematic, target::SolidModelTarget)
     cell, layers, _ = _layout_cell(sch, target)
     save(path, cell)
     return layers
+end
+
+"""
+    check_design(sch::Schematic, record::DesignRecord, target::SolidModelTarget; atol=1nm)
+
+Check `sch`, a redesign of the region of `record`, against the offline design, before
+rendering it, and throw an error listing each difference that the condensed environment does
+not allow. On a mesh of the region alone, the solver sees only the environment's elements
+next to the region, so it cannot check the rest of the environment's geometry: this does.
+
+  - The layout outside the region, and in a band of width `10atol` along the region's
+    boundary inside it, where features cross Γ: each layer is compared with the offline
+    layout by an XOR, slivers narrower than `2atol` ignored. A layer whose elements are all
+    above or below the region is compared everywhere. Each difference is reported by layer and
+    position, with the ids of the schematic's nodes whose bounds hold it.
+  - The target's layer stack, the parameters of its technology.
+
+Anything else inside the region may change, new layers included. (The mesh order, Γ's geometric
+order, is checked by [`SolidModels.mesh_against_interface!`](@ref).) Like `render!`, it indexes
+the target's indexed layers of `sch` (`SchematicDrivenLayout.index_layer!`).
+
+!!! warning "Experimental API"
+
+    See [`SolidModels.SubstructuringRegion`](@ref).
+"""
+function check_design(
+    sch::Schematic,
+    record::DesignRecord,
+    target::SolidModelTarget;
+    atol=1nm
+)
+    messages = String[]
+    technology = _technology_strings(target)
+    differing = sort!([
+        k for k in union(keys(technology), keys(record.technology)) if
+        get(technology, k, nothing) != get(record.technology, k, nothing)
+    ])
+    isempty(differing) || push!(
+        messages,
+        "the layer stack differs from the offline design's in the target's technology " *
+        "($(join(differing, ", ")))"
+    )
+
+    # The layout, on the offline layers, a new layer on a number of its own, through a GDS
+    # file as the offline layout, so that coordinates are rounded the same way.
+    flat = flatten(_index_layers!(sch, target).coordinate_system)
+    groupname = _map_meta_fn(target)
+    zs = Dict{String, Vector{Float64}}()
+    for (el, m) in zip(DeviceLayout.elements(flat), DeviceLayout.element_metadata(flat))
+        n = groupname(m)
+        (_is_1d(el) || isnothing(n)) && continue
+        push!(get!(zs, n, Float64[]), ustrip(μm, layer_z(target, m)))
+    end
+    layers = copy(record.layout_layers)
+    for n in sort!(collect(setdiff(keys(zs), keys(layers))))
+        layers[n] = maximum(values(layers); init=0) + 1
+    end
+    cell, _, _ = _layout_cell(sch, target, layers)
+    path = tempname() * ".gds"
+    save(path, cell)
+    current = load(path)["layout"]
+    rm(path)
+    offline = load(record.layout_file)["layout"]
+
+    x1, y1, z1, x2, y2, z2 = record.region.box
+    band = ustrip(μm, 10atol)
+    inner = Rectangle(Point(x1 + band, y1 + band)μm, Point(x2 - band, y2 - band)μm)
+    names = Dict(v => k for (k, v) in layers)
+    for (meta, xor) in
+        sort!(collect(xor2d_layerwise(offline, current)); by=p -> gdslayer(p[1]))
+        n = names[gdslayer(meta)]
+        beside = all(z -> !(z1 <= z <= z2), get(zs, n, [0.0]))
+        outside = beside ? xor : difference2d(xor, inner)
+        for piece in to_polygons(outside)
+            isempty(offset(piece, -atol)) && continue
+            c = center(bounds(piece))
+            x, y = round(ustrip(mm, c.x); digits=3), round(ustrip(mm, c.y); digits=3)
+            push!(
+                messages,
+                "layer $n differs from the offline design near ($x mm, $y mm)" *
+                _holding_nodes(sch, c)
+            )
+        end
+    end
+    isempty(messages) || error(
+        "The design differs from the offline design of the substructuring region " *
+        "\"$(record.region.name)\" outside the region (rerun the offline run, or enlarge " *
+        "the region):\n  - " *
+        join(messages, "\n  - ")
+    )
+    return nothing
+end
+
+# ", in <ids>" for the top-level nodes of `sch` whose bounds hold the point `p`, or "".
+function _holding_nodes(sch::Schematic, p)
+    ids = String[]
+    for node in nodes(sch.graph)
+        b = bounds(sch, node)
+        b.ll.x <= p.x <= b.ur.x && b.ll.y <= p.y <= b.ur.y && push!(ids, node.id)
+    end
+    return isempty(ids) ? "" : ", in " * join(ids, ", ")
 end

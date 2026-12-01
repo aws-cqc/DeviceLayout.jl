@@ -72,7 +72,8 @@ _isregion_group(region::SubstructuringRegion, groupname) =
 _region_box_group(region::SubstructuringRegion) = string("_", region.name, "_box")
 
 """
-    substructuring_ops(region::SubstructuringRegion) -> (; postrender, post_fragment)
+    substructuring_ops(region::SubstructuringRegion; redesign=false)
+        -> (; postrender, post_fragment)
 
 The rendering operations that split `region` off a solid model. `postrender` adds the region's
 box, to run after the operations whose results it splits and before the global fragmentation
@@ -80,6 +81,11 @@ box, to run after the operations whose results it splits and before the global f
 its part outside the region, which keeps the group's name, and its part inside, the group
 [`SolidModels.region_group`](@ref)`(region, name)`, and removes the box's group (`render!`'s
 `post_fragment_ops`). A group with no part outside the region is removed.
+
+With `redesign=true`, for a redesign of the region, `post_fragment` first restricts the model
+to the box ([`SolidModels.restrict_to_volume!`](@ref)) and fragments it again, which embeds
+the surfaces inside a volume (such as a bridge's deck) in the restricted volume, so that every
+group is the region's.
 
 A volume is inside the region if it is a fragment of the box. A surface is inside if all the
 volumes it bounds are, or, if it bounds none (a surface embedded in a volume, such as a
@@ -92,12 +98,19 @@ outside, are outside, and a surface in two groups goes to the same side in both.
 
     See [`SolidModels.SubstructuringRegion`](@ref).
 """
-function substructuring_ops(region::SubstructuringRegion)
+function substructuring_ops(region::SubstructuringRegion; redesign=false)
     box = _region_box_group(region)
-    return (;
-        postrender=[(box, _add_region_box!, (region,))],
-        post_fragment=[(box, _split_by_region!, (region,))]
-    )
+    split = (box, _split_by_region!, (region,))
+    post_fragment =
+        redesign ?
+        [(box, restrict_to_volume!, (box,)), (box, _fragment_again!, (box,)), split] :
+        [split]
+    return (; postrender=[(box, _add_region_box!, (region,))], post_fragment)
+end
+
+function _fragment_again!(sm::SolidModel, box)
+    _fragment_three_pass!(sm)
+    return dimtags(sm[box, 3])
 end
 
 function _add_region_box!(sm::SolidModel, region::SubstructuringRegion)
@@ -260,4 +273,323 @@ function substructuring_cost(
         unknowns,
         bytes=16 * unknowns * (unknowns + 1) ÷ 2
     )
+end
+
+"""
+    interface_group(region::SubstructuringRegion)
+
+The name of the group of Γ's faces in a redesign of `region`, which
+[`SolidModels.mesh_against_interface!`](@ref) creates: `region_group(region, "interface")`.
+
+!!! warning "Experimental API"
+
+    See [`SolidModels.SubstructuringRegion`](@ref).
+"""
+interface_group(region::SubstructuringRegion) = region_group(region, "interface")
+
+# Palace's interface file: a Gmsh 2.2 ASCII mesh of Γ's faces, all of one physical tag, with a
+# `$PalaceInterface` section of `key value` lines (version, model, geometric_order, order,
+# length_unit).
+function _read_interface(path::AbstractString)
+    header = Dict{String, String}()
+    nodes = Dict{Int, NTuple{3, Float64}}()
+    elements = Tuple{Int, Vector{Int}}[]  # (Gmsh element type, node numbers)
+    attributes = Set{Int}()
+    open(path) do io
+        while !eof(io)
+            line = strip(readline(io))
+            if line == "\$MeshFormat"
+                format = split(readline(io))
+                (format[1] == "2.2" && format[2] == "0") || error(
+                    "the interface file $path is not an ASCII Gmsh 2.2 mesh, as Palace writes"
+                )
+            elseif line == "\$PalaceInterface"
+                while (line = strip(readline(io))) != "\$EndPalaceInterface"
+                    key, value = split(line; limit=2)
+                    header[key] = strip(value)
+                end
+            elseif line == "\$Nodes"
+                for _ = 1:parse(Int, readline(io))
+                    n, x, y, z = split(readline(io))
+                    nodes[parse(Int, n)] = parse.(Float64, (x, y, z))
+                end
+            elseif line == "\$Elements"
+                for _ = 1:parse(Int, readline(io))
+                    fields = parse.(Int, split(readline(io)))
+                    ntags = fields[3]
+                    push!(attributes, fields[4])
+                    push!(elements, (fields[2], fields[(4 + ntags):end]))
+                end
+            end
+        end
+    end
+    haskey(header, "version") ||
+        error("the interface file $path has no \$PalaceInterface section, as Palace writes")
+    length(attributes) == 1 ||
+        error("the faces of the interface file $path are not of one physical tag")
+    return (;
+        version=parse(Int, header["version"]),
+        model=get(header, "model", ""),
+        geometric_order=parse(Int, header["geometric_order"]),
+        order=parse(Int, header["order"]),
+        length_unit=parse(Float64, header["length_unit"]),
+        attribute=only(attributes),
+        nodes,
+        elements
+    )
+end
+
+# The tolerance (in μm) within which a node of the interface file is on an entity of the model,
+# and the grid its coordinates are matched on.
+const _INTERFACE_TOL = 1e-6
+_node_key(x) = Tuple(round.(Int, x ./ _INTERFACE_TOL))
+
+_below(dt) =
+    [(dt[1] - 1, abs(t)) for (_, t) in gmsh.model.getBoundary([dt], false, false, false)]
+
+# Whether the point `x` is on the entity `dt`, of bounding box `box`, within the tolerance: its
+# closest point on the entity's (untrimmed) curve or surface is within it, and a face holds it.
+function _on_entity(dt, box, x)
+    tol = 10 * _INTERFACE_TOL
+    all(box[i] - tol <= x[i] <= box[i + 3] + tol for i = 1:3) || return false
+    dt[1] == 0 && return sum(abs2, gmsh.model.getValue(0, dt[2], Float64[]) .- x) <= tol^2
+    c, _ = gmsh.model.getClosestPoint(dt..., collect(x))
+    sum(abs2, c .- x) <= tol^2 || return false
+    return dt[1] != 2 || gmsh.model.isInside(dt..., collect(x)) == 1
+end
+
+"""
+    mesh_against_interface!(sm::SolidModel, region::SubstructuringRegion, path)
+
+Mesh `sm`, a redesign of `region` rendered with `SchematicDrivenLayout.with_region(target, record)`, against Γ as Palace discretized it, from its interface file `path`
+(`environment_interface.msh` among the offline run's outputs), and add the group of Γ's faces,
+[`SolidModels.interface_group`](@ref)`(region)`, with the file's tag.
+
+Γ's CAD faces are the faces of the model's boundary that the file's faces lie on. Γ's points,
+curves and faces get the file's nodes, each curve the edges of the file's faces along it, and
+the model is meshed against them, at the geometric order of the file (which must be
+`SolidModels.mesh_order()`), so that Γ comes out as in the file, its second-order nodes
+included. Returns `(; model, faces, triangles)`: the ID of the condensed model the file names,
+and Γ's CAD faces and its number of triangles.
+
+Errors name the position of a mismatch: a face of the file on no face of the model's boundary,
+a face of Γ that the file's faces do not cover, or a curve of Γ that the file's faces do not
+meet along (Γ's geometry, or a feature crossing Γ, differs from the offline run's).
+Quadrilateral faces of Γ are not supported.
+
+!!! warning "Experimental API"
+
+    See [`SolidModels.SubstructuringRegion`](@ref).
+"""
+function mesh_against_interface!(
+    sm::SolidModel,
+    region::SubstructuringRegion,
+    path::AbstractString
+)
+    gmsh.model.set_current(name(sm))
+    iface = _read_interface(path)
+    iface.version == 1 ||
+        error("the interface file $path is of version $(iface.version), not 1")
+    isapprox(iface.length_unit, 1e-6; rtol=1e-9) || error(
+        "the interface file $path is in units of $(iface.length_unit) m, not of μm as the model"
+    )
+    order = iface.geometric_order
+    order == round(Int, mesh_order()) || error(
+        "Γ in the interface file $path is of geometric order $order: set " *
+        "`SolidModels.mesh_order($order)` before meshing against it"
+    )
+    npe = order == 1 ? 3 : 6
+    all(e -> e[1] == (order == 1 ? 2 : 9), iface.elements) ||
+        error("the faces of the interface file $path are not all triangles")
+    gamma = interface_group(region)
+    for (groupname, pg) in dimgroupdict(sm, 2)
+        groupname != gamma &&
+            pg.grouptag == iface.attribute &&
+            error(
+                "the tag $(iface.attribute) of Γ's faces in $path is that of the group $groupname"
+            )
+    end
+    coords(t) = iface.nodes[t]
+    triangles = [nodes[1:npe] for (_, nodes) in iface.elements]
+    position(x) = round.(x, digits=3)
+
+    # Γ's CAD faces: the faces of the model's boundary that the file's faces lie on.
+    boundary = [
+        (Int32(2), s) for (_, s) in kernel(sm).getEntities(2) if
+        length(gmsh.model.getAdjacencies(2, s)[1]) == 1
+    ]
+    box = Dict(e => gmsh.model.getBoundingBox(e...) for e in boundary)
+    face_of = map(triangles) do tri
+        c = Tuple(sum(collect(coords(t)) for t in tri[1:3]) ./ 3)
+        k = findfirst(f -> _on_entity(f, box[f], c), boundary)
+        isnothing(k) && error(
+            "Γ's face at $(position(c)) μm in $path is on no face of the region's boundary: " *
+            "the region's geometry at Γ differs from that of the offline run"
+        )
+        return boundary[k]
+    end
+    faces = unique(face_of)
+    function area(tri)
+        u = collect(coords(tri[2])) .- coords(tri[1])
+        v = collect(coords(tri[3])) .- coords(tri[1])
+        return norm((
+            u[2] * v[3] - u[3] * v[2],
+            u[3] * v[1] - u[1] * v[3],
+            u[1] * v[2] - u[2] * v[1]
+        )) / 2
+    end
+    for f in faces
+        covered = sum(area(tri) for (i, tri) in enumerate(triangles) if face_of[i] == f)
+        a = kernel(sm).getMass(f...)
+        isapprox(covered, a; rtol=1e-6) || error(
+            "Γ's face around $(position(gmsh.model.occ.getCenterOfMass(f...))) μm is " *
+            "$(round(100 * covered / a, digits=2))% covered by the faces of $path: the " *
+            "region's geometry at Γ differs from that of the offline run"
+        )
+    end
+    curves = unique(c for f in faces for c in _below(f))
+    points = unique(p for c in curves for p in _below(c))
+    for e in [curves; points]
+        box[e] = gmsh.model.getBoundingBox(e...)
+    end
+
+    # The entity of each of the file's nodes, the lowest dimension first.
+    owner = Dict{Int, Tuple{Int32, Int32}}()
+    for e in [points; curves], tri in triangles, t in tri[1:3]
+        haskey(owner, t) || (_on_entity(e, box[e], coords(t)) && (owner[t] = e))
+    end
+    for (i, tri) in enumerate(triangles), t in tri[1:3]
+        haskey(owner, t) || (owner[t] = face_of[i])
+    end
+    # Each curve's mesh: the edges of the file's faces along it, which are the edges of only
+    # one face of the file on a CAD face (the boundary of its patch of faces). Of the curves of
+    # the CAD face that hold an edge's ends, the nearest to its middle holds the edge.
+    lines = Dict{Tuple{Int32, Int32}, Set{Tuple{Int, Int}}}()
+    closure = Dict(c => Set([c; _below(c)]) for c in curves)
+    for f in faces
+        count = Dict{Tuple{Int, Int}, Int}()
+        middle = Dict{Tuple{Int, Int}, NTuple{3, Float64}}()
+        for (i, tri) in enumerate(triangles)
+            face_of[i] == f || continue
+            for (a, b, m) in ((1, 2, 4), (2, 3, 5), (3, 1, 6))
+                edge = minmax(tri[a], tri[b])
+                count[edge] = get(count, edge, 0) + 1
+                middle[edge] =
+                    npe == 6 ? coords(tri[m]) :
+                    Tuple((collect(coords(tri[a])) .+ coords(tri[b])) ./ 2)
+            end
+        end
+        for (edge, n) in count
+            n == 1 || continue
+            holding = [c for c in _below(f) if all(t -> owner[t] in closure[c], edge)]
+            isempty(holding) && error(
+                "Γ's edge at $(position(middle[edge])) μm in $path is on no curve of Γ's " *
+                "face: the region's geometry at Γ differs from that of the offline run"
+            )
+            distance(c) = sum(
+                abs2,
+                gmsh.model.getClosestPoint(c..., collect(middle[edge]))[1] .- middle[edge]
+            )
+            push!(get!(lines, argmin(distance, holding), Set{Tuple{Int, Int}}()), edge)
+        end
+    end
+    for c in curves
+        haskey(lines, c) && continue
+        x = gmsh.model.getValue(c..., [sum(gmsh.model.getParametrizationBounds(c...)) / 2])
+        error(
+            "Γ's curve at $(position(x)) μm meets no face of the interface file $path along " *
+            "it: a feature crossing Γ, or touching it, differs from the offline run's"
+        )
+    end
+
+    element_order = get_gmsh_number("Mesh.ElementOrder")
+    only_empty = get_gmsh_number("Mesh.MeshOnlyEmpty")
+    try
+        set_gmsh_option("Mesh.ElementOrder", 1)
+        set_gmsh_option("Mesh.MeshOnlyEmpty", 1)
+        tags = Dict{Int, Int}()
+        _add_interface_nodes!(tags, owner, coords, (0, 1))
+        for (c, edges) in lines
+            gmsh.model.mesh.addElementsByType(
+                c[2],
+                1,
+                Int[],
+                [tags[t] for e in edges for t in e]
+            )
+        end
+        gmsh.model.mesh.generate(2)
+        gmsh.model.mesh.clear(faces)
+        # Meshing can renumber the nodes of the curves: their tags as they are now.
+        by_key = Dict(_node_key(coords(t)) => t for t in keys(owner))
+        empty!(tags)
+        for e in [curves; points]
+            nodetags, xyz, _ = gmsh.model.mesh.getNodes(e..., true)
+            for i in eachindex(nodetags)
+                t = get(by_key, _node_key(xyz[(3i - 2):(3i)]), nothing)
+                isnothing(t) || (tags[t] = Int(nodetags[i]))
+            end
+        end
+        _add_interface_nodes!(tags, owner, coords, (2,))
+        for f in faces
+            nodes = [
+                tags[t] for (i, tri) in enumerate(triangles) if face_of[i] == f for
+                t in tri[1:3]
+            ]
+            gmsh.model.mesh.addElementsByType(f[2], 2, Int[], nodes)
+        end
+        gmsh.model.mesh.generate(3)
+        order == 2 && _set_interface_order2!(faces, triangles, coords)
+    finally
+        set_gmsh_option("Mesh.ElementOrder", element_order)
+        set_gmsh_option("Mesh.MeshOnlyEmpty", only_empty)
+    end
+    sm[gamma] = faces
+    reindex_physical_groups!(
+        sm;
+        group_tags=merge(physical_group_tags(sm), Dict((gamma, 2) => iface.attribute))
+    )
+    return (; model=iface.model, faces, triangles=length(triangles))
+end
+
+# Raise the mesh to order 2, and set Γ's second-order nodes to the file's: raising the order
+# reproduces them to rounding only.
+function _set_interface_order2!(faces, triangles, coords)
+    gmsh.model.mesh.setOrder(2)
+    mid = Dict{Tuple{NTuple{3, Int}, NTuple{3, Int}}, NTuple{3, Float64}}()
+    for tri in triangles, (a, b, m) in ((1, 2, 4), (2, 3, 5), (3, 1, 6))
+        mid[minmax(_node_key(coords(tri[a])), _node_key(coords(tri[b])))] = coords(tri[m])
+    end
+    for f in faces
+        _, _, conn = gmsh.model.mesh.getElements(f...)
+        for nodes in conn, i = 1:6:length(nodes)
+            for (a, b, m) in ((1, 2, 4), (2, 3, 5), (3, 1, 6))
+                xa = gmsh.model.mesh.getNode(nodes[i + a - 1])[1]
+                xb = gmsh.model.mesh.getNode(nodes[i + b - 1])[1]
+                x = collect(mid[minmax(_node_key(xa), _node_key(xb))])
+                _, _, dim, tag = gmsh.model.mesh.getNode(nodes[i + m - 1])
+                uv = dim > 0 ? gmsh.model.getParametrization(dim, tag, x) : Float64[]
+                gmsh.model.mesh.setNode(nodes[i + m - 1], x, uv)
+            end
+        end
+    end
+    return nothing
+end
+
+# Add the file's nodes owned by entities of the given dimensions to the model, numbered after
+# its nodes, with their parametric coordinates on their entities.
+function _add_interface_nodes!(tags, owner, coords, dims)
+    by_entity = Dict{Tuple{Int32, Int32}, Vector{Int}}()
+    for (t, e) in owner
+        e[1] in dims && !haskey(tags, t) && push!(get!(by_entity, e, Int[]), t)
+    end
+    next = Int(gmsh.model.mesh.getMaxNodeTag())
+    for (e, ts) in sort!(collect(by_entity))
+        xyz = Float64[x for t in ts for x in coords(t)]
+        for t in ts
+            tags[t] = (next += 1)
+        end
+        uv = e[1] > 0 ? gmsh.model.getParametrization(e..., xyz) : Float64[]
+        gmsh.model.mesh.addNodes(e..., [tags[t] for t in ts], xyz, uv)
+    end
+    return tags
 end

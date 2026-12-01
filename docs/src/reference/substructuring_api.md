@@ -24,4 +24,8 @@ against Γ as the solver discretized it. None of these names is exported.
     SchematicDrivenLayout.with_region
     SchematicDrivenLayout.DesignRecord
     SchematicDrivenLayout.write_design_record
+    SchematicDrivenLayout.check_design
+    SchematicDrivenLayout.interface_tag
+    SolidModels.interface_group
+    SolidModels.mesh_against_interface!
 ```

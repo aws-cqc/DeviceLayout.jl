@@ -327,9 +327,32 @@ end
 # Keyword arguments that `render!(sm, sch, target)` consumes itself rather than passing on.
 _without_schematic_options(kw) = (;
     (
-        k => v for (k, v) in pairs(kw) if !(k in (:post_fragment_ops, :component_fragment))
+        k => v for (k, v) in pairs(kw) if !(
+            k in (
+                :post_fragment_ops,
+                :component_fragment,
+                :neighborhood,
+                :substructuring_region
+            )
+        )
     )...
 )
+
+# The rectangle of a redesigned substructuring region rendered with `neighborhood=true`, or
+# `nothing`.
+function _neighborhood(target::Target, kwargs)
+    get(kwargs, :neighborhood, get(target.rendering_options, :neighborhood, false)) ||
+        return nothing
+    region = get(target.rendering_options, :substructuring_region, nothing)
+    isnothing(region) && throw(
+        ArgumentError(
+            "`neighborhood=true` renders the neighborhood of a redesigned substructuring " *
+            "region: render with a target from `with_region(target, record)`"
+        )
+    )
+    x1, y1, _, x2, y2, _ = region.box
+    return Rectangle(Point(x1, y1), Point(x2, y2))
+end
 
 bounding_layers(t::SolidModelTarget) = t.bounding_layers
 
@@ -465,6 +488,11 @@ conformal with the rest of the model:
 `post_fragment_ops` run after the components' operations, so that for example
 [`SolidModels.apply_precedence`](@ref) sees the imported parts already conformal.
 
+With `neighborhood=true` (a keyword or a rendering option), a target from
+[`SchematicDrivenLayout.with_region`](@ref)`(target, record)` renders only the elements whose
+bounds meet the redesigned region, with the mesh sizes of a render of the whole (see the
+`neighborhood` keyword of `render!(::SolidModel, ::CoordinateSystem)`).
+
 A large part that is already conformal inside can be imported faster by hand: an [`SolidModels.import_solid!`](@ref) in `post_fragment_ops`, followed by a
 `fragment_near!` of the parts that touch it rather than of the large part itself.
 """
@@ -521,6 +549,7 @@ function render!(sm::SolidModel, sch::Schematic, target::Target; strict=:error, 
                     postrender_ops=postrender_ops,
                     post_fragment_ops=post_fragment_ops,
                     map_meta=_map_meta_fn(target),
+                    neighborhood=_neighborhood(target, kwargs),
                     options...
                 )
             end

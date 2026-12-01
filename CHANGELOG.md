@@ -28,11 +28,22 @@ The format of this changelog is based on
     `SchematicDrivenLayout.write_design_record` and `DesignRecord` the record of an offline
     render that redesigns of the region are checked against: the region, the groups' tags,
     the mesh settings, the layer stack and the layout.
+  - Experimental redesigns of a substructuring region, meshed against Γ as the solver
+    discretized it: `SchematicDrivenLayout.check_design(sch, record, target)` compares a
+    redesign with the offline design before rendering it (the layout outside the region and
+    where features cross Γ, by an XOR with the offline layout, each difference told by layer
+    and position; the layer stack); `with_region(target, record)` renders the
+    redesign restricted to the region, its groups keeping the offline render's tags; and
+    `SolidModels.mesh_against_interface!(sm, region, path)` meshes it against Γ from the
+    solver's interface file (Palace's `environment_interface.msh`), so that Γ's triangles and
+    second-order nodes are the file's, with Γ's faces in the group
+    `SolidModels.interface_group(region)` of the file's tag.
   - `render!(sm::SolidModel, ...)` accepts `neighborhood`, a `Rectangle`: only the elements
     whose bounds meet it are added to the model, while the mesh-size control points come
     from all elements, so that the mesh sizes near it are those of a render of the whole.
     Operations whose groups such a partial render lacks report it as debug messages instead
-    of errors.
+    of errors. `render!(sm, sch, target; neighborhood=true)` renders the neighborhood of a
+    redesigned substructuring region.
 
 ### Changed
 
