@@ -29,6 +29,10 @@ The format of this changelog is based on
     BSpline on the same end vertices, however far apart they were, so a face bounded by both
     could have zero area. They now merge only if their midpoints are within
     `vertex_merge_atol`.
+  - `SolidModels.restrict_to_volume!` no longer fails with `Unknown OpenCASCADE entity` when
+    the model keeps entities that OpenCASCADE no longer has, as the global fragmentation of
+    `render!` can leave behind, for example when it runs in `post_fragment_ops`. It
+    restricts the entities OpenCASCADE has, and drops the others from their groups.
 
 ### Deprecated
 

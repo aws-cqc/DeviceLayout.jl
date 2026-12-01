@@ -2419,6 +2419,31 @@ end
     end
 end
 
+@testitem "restrict_to_volume! skips entities OpenCASCADE no longer has" setup =
+    [CommonTestSetup] begin
+    using DeviceLayout.SolidModels
+    import DeviceLayout.SolidModels: gmsh, dimtags
+
+    # The model can keep entities that OpenCASCADE no longer has, as the global fragmentation
+    # of `render!` can leave them. A discrete entity, which OpenCASCADE never had, stands in.
+    sm = SolidModel("restrict_stale"; overwrite=true)
+    big = gmsh.model.occ.addBox(0, 0, 0, 10, 10, 10)
+    plane = gmsh.model.occ.addRectangle(0, 0, 4, 10, 10)
+    small = gmsh.model.occ.addBox(2, 2, 2, 4, 4, 4)
+    gmsh.model.occ.synchronize()
+    stale = gmsh.model.addDiscreteEntity(2)
+    sm["big"] = [(3, big)]
+    sm["plane"] = [(2, plane), (2, stale)]
+    sm["small"] = [(3, small)]
+
+    SolidModels.restrict_to_volume!(sm, "small")
+    measure(groupname, dim) =
+        sum(gmsh.model.occ.getMass(dim, tag) for (_, tag) in dimtags(sm[groupname, dim]))
+    @test measure("big", 3) ≈ 64
+    @test measure("plane", 2) ≈ 16
+    @test !((2, stale) in dimtags(sm["plane", 2]))
+end
+
 @testitem "SolidModel verbose rendering (#266)" setup = [CommonTestSetup, QuietGmshSetup] begin
     using Logging
     cs = CoordinateSystem("verbose", nm)
