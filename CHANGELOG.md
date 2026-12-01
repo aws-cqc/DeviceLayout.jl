@@ -6,6 +6,8 @@ The format of this changelog is based on
 
 ## Unreleased
 
+## 1.24.0 (2026-12-01)
+
 ### Changed
 
   - Polygon clipping and offsetting use Clipper2 2.0.1, through Clipper.jl 0.7, instead of
