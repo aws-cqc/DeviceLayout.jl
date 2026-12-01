@@ -22,10 +22,14 @@ for x in (:extent, :width, :trace, :gap)
         return Base.Fix1(($x), s)
     end
 end
-# At a boundary, `s(t)` gives the following substyle, but the end of a segment is drawn with the
-# preceding one. Look just inside the segment to choose the substyle, so that this also holds
-# after rounding error, but use the exact length into it where possible.
-function cross_section_at(s::AbstractCompoundStyle, t, initial)
+cross_section_at(s::AbstractCompoundStyle, t, initial) =
+    cross_section_at(substyle_at(s, t, initial)..., initial)
+
+# The drawn substyle of `s` just after (`initial`) or just before pathlength `t`, and the length
+# into that substyle. At a boundary, `s(t)` gives the following substyle, but the end of a
+# segment is drawn with the preceding one. Look just inside the segment to choose the substyle,
+# so that this also holds after rounding error, but use the exact length into it where possible.
+function substyle_at(s::AbstractCompoundStyle, t, initial)
     sty, t_into = s(t)
     # In the unit of `t`, since substyles may be functions of it
     δ = oftype(float(t), 1e-6 * DeviceLayout.onenanometer(typeof(t)))
@@ -42,8 +46,7 @@ function cross_section_at(s::AbstractCompoundStyle, t, initial)
             sty, t_into = sty_inside, t_inside + δ
         end
     end
-    sty, t_into = _skip_virtual(s, sty, t, t_into, initial)
-    return cross_section_at(sty, t_into, initial)
+    return _skip_virtual(s, sty, t, t_into, initial)
 end
 _skip_virtual(s::AbstractCompoundStyle, sty, t, t_into, initial) = (sty, t_into)
 

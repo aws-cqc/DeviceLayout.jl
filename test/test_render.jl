@@ -965,19 +965,18 @@
         c = Cell("halo", nm)
         render!(c, hp)
         flatten!(c)
-        @test length(c.elements) == 5 # 3 rectangles + 1 double halo rectangle + one overlay + 0 terminations
-        # Overlay halos currently don't get terminations, normally a final segment gets 1
-        # Not ideal but they don't track neighbors in this implementation
+        @test length(c.elements) == 6 # 3 rectangles + 1 double halo rectangle + one overlay + 1 termination
+        # Overlays at the ends of the path, including inside its compound style, get terminations
         hp = halo(path, 2μm)
         c = Cell("halo", nm)
         render!(c, hp)
         flatten!(c)
-        @test length(c.elements) == 17 # 4 rectangles + 11 traces + 2 terminations
+        @test length(c.elements) == 23 # 4 rectangles + 11 traces + 8 terminations
         @test count(c.element_metadata .== GDSMeta(0)) == 5 # original path + terminations
         @test count(c.element_metadata .== GDSMeta(1)) == 4 # rectangles
-        @test count(c.element_metadata .== GDSMeta(2)) == 4 # 3 overlays + halo overlay reference
-        @test count(c.element_metadata .== GDSMeta(3)) == 1 # 1 overlay
-        @test count(c.element_metadata .== GDSMeta(4)) == 3 # final overlay
+        @test count(c.element_metadata .== GDSMeta(2)) == 7 # 3 overlays + halo overlay reference + terminations
+        @test count(c.element_metadata .== GDSMeta(3)) == 2 # 1 overlay + termination
+        @test count(c.element_metadata .== GDSMeta(4)) == 5 # final overlay + terminations
     end
 
     @testset "OffsetSegments" begin

@@ -54,6 +54,14 @@ The format of this changelog is based on
   - Small `offset`s of polygons with a sharp corner no longer leave the corner's vertex in
     place, and square and miter offsets no longer cut into a sharp tip that follows a
     nearly straight vertex.
+  - `halo` of a path extends the halos of overlays at its ends past the path's ends, like the
+    halo of the path's own style, including with `only_layers` or `ignore_layers` that select
+    only the overlays. This includes overlays inside the compound style of a simplified first
+    or last segment. An overlay on a path's final sharp corner no longer changes the halo of
+    the path itself.
+  - `halo` of a path whose own layer is excluded by `only_layers` or `ignore_layers` no longer
+    leaves its generic tapers resolved.
+  - `flatten` with a finite `max_copy` no longer throws a `KeyError` for paths with overlays.
 
 ## 1.23.0 (2026-11-30)
 
