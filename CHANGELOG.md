@@ -15,6 +15,19 @@ The format of this changelog is based on
     attribute numbers, still applies after groups are added. Without it, a render with
     `retained_physical_groups` numbers groups by dimension and then by name, so that a new
     group can renumber the others.
+  - Experimental substructuring: `SolidModels.SubstructuringRegion`, a box split off a solid
+    model so that a solver (such as Palace) condenses the rest of the model, the
+    environment, onto the interface Γ between them once and then solves redesigns of the
+    region alone. `SchematicDrivenLayout.with_region(target, region)` adds the operations of
+    `SolidModels.substructuring_ops(region)` to a `SolidModelTarget`: rendered with it, the
+    parts inside the box of the groups of dimension 2 and 3 are the groups
+    `"region/<name>"` (`SolidModels.region_group`), retained where the target retains
+    `<name>`, and the box itself is not retained, so retained groups don't overlap.
+    `SolidModels.interface_faces` gives Γ's faces, `SolidModels.substructuring_cost` the
+    size of Γ's mesh and of a condensed model on it, and
+    `SchematicDrivenLayout.write_design_record` and `DesignRecord` the record of an offline
+    render that redesigns of the region are checked against: the region, the groups' tags,
+    the mesh settings, the layer stack and the layout.
 
 ### Changed
 

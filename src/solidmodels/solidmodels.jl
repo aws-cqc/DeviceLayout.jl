@@ -566,6 +566,7 @@ end
 include("render.jl")
 include("postrender.jl")
 include("import.jl")
+include("substructuring.jl")
 include("conformal/conformal.jl")
 
 using .ConformalRender: render_conformal!, ConformalRenderContext, add_conformal_loop!
