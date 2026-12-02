@@ -83,9 +83,9 @@ its part outside the region, which keeps the group's name, and its part inside, 
 `post_fragment_ops`). A group with no part outside the region is removed.
 
 With `redesign=true`, for a redesign of the region, `post_fragment` first restricts the model
-to the box ([`SolidModels.restrict_to_volume!`](@ref)) and fragments it again, which embeds
-the surfaces inside a volume (such as a bridge's deck) in the restricted volume, so that every
-group is the region's.
+to the box ([`SolidModels.restrict_to_volume!`](@ref)), so that every group is the region's.
+OpenCASCADE's intersection keeps the interfaces conformal: a surface embedded in a volume
+(such as a bridge's deck) stays embedded in the restricted volume.
 
 A volume is inside the region if it is a fragment of the box. A surface is inside if all the
 volumes it bounds are, or, if it bounds none (a surface embedded in a volume, such as a
@@ -101,16 +101,8 @@ outside, are outside, and a surface in two groups goes to the same side in both.
 function substructuring_ops(region::SubstructuringRegion; redesign=false)
     box = _region_box_group(region)
     split = (box, _split_by_region!, (region,))
-    post_fragment =
-        redesign ?
-        [(box, restrict_to_volume!, (box,)), (box, _fragment_again!, (box,)), split] :
-        [split]
+    post_fragment = redesign ? [(box, restrict_to_volume!, (box,)), split] : [split]
     return (; postrender=[(box, _add_region_box!, (region,))], post_fragment)
-end
-
-function _fragment_again!(sm::SolidModel, box)
-    _fragment_three_pass!(sm)
-    return dimtags(sm[box, 3])
 end
 
 function _add_region_box!(sm::SolidModel, region::SubstructuringRegion)
@@ -190,7 +182,7 @@ function interface_faces(sm::SolidModel, region::SubstructuringRegion)
         "the model has no volume in a group of the substructuring region \"$(region.name)\""
     )
     faces = Tuple{Int32, Int32}[]
-    for (_, s) in gmsh.model.getEntities(2)
+    for (_, s) in kernel(sm).getEntities(2)
         up = gmsh.model.getAdjacencies(2, s)[1]
         length(up) == 2 && count(in(inside), up) == 1 && push!(faces, (2, s))
     end
@@ -359,11 +351,20 @@ function _on_entity(dt, box, x)
 end
 
 """
-    mesh_against_interface!(sm::SolidModel, region::SubstructuringRegion, path)
+    mesh_against_interface!(sm::SolidModel, region::SubstructuringRegion, path;
+                            group_tags=SolidModels.physical_group_tags(sm))
+    mesh_against_interface!(sm::SolidModel, record::SchematicDrivenLayout.DesignRecord, path)
 
 Mesh `sm`, a redesign of `region` rendered with `SchematicDrivenLayout.with_region(target, record)`, against Γ as Palace discretized it, from its interface file `path`
 (`environment_interface.msh` among the offline run's outputs), and add the group of Γ's faces,
 [`SolidModels.interface_group`](@ref)`(region)`, with the file's tag.
+
+The groups of `group_tags` (with a record, the offline model's) keep their tags, and the
+others, groups the offline model lacks, are numbered above Γ's tag: Palace gives the boundary
+attributes it generates itself (at material interfaces, then Γ's) the numbers above the
+offline mesh's, and a boundary condition on a new group must not apply to the collar's faces
+of these attributes. So write the solver's configuration of a redesign from
+`SolidModels.attributes(sm)` after meshing it against Γ.
 
 Γ's CAD faces are the faces of the model's boundary that the file's faces lie on. Γ's points,
 curves and faces get the file's nodes, each curve the edges of the file's faces along it, and
@@ -373,8 +374,9 @@ included. Returns `(; model, faces, triangles)`: the ID of the condensed model t
 and Γ's CAD faces and its number of triangles.
 
 Errors name the position of a mismatch: a face of the file on no face of the model's boundary,
-a face of Γ that the file's faces do not cover, or a curve of Γ that the file's faces do not
-meet along (Γ's geometry, or a feature crossing Γ, differs from the offline run's).
+an edge of the file's faces on no curve of Γ (so a face of Γ the file's faces do not cover),
+a curve of Γ that the file's faces do not meet along, or a curve or point embedded in a face
+of Γ (Γ's geometry, or a feature crossing or touching Γ, differs from the offline run's).
 Quadrilateral faces of Γ are not supported.
 
 !!! warning "Experimental API"
@@ -384,7 +386,8 @@ Quadrilateral faces of Γ are not supported.
 function mesh_against_interface!(
     sm::SolidModel,
     region::SubstructuringRegion,
-    path::AbstractString
+    path::AbstractString;
+    group_tags=physical_group_tags(sm)
 )
     gmsh.model.set_current(name(sm))
     iface = _read_interface(path)
@@ -402,11 +405,13 @@ function mesh_against_interface!(
     all(e -> e[1] == (order == 1 ? 2 : 9), iface.elements) ||
         error("the faces of the interface file $path are not all triangles")
     gamma = interface_group(region)
-    for (groupname, pg) in dimgroupdict(sm, 2)
-        groupname != gamma &&
-            pg.grouptag == iface.attribute &&
+    for ((groupname, dim), tag) in group_tags
+        dim == 2 &&
+            groupname != gamma &&
+            tag == iface.attribute &&
             error(
-                "the tag $(iface.attribute) of Γ's faces in $path is that of the group $groupname"
+                "the tag $(iface.attribute) of Γ's faces in $path is that of the group " *
+                "$groupname: the interface file is not of the offline model of these groups"
             )
     end
     coords(t) = iface.nodes[t]
@@ -429,22 +434,12 @@ function mesh_against_interface!(
         return boundary[k]
     end
     faces = unique(face_of)
-    function area(tri)
-        u = collect(coords(tri[2])) .- coords(tri[1])
-        v = collect(coords(tri[3])) .- coords(tri[1])
-        return norm((
-            u[2] * v[3] - u[3] * v[2],
-            u[3] * v[1] - u[1] * v[3],
-            u[1] * v[2] - u[2] * v[1]
-        )) / 2
-    end
+    # The file's faces mesh Γ's faces against their boundary curves only.
     for f in faces
-        covered = sum(area(tri) for (i, tri) in enumerate(triangles) if face_of[i] == f)
-        a = kernel(sm).getMass(f...)
-        isapprox(covered, a; rtol=1e-6) || error(
-            "Γ's face around $(position(gmsh.model.occ.getCenterOfMass(f...))) μm is " *
-            "$(round(100 * covered / a, digits=2))% covered by the faces of $path: the " *
-            "region's geometry at Γ differs from that of the offline run"
+        isempty(gmsh.model.mesh.getEmbedded(f...)) || error(
+            "Γ's face around $(position(kernel(sm).getCenterOfMass(f...))) μm embeds a " *
+            "curve or a point, of a feature that touches Γ: the region's geometry at Γ " *
+            "differs from that of the offline run"
         )
     end
     curves = unique(c for f in faces for c in _below(f))
@@ -455,7 +450,8 @@ function mesh_against_interface!(
 
     # The entity of each of the file's nodes, the lowest dimension first.
     owner = Dict{Int, Tuple{Int32, Int32}}()
-    for e in [points; curves], tri in triangles, t in tri[1:3]
+    corners = unique(t for tri in triangles for t in tri[1:3])
+    for e in [points; curves], t in corners
         haskey(owner, t) || (_on_entity(e, box[e], coords(t)) && (owner[t] = e))
     end
     for (i, tri) in enumerate(triangles), t in tri[1:3]
@@ -463,7 +459,8 @@ function mesh_against_interface!(
     end
     # Each curve's mesh: the edges of the file's faces along it, which are the edges of only
     # one face of the file on a CAD face (the boundary of its patch of faces). Of the curves of
-    # the CAD face that hold an edge's ends, the nearest to its middle holds the edge.
+    # the CAD face that hold an edge's ends, the nearest to its middle holds the edge. An edge
+    # on none, or a curve with none, is a face of Γ the file's faces do not cover exactly.
     lines = Dict{Tuple{Int32, Int32}, Set{Tuple{Int, Int}}}()
     closure = Dict(c => Set([c; _below(c)]) for c in curves)
     for f in faces
@@ -544,10 +541,11 @@ function mesh_against_interface!(
         set_gmsh_option("Mesh.MeshOnlyEmpty", only_empty)
     end
     sm[gamma] = faces
-    reindex_physical_groups!(
-        sm;
-        group_tags=merge(physical_group_tags(sm), Dict((gamma, 2) => iface.attribute))
+    pinned = Dict{Tuple{String, Int}, Int}(
+        (String(n), Int(d)) => t for ((n, d), t) in group_tags
     )
+    pinned[(gamma, 2)] = iface.attribute
+    reindex_physical_groups!(sm; group_tags=pinned)
     return (; model=iface.model, faces, triangles=length(triangles))
 end
 

@@ -1481,6 +1481,11 @@ function _render_orchestrator!(
     kwargs...
 ) where {T}
     DeviceLayout.warn_unknown_render_kwargs(kwargs)
+    neighborhood isa Union{Nothing, DeviceLayout.Rectangle} || throw(
+        ArgumentError(
+            "`neighborhood` must be a `Rectangle` or `nothing`, not $neighborhood"
+        )
+    )
     t_render = time_ns()
     reporter = _step_reporter(verbose)
     gmsh.model.set_current(name(sm))

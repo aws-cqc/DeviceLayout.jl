@@ -184,11 +184,12 @@ end
 
 @testitem "Redesigns of the region mesh against Γ" setup =
     [CommonTestSetup, QuietGmshSetup, SubstructuringSetup] begin
-    import .SchematicDrivenLayout: interface_tag
     import DeviceLayout.SolidModels: interface_group, mesh_against_interface!
 
-    # Γ as Palace writes it: the offline mesh's faces of Γ, with its physical tag.
-    function write_interface(path, sm, region, attribute)
+    # Γ as Palace writes it: the offline mesh's faces of Γ, with the attribute Palace gives Γ,
+    # above those it generates at material interfaces.
+    gamma_attribute = 42
+    function write_interface(path, sm, region)
         nodes = Dict{Int, Vector{Float64}}()
         elements = Vector{Vector{Int}}()
         for f in interface_faces(sm, region)
@@ -223,7 +224,7 @@ end
                     " ",
                     order == 2 ? 9 : 2,
                     " 2 ",
-                    attribute,
+                    gamma_attribute,
                     " 1 ",
                     join(e, " ")
                 )
@@ -232,106 +233,169 @@ end
         end
         return elements, nodes
     end
-    # Γ's second-order triangles of a model, by their corners (rounded to 1e-6 μm).
-    function gamma_triangles(sm, region)
-        key(x) = Tuple(round.(Int, x .* 1e6))
+    key(x) = Tuple(round.(Int, x .* 1e6))
+    # The faces of the elements on the given faces, by their corners, with their other nodes.
+    function triangles_of(faces)
         tris = Dict{Any, Vector{Any}}()
-        for f in SolidModels.dimtags(sm[interface_group(region), 2])
-            _, _, conn = gmsh.model.mesh.getElements(f...)
-            for c in conn, i = 1:6:length(c)
-                xs = [gmsh.model.mesh.getNode(n)[1] for n in c[i:(i + 5)]]
-                tris[Tuple(sort(key.(xs[1:3])))] = key.(xs[4:6])
+        for f in faces
+            types, _, conn = gmsh.model.mesh.getElements(f...)
+            for (type, c) in zip(types, conn)
+                npe = gmsh.model.mesh.getElementProperties(type)[4]
+                for i = 1:npe:length(c)
+                    xs = [key(gmsh.model.mesh.getNode(n)[1]) for n in c[i:(i + npe - 1)]]
+                    tris[Tuple(sort(xs[1:3]))] = xs[4:end]
+                end
             end
         end
         return tris
     end
+    # Whether the triangles of the given faces are faces of the mesh's tetrahedra.
+    function conforming(faces)
+        tetfaces = Set{Any}()
+        for (_, t) in gmsh.model.getEntities(3)
+            types, _, conn = gmsh.model.mesh.getElements(3, t)
+            for (type, c) in zip(types, conn)
+                npe = gmsh.model.mesh.getElementProperties(type)[4]
+                for i = 1:npe:length(c), f in ((1, 2, 3), (1, 2, 4), (1, 3, 4), (2, 3, 4))
+                    push!(tetfaces, Tuple(sort(c[i - 1 .+ collect(f)])))
+                end
+            end
+        end
+        return all(faces) do f
+            _, _, conn = gmsh.model.mesh.getElements(f...)
+            return all(conn) do c
+                npe = length(c) ÷ length(gmsh.model.mesh.getElements(f...)[2][1])
+                return all(i -> Tuple(sort(c[i:(i + 2)])) in tetfaces, 1:npe:length(c))
+            end
+        end
+    end
+    embedded_in_region(sm, groupname) = all(
+        in([
+            e for v in dimtags(sm["region/vacuum", 3]) for
+            e in gmsh.model.mesh.getEmbedded(v...)
+        ]),
+        dimtags(sm[groupname, 2])
+    )
 
-    # A patch on its own layer far from the region, which an operation of the target needs.
-    far_target = deepcopy(target)
-    push!(far_target.postrenderer, ("far", SolidModels.union_geom!, ("far", 2)))
-    function chip(; patch=false)
+    # A deck floating in the vacuum (as a bridge's), a pad layer that only a redesign has, and
+    # a patch on its own layer far from the region, which an operation of the target needs.
+    deck_tech = ProcessTechnology(
+        (;
+            sim=GDSMeta(1),
+            chip=GDSMeta(2),
+            metal=GDSMeta(3),
+            deck=GDSMeta(4),
+            pad=GDSMeta(5)
+        ),
+        (; height=(; sim=-200μm, deck=50μm), thickness=(; sim=500μm, chip=200μm))
+    )
+    deck_target = SolidModelTarget(
+        deck_tech;
+        bounding_layers=[:sim],
+        substrate_layers=[:chip],
+        postrender_ops=[
+            ("substrate", SolidModels.union_geom!, ("chip_extrusion", 3)),
+            ("vacuum", SolidModels.difference_geom!, ("sim_extrusion", "substrate", 3, 3)),
+            ("far", SolidModels.union_geom!, ("far", 2))
+        ],
+        retained_physical_groups=[
+            ("substrate", 3),
+            ("vacuum", 3),
+            ("metal", 2),
+            ("deck", 2),
+            ("pad", 2)
+        ]
+    )
+    function chip(; redesign=false)
         sch = strip_schematic(TestLogger())
-        render!(
-            sch.coordinate_system,
-            Rectangle(20μm, 20μm) + Point(400μm, 200μm),
-            SemanticMeta(:far)
-        )
-        patch && render!(
-            sch.coordinate_system,
-            Rectangle(30μm, 30μm) + Point(40μm, 30μm),
-            SemanticMeta(:metal)
-        )
+        cs = sch.coordinate_system
+        render!(cs, Rectangle(20μm, 20μm) + Point(400μm, 200μm), SemanticMeta(:far))
+        render!(cs, Rectangle(40μm, 40μm) + Point(-60μm, 20μm), SemanticMeta(:deck))
+        if redesign
+            render!(cs, Rectangle(30μm, 30μm) + Point(40μm, 30μm), SemanticMeta(:metal))
+            render!(cs, Rectangle(20μm, 20μm) + Point(40μm, -60μm), SemanticMeta(:pad))
+        end
         return sch
     end
     region = SubstructuringRegion(centered(Rectangle(200μm, 200μm)), (-100μm, 100μm))
-    SolidModels.mesh_order(2)
-    offline = SolidModel("offline"; overwrite=true)
-    sch = chip()
-    render!(offline, sch, with_region(far_target, region); strict=:warn)
-    record_path = joinpath(tdir, "chip_design.json")
-    write_design_record(record_path, sch, offline, far_target, region)
-    record = DesignRecord(record_path)
-    gmsh.model.mesh.generate(3)
-    interface_path = joinpath(tdir, "environment_interface.msh")
-    elements, nodes =
-        write_interface(interface_path, offline, region, interface_tag(record))
-    # One above the largest tag of the groups of dimension 2
-    @test interface_tag(record) ==
-          maximum(t for ((_, d), t) in record.group_tags if d == 2) + 1
 
-    redesign(neighborhood) = begin
-        sm = SolidModel("redesign"; overwrite=true)
-        render!(
-            sm,
-            chip(patch=true),
-            with_region(far_target, record);
-            neighborhood,
-            strict=:warn
-        )
-        return sm
-    end
-    @testset "the neighborhood is the region's" begin
-        whole, near = redesign(false), redesign(true)
-        names(sm) = Set(keys(SolidModels.physical_group_tags(sm)))
-        @test names(near) ==
-              names(whole) ==
-              Set([("region/substrate", 3), ("region/vacuum", 3), ("region/metal", 2)])
-        @test SolidModels.physical_group_tags(near) ==
-              Dict(k => record.group_tags[k] for k in names(near))
-        @test measure(near, "region/metal", 2) ≈ 200 * 20 + 30 * 30
-        for (groupname, dim) in names(near)
-            @test measure(near, groupname, dim) ≈ measure(whole, groupname, dim)
+    for order in (2, 1)
+        @testset "geometric order $order" begin
+            offline = SolidModel("offline"; overwrite=true)
+            SolidModels.mesh_order(order)
+            sch = chip()
+            render!(offline, sch, with_region(deck_target, region); strict=:warn)
+            record_path = joinpath(tdir, "chip_design_$order.json")
+            write_design_record(record_path, sch, offline, deck_target, region)
+            record = DesignRecord(record_path)
+            @test !haskey(record.group_tags, ("region/pad", 2))
+            gmsh.model.mesh.generate(3)
+            # The deck, in no volume's boundary, is the region's, embedded in its vacuum.
+            @test embedded_in_region(offline, "region/deck")
+            @test conforming(dimtags(offline["region/deck", 2]))
+            interface_path = joinpath(tdir, "environment_interface_$order.msh")
+            elements, nodes = write_interface(interface_path, offline, region)
+            frozen = triangles_of(interface_faces(offline, region))
+
+            redesign(neighborhood) = begin
+                sm = SolidModel("redesign"; overwrite=true)
+                SolidModels.mesh_order(order)
+                render!(
+                    sm,
+                    chip(redesign=true),
+                    with_region(deck_target, record);
+                    neighborhood,
+                    strict=:warn
+                )
+                return sm
+            end
+            if order == 2
+                whole, near = redesign(false), redesign(true)
+                names(sm) = Set(keys(SolidModels.physical_group_tags(sm)))
+                @test names(near) == names(whole)
+                @test measure(near, "region/metal", 2) ≈ 200 * 20 + 30 * 30
+                for (groupname, dim) in names(near)
+                    @test measure(near, groupname, dim) ≈ measure(whole, groupname, dim)
+                end
+            end
+            sm = redesign(true)
+            # Restricted to the region, the deck stays embedded in its vacuum.
+            @test embedded_in_region(sm, "region/deck")
+            result = mesh_against_interface!(sm, record, interface_path)
+            @test result.model == "0123abcd"
+            @test length(result.faces) == 10
+            @test result.triangles == length(elements)
+            @test triangles_of(dimtags(sm[interface_group(region), 2])) == frozen
+            @test conforming(dimtags(sm["region/deck", 2]))
+            # The offline groups keep their tags, and the new one is numbered above Γ's.
+            tags = SolidModels.physical_group_tags(sm)
+            @test tags[(interface_group(region), 2)] == gamma_attribute
+            for k in ("region/substrate", "region/vacuum", "region/metal", "region/deck")
+                dim = k in ("region/substrate", "region/vacuum") ? 3 : 2
+                @test tags[(k, dim)] == record.group_tags[(k, dim)]
+            end
+            @test tags[("region/pad", 2)] > gamma_attribute
         end
     end
 
-    @testset "Γ comes out as in the interface file" begin
-        sm = redesign(true)
-        result = mesh_against_interface!(sm, region, interface_path)
-        @test result.model == "0123abcd"
-        @test length(result.faces) == 10
-        @test result.triangles == length(elements)
-        @test sm[interface_group(region), 2].grouptag == interface_tag(record)
-        key(x) = Tuple(round.(Int, x .* 1e6))
-        frozen = Dict(
-            Tuple(sort([key(nodes[n]) for n in e[1:3]])) => [key(nodes[n]) for n in e[4:6]]
-            for e in elements
-        )
-        @test gamma_triangles(sm, region) == frozen
-        @test !isempty(gmsh.model.mesh.getElementsByType(11)[1])  # 10-node tetrahedra
-    end
-
     @testset "a mismatch is told by its position" begin
-        sm = redesign(true)
+        record = DesignRecord(joinpath(tdir, "chip_design_2.json"))
+        interface_path = joinpath(tdir, "environment_interface_2.msh")
+        sm = SolidModel("redesign"; overwrite=true)
         SolidModels.mesh_order(1)
+        render!(
+            sm,
+            chip(redesign=true),
+            with_region(deck_target, record);
+            neighborhood=true
+        )
         @test_throws "SolidModels.mesh_order(2)" mesh_against_interface!(
             sm,
-            region,
+            record,
             interface_path
         )
-        SolidModels.mesh_order(2)
         # The region shrunk in x: Γ's faces at x = ±100 μm are on no face of the boundary.
         small = SubstructuringRegion(centered(Rectangle(180μm, 200μm)), (-100μm, 100μm))
-        sm = SolidModel("small"; overwrite=true)
         small_record = DesignRecord(
             small,
             record.group_tags,
@@ -343,25 +407,21 @@ end
             record.layout_layers,
             record.devicelayout_version
         )
-        render!(
-            sm,
-            chip(),
-            with_region(far_target, small_record);
-            neighborhood=true,
-            strict=:warn
-        )
+        sm = SolidModel("small"; overwrite=true)
+        SolidModels.mesh_order(2)
+        render!(sm, chip(), with_region(deck_target, small_record); neighborhood=true)
         @test_throws "on no face of the region's boundary" mesh_against_interface!(
             sm,
-            small,
+            small_record,
             interface_path
         )
     end
     SolidModels.mesh_order(1)
 end
 
-@testitem "check_design compares the layout outside the region" setup =
+@testitem "check_design! compares the layout outside the region" setup =
     [CommonTestSetup, QuietGmshSetup, SubstructuringSetup] begin
-    import .SchematicDrivenLayout: check_design
+    import .SchematicDrivenLayout: check_design!
 
     function design(; patch=false, far=Point(400μm, 200μm), strip=20μm)
         logger = TestLogger()
@@ -398,22 +458,22 @@ end
     write_design_record(path, sch, sm, target, region)
     record = DesignRecord(path)
 
-    @test isnothing(check_design(design(), record, target))
+    @test isnothing(check_design!(design(), record, target))
     # Inside the region, anything may change.
-    @test isnothing(check_design(design(patch=true), record, target))
+    @test isnothing(check_design!(design(patch=true), record, target))
     # Outside, nothing: told by layer and position
-    @test_throws r"layer metal differs from the offline design near \(0\.41 mm, 0\.225 mm\)" check_design(
+    @test_throws r"layer metal differs from the offline design near \(0\.41 mm, 0\.225 mm\)" check_design!(
         design(far=Point(400μm, 210μm)),
         record,
         target
     )
     # nor where features cross Γ: the strip widened up to the region's boundary
-    @test_throws r"layer metal differs from the offline design near \(0\.1 mm, 0\.011 mm\)" check_design(
+    @test_throws r"layer metal differs from the offline design near \(0\.1 mm, 0\.011 mm\)" check_design!(
         design(strip=24μm),
         record,
         target
     )
-    @test_throws "the layer stack differs" check_design(
+    @test_throws "the layer stack differs" check_design!(
         design(),
         record,
         SolidModelTarget(
@@ -449,5 +509,36 @@ end
     render!(sm, sch, with_region(port_target, region); strict=:warn)
     write_design_record(path, sch, sm, port_target, region)
     @test haskey(DesignRecord(path).layout_layers, "port_1")
-    @test isnothing(check_design(port_design(), DesignRecord(path), port_target))
+    @test isnothing(check_design!(port_design(), DesignRecord(path), port_target))
+
+    # A layer above the region is compared everywhere, inside its footprint too.
+    top_tech = ProcessTechnology(
+        (; sim=GDSMeta(1), chip=GDSMeta(2), metal=GDSMeta(3), top=GDSMeta(4)),
+        (; height=(; sim=-200μm, top=150μm), thickness=(; sim=500μm, chip=200μm))
+    )
+    top_target = SolidModelTarget(
+        top_tech;
+        bounding_layers=[:sim],
+        substrate_layers=[:chip],
+        retained_physical_groups=[("sim_extrusion", 3), ("top", 2)]
+    )
+    function top_design(x)
+        sch = design()
+        render!(
+            sch.coordinate_system,
+            Rectangle(20μm, 20μm) + Point(x, 0μm),
+            SemanticMeta(:top)
+        )
+        return sch
+    end
+    sch = top_design(0μm)
+    sm = SolidModel("top"; overwrite=true)
+    render!(sm, sch, with_region(top_target, region); strict=:warn)
+    write_design_record(path, sch, sm, top_target, region)
+    @test isnothing(check_design!(top_design(0μm), DesignRecord(path), top_target))
+    @test_throws r"layer top differs from the offline design near \(0\.0[0-9]+ mm, 0\.01 mm\)" check_design!(
+        top_design(30μm),
+        DesignRecord(path),
+        top_target
+    )
 end

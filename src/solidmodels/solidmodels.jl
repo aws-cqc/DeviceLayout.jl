@@ -483,16 +483,17 @@ function reindex_physical_groups!(
     pinned = Dict{Tuple{String, Int}, Int}(
         (String(groupname), Int(dim)) => Int(tag) for ((groupname, dim), tag) in group_tags
     )
+    holder = Dict{Tuple{Int, Int}, String}()  # the group pinned to each (dimension, tag)
     for ((groupname, dim), tag) in pinned
         tag > 0 || throw(
             ArgumentError(
                 "the pinned tag of group ($groupname, $dim) is $tag, not positive"
             )
         )
-        others = [n for ((n, d), t) in pinned if d == dim && t == tag && n != groupname]
-        isempty(others) || throw(
+        other = get!(holder, (dim, tag), groupname)
+        other == groupname || throw(
             ArgumentError(
-                "groups ($groupname, $dim) and ($(first(others)), $dim) are pinned to the same tag $tag"
+                "groups ($other, $dim) and ($groupname, $dim) are pinned to the same tag $tag"
             )
         )
     end

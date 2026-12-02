@@ -4,9 +4,10 @@ Substructuring splits a region off a solid model, so that a solver such as Palac
 rest of the model, the environment, onto the interface Γ between them once, and then solves
 redesigns of the region alone. The steps go in the designer's script: offline, the region split
 off by the target (`with_region(target, region)`), the cost of the condensed model, and the
-design record; per redesign, the check against the record, the render of the region's
+design record; per redesign, the check against the record (`check_design!`), the render of the region's
 neighborhood (`with_region(target, record)`, with `neighborhood=true`), and the meshing
-against Γ as the solver discretized it. None of these names is exported.
+against Γ as the solver discretized it (`mesh_against_interface!(sm, record, path)`), after
+which the script writes the solver's configuration. None of these names is exported.
 
 ## Regions
 
@@ -24,8 +25,7 @@ against Γ as the solver discretized it. None of these names is exported.
     SchematicDrivenLayout.with_region
     SchematicDrivenLayout.DesignRecord
     SchematicDrivenLayout.write_design_record
-    SchematicDrivenLayout.check_design
-    SchematicDrivenLayout.interface_tag
+    SchematicDrivenLayout.check_design!
     SolidModels.interface_group
     SolidModels.mesh_against_interface!
 ```
