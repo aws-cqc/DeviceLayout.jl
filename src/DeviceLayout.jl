@@ -7,9 +7,12 @@ using UUIDs
 include("units.jl")
 export PreferredUnits
 
+# DeviceLayout's own `Clipper` module (Clipper1 names over Clipper.jl 0.7, #199). The rest
+# of `src/` refers to `Clipper.X` and means this module.
+include("clipper_compat.jl")
+import .Clipper
+
 import StaticArrays
-import Clipper
-import Clipper: libcclipper
 import ThreadSafeDicts: ThreadSafeDict
 
 import Base: length, show, eltype
@@ -54,8 +57,6 @@ const ccwerrboundB   = (2.0 + 12.0 * epsilon) * epsilon
 const ccwerrboundC   = (9.0 + 64.0 * epsilon) * epsilon * epsilon
 
 function __init__()
-    # To ensure no crashes
-    global _clip = Ref(Clipper.Clip())
     # The magic bytes are the GDS HEADER tag (0x0002), preceded by the number of
     # bytes in total (6 == 0x0006) for the HEADER record.
     add_format(
@@ -97,6 +98,21 @@ end
 
 function save end
 function load end
+
+"""
+    save_render(image_path, geometry; manifest_path=nothing, options...)
+    save_render(image_path, coordinate_system, layout_target; manifest_path=nothing, options...)
+    save_render(image_path, schematic, layout_target; manifest_path=nothing, options...)
+
+Save a PNG, SVG, PDF, or EPS rendering together with a versioned JSON manifest describing
+its viewport, canvas transform, selected metadata, resolved colors, and image hash. Returns a
+[`RenderArtifact`](@ref) holding the manifest and the rendered `Cell`.
+
+The default manifest path is `<image stem>.render.json`. Use `manifest_path` to override it.
+Ordinary `FileIO.save` remains file-only.
+"""
+function save_render end
+export save_render
 
 """
     Coordinate = Union{Real, Length}
@@ -206,6 +222,9 @@ export GeometryEntity,
     upperright
 export transform,
     translate, rotate, rotate90, magnify, reflect_across_xaxis, reflect_across_line
+
+# Before styles.jl: the `OptionalStyle` constructor registers its flag
+include("render_kwargs.jl")
 
 # Entity styles
 include("styles.jl")
@@ -450,7 +469,8 @@ export CoordinateSystems,
     traverse!
 
 include("hooks.jl")
-export HandedPointHook, Hook, PointHook, compass, hook_style, in_direction, out_direction
+export HandedPointHook,
+    Hook, PointHook, compass, hook_metadata, hook_style, in_direction, out_direction
 
 include("paths/paths.jl")
 import .Paths:
@@ -604,6 +624,8 @@ import .GDS: GDSWriterOptions
 export GDSWriterOptions
 
 include("backends/graphics.jl")
+import .Graphics: RenderArtifact
+export RenderArtifact
 
 include("solidmodels/solidmodels.jl")
 import .SolidModels: SolidModel

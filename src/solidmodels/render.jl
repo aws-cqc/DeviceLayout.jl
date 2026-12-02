@@ -1,5 +1,5 @@
 ######## Rendering
-import Clipper: children, contour, ishole, PolyNode
+import DeviceLayout.Clipper: children, contour, ishole, PolyNode
 import Unitful: Length
 import StaticArrays: SVector
 import NearestNeighbors: nn
@@ -453,7 +453,7 @@ refinement to capture the geometry, but do not require refinement non-locally.
 
 See [`DeviceLayout.MeshSized`](@ref) for more details and the explicit mesh sizing formula.
 """
-mesh_scale(s) = MESHSIZE_PARAMS[:mesh_scale]::Float64 = s
+mesh_scale(s) = MESHSIZE_PARAMS[:mesh_scale] = Float64(s)
 mesh_scale() = MESHSIZE_PARAMS[:mesh_scale]::Float64
 
 """
@@ -485,7 +485,7 @@ See [`DeviceLayout.MeshSized`](@ref) for more details and the explicit mesh sizi
 mesh_grading_default() = MESHSIZE_PARAMS[:global_α]::Float64
 function mesh_grading_default(α)
     @assert 0 < α <= 1
-    MESHSIZE_PARAMS[:global_α]::Float64 = α
+    MESHSIZE_PARAMS[:global_α] = Float64(α)
     finalize_size_fields!()
     return MESHSIZE_PARAMS[:global_α]
 end
@@ -510,7 +510,7 @@ the radius, so a degenerate edge can otherwise drive the size toward zero.
 See [`DeviceLayout.MeshSized`](@ref) for the control-point sizing formula.
 """
 mesh_respect_lc() = MESHSIZE_PARAMS[:respect_lc]::Bool
-mesh_respect_lc(b::Bool) = MESHSIZE_PARAMS[:respect_lc]::Bool = b
+mesh_respect_lc(b::Bool) = MESHSIZE_PARAMS[:respect_lc] = b
 
 """
     add_mesh_size_point(; h, α=-1, p)
@@ -1127,6 +1127,24 @@ function populate_size_fields!(
     curvature_sizing=true,
     kwargs...
 )
+    DeviceLayout.warn_unknown_render_kwargs(kwargs, :populate_size_fields!)
+    return populate_size_fields_unchecked!(
+        cs;
+        primitives_of,
+        zmap,
+        curvature_sizing,
+        kwargs...
+    )
+end
+
+# For functions that do their own check separately (`render_conformal!`)
+function populate_size_fields_unchecked!(
+    cs::AbstractCoordinateSystem;
+    primitives_of,
+    zmap,
+    curvature_sizing=true,
+    kwargs...
+)
     flat = flatten(cs)
     clear_mesh_control_points!()
     mesh_seen = Set{_MeshControlPointRecord}()
@@ -1209,6 +1227,8 @@ Available postrendering operations include [`translate!`](@ref), [`extrude_z!`](
 Additional keyword arguments are passed to [`DeviceLayout.SolidModels.to_primitives`](@ref) (which falls back to
 [`to_polygons`](@ref)) and may be used for
 certain entity types to control how entities of `cs` are converted to primitives and added to `sm`.
+A keyword argument that is not a known rendering option gives a warning; see
+[`DeviceLayout.register_render_kwarg!`](@ref).
 """
 function render!(
     sm::SolidModel,
@@ -1335,6 +1355,7 @@ function _render_orchestrator!(
     verbose=false,
     kwargs...
 ) where {T}
+    DeviceLayout.warn_unknown_render_kwargs(kwargs)
     t_render = time_ns()
     reporter = _step_reporter(verbose)
     gmsh.model.set_current(name(sm))

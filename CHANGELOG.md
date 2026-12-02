@@ -34,6 +34,144 @@ The format of this changelog is based on
 
 ## Unreleased
 
+## 1.24.0 (2026-12-01)
+
+### Changed
+
+  - Polygon clipping and offsetting use Clipper2 2.0.1, through Clipper.jl 0.7, instead of
+    Clipper1 ([#199](https://github.com/aws-cqc/DeviceLayout.jl/issues/199)). Most operations
+    are faster. What changes for users:
+
+      + **Code that picks vertices of a clipping result by index can now give wrong
+        geometry.** Output contours can start at a different vertex and come in a different
+        order, so `Rounded(r; p0=points(p)[[3, 4]])` on a `union2d` result, for example, can
+        round other corners. Select the corners by position instead.
+      + `to_polygons` can divide a region into polygons at different places, so a miter
+        offset of several polygons, as in `halo` of a `Cell`, can change near those
+        divisions. Round joins don't.
+      + Otherwise, results agree with Clipper1's to within the integer grid Clipper works
+        on (1 fm for floating-point coordinates, one unit for integer coordinates), apart
+        from edge cases at very sharp or nearly straight corners and the limitation below.
+      + `offset` gives nothing for closed polygons of zero signed area, such as a rectangle of
+        zero width, whatever the sign of `delta`. This includes self-intersecting polygons
+        whose lobes cancel, like a symmetric bowtie. The documentation now states that the
+        results of operations other than clipping on self-intersecting polygons are
+        unspecified.
+      + Some large operations are slower: up to 1.5× for a union whose result has thousands
+        of holes.
+      + Known Clipper2 limitation: nearly coincident edges can make Clipper2 fill a hole or
+        otherwise return too much area, with no error, or return a sliver hole that makes
+        `to_polygons` throw. This is most likely when the output of one operation is clipped
+        against one of its operands, as in `union2d(difference2d(a, b), b)`, or when many
+        polygons abut. In random trials on comb, U and brick shapes, it happened up to 8
+        times in 100. The ledger in `test/laws/README.md` has reproducers.
+
+  - The Clipper1 names that `clip` and `offset` take (`Clipper.ClipTypeUnion`,
+    `Clipper.JoinTypeMiter`, and so on) are defined in `DeviceLayout.Clipper`, as aliases of
+    Clipper.jl 0.7's values, and `ClippedPolygon`'s tree is a `DeviceLayout.Clipper.PolyNode`.
+    Code that does `import Clipper` can still use `Clipper.ClipType…`, `Clipper.JoinType…`,
+    `Clipper.children`, `Clipper.contour`, and `Clipper.ishole`, but must take
+    `PolyFillType…` and `EndType…` from `DeviceLayout.Clipper`; likewise
+    `DeviceLayout.Clipper.IntPoint` for `IntPoint`.
+
+### Fixed
+
+  - `offset` with `e=Clipper.EndTypeOpenButt`, `Clipper.EndTypeOpenSquare`, or
+    `Clipper.EndTypeOpenRound` gives the ends it names. They used to give round, butt, and
+    square ends, respectively.
+  - Clipping can run in concurrent tasks. Every call used to share one Clipper engine, so
+    calls on several threads at once could crash Julia.
+  - Small `offset`s of polygons with a sharp corner no longer leave the corner's vertex in
+    place, and square and miter offsets no longer cut into a sharp tip that follows a
+    nearly straight vertex.
+  - `halo` of a path extends the halos of overlays at its ends past the path's ends, like the
+    halo of the path's own style, including with `only_layers` or `ignore_layers` that select
+    only the overlays. This includes overlays inside the compound style of a simplified first
+    or last segment. An overlay on a path's final sharp corner no longer changes the halo of
+    the path itself.
+  - `halo` of a path whose own layer is excluded by `only_layers` or `ignore_layers` no longer
+    leaves its generic tapers resolved.
+  - `flatten` with a finite `max_copy` no longer throws a `KeyError` for paths with overlays.
+
+## 1.23.0 (2026-11-30)
+
+### Changed
+
+  - `SolidModel` no longer turns on OpenCASCADE's threaded boolean operations
+    (`Geometry.OCCParallel`). In fragment timings they used 2× to 12× the CPU without
+    reducing wall time. To turn them back on, call
+    `SolidModels.gmsh.option.setNumber("Geometry.OCCParallel", 1)` after creating the model.
+  - `gridpoints_in_polygon` and `autofill!` are much faster and use much less memory. They
+    also now use several threads when Julia has more than one. The result is unchanged.
+  - `check!` no longer throws on the first rule violation it encounters. It logs all violations
+    instead.
+  - The styles of `Path` hooks are the cross sections at the ends of the path, rather than
+    `nextstyle` of the path or reversed first segment, which could be incorrect for some styles
+    including `GeneralTrace` and `PeriodicStyle`.
+  - Once a route's path is built, `RouteComponent` hook styles are its end cross sections, so
+    they account for styles that depend on the route's length. Calling `hooks` on a route added
+    with `route!` that has not been planned logs a warning.
+  - `@variant` and `@composite_variant` apply `map_meta` to the metadata carried by hooks
+    (including overlay metadata), as well as to geometry, so `map_meta` must also handle
+    `UNDEF_META`, the metadata of hooks built without any.
+  - In the ExamplePDK, `ExampleZTermination` and `ExampleSeriesClawCapacitor` hooks carry the
+    style and metadata of their lines, and the `p2` hooks of `ExampleShuntClawCapacitor` have
+    its `output_style` instead of its `input_style`.
+
+### Added
+
+  - `save_render` writes a PNG, SVG, PDF, or EPS image together with a versioned JSON
+    manifest containing the exact viewport-to-canvas transform, selected output metadata,
+    resolved colors, rendering options, and image SHA-256. Overloads for a `CoordinateSystem`
+    or `Schematic` and a `LayoutTarget` record per-call semantic-to-GDS mappings.
+  - `SchematicDrivenLayout.hook_styles_match`, a design rule for `check!` that verifies that
+    wherever two `StyledHook`s are fused, including inside composite components, their cross
+    sections match: the same path style (up to 1e-6 nm) and the same metadata, including overlay
+    styles and metadata in any order. A styled hook whose metadata or overlay metadata is
+    undefined fails the check.
+    Routes that have not been built are built for the check and then discarded. Run it with
+    `check!(sch; rules=[SchematicDrivenLayout.rotations_valid, SchematicDrivenLayout.hook_styles_match])`;
+    the DemoQPU17 example does.
+  - `StyledHook` carries the metadata of the path cross section at the hook, returned by the new
+    `hook_metadata` (`nothing` for hooks without a style). `StyledHook(h, style)` leaves it
+    `UNDEF_META`; pass it as `StyledHook(h, style, metadata)`. Path hooks use the path's
+    metadata, and `RouteComponent` hooks use the route's.
+  - Graph-level `terminate!` accepts a `metadata` keyword. Without it, the termination uses the
+    hook's metadata rather than `UNDEF_META`.
+  - `render!` and `SolidModels.populate_size_fields!` warn about each keyword argument they
+    don't recognize, which they would otherwise ignore silently, once per session and once per
+    `Schematic` render. `OptionalStyle` flags are recognized automatically, and
+    `DeviceLayout.register_render_kwarg!` registers other custom rendering options.
+  - Converting a B-spline path segment to polygons warns when the extent of the style exceeds
+    the centerline's radius of curvature, creating an inverted edge. (#247)
+      + The warning is logged at each conversion, so `bounds` and `render!` on the same path
+        each warn, and rendering a schematic with `strict=:warn` throws.
+  - `render!(sm::SolidModel, sch::Schematic, target)` warns for each pair of the target's
+    `retained_physical_groups` of dimension 1, 2 or 3 that overlap (share fragments), such as
+    a port that was not subtracted from the metal around it.
+    With `strict=:warn`, this is an error. (#10)
+
+### Fixed
+
+  - `SolidModels.mesh_scale` and `SolidModels.mesh_grading_default` store an integer
+    argument as a `Float64`. Previously, after `mesh_scale(1)` or `mesh_grading_default(1)`,
+    every later call to the same function threw a `TypeError`.
+  - `SolidModelsExperimental` locators wrapped in a style, for example by `only_simulated!`
+    or `not_simulated!`, resolve like plain locators instead of throwing an `ArgumentError`.
+    Styles, including `OptionalStyle`s, don't affect selection; the `select_*` keywords of
+    `render!` turn it off.
+  - Converting a curve with a cusp to polygons could run without end and exhaust memory.
+    Discretization now stops refining at the tolerance.
+  - `hooks` of a `@composite_variant` no longer errors when the base component has a
+    vector-valued hook.
+  - `@composite_variant` resolves its `new_defaults` and `map_meta` in the module that calls
+    it, as `@variant` does, so they can use names that `SchematicDrivenLayout` doesn't define.
+  - A failing `check!` leaves the schematic unchecked even if an earlier `check!` passed.
+  - `map_metadata!` of a path maps overlay metadata on segments that also have attachments;
+    `@variant` with `map_meta` maps it too. It gives each segment a new style instead of
+    changing the overlay style in place.
+  - `copy` of a `Paths.SimpleTrace` keeps the type of its width.
+
 ## 1.22.0 (2026-11-16)
 
 ### Added

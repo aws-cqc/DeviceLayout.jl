@@ -1,9 +1,11 @@
 [deps]
 CairoMakie = "13f3f980-e62b-5c42-98c6-ff1f3baf88f0"
-Clipper = "c8f6d549-b3ab-5508-a0d1-48fe138e8cc1"
 CoordinateTransformations = "150eb455-5306-5404-9cee-2592286d6298"
 Documenter = "e30172f5-a6a5-5a46-863b-614d45cd2de4"
 FileIO = "5789e2e9-d7fb-5bc7-8068-2c6fae9b9549"
 GraphMakie = "1ecd5474-83a3-4783-bb4f-06765db800d2"
 DeviceLayout = "ebf59a4a-04ec-49d7-8cd4-c9382ceb8e85"
 Unitful = "1986cc42-f94f-5a68-af5c-568840ba703d"
+
+[sources]
+DeviceLayout = {path = ".."}

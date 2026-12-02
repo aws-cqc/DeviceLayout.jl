@@ -37,9 +37,8 @@ otherwise. Throw an error rather than guess at what the user intended
 
 **Global state.** Avoid adding global state, but be aware that it is used in a few places:
 
-- `__init__` creates the global Clipper handle (`_clip`) and registers FileIO formats.
-  `precompile.jl` duplicates both because `__init__` has not run during precompilation.
-  Clipping through `_clip` is not thread-safe.
+- `__init__` registers FileIO formats. `precompile.jl` does too, because `__init__` has not
+  run during precompilation.
 - `SolidModels` wraps a single global Gmsh session, and the mesh-size callback installed by
   `render!` or `set_mesh_size_callback!` is global to it. Tests that touch it use the
   `QuietGmshSetup` snippet to initialize it and silence output.
@@ -49,9 +48,12 @@ otherwise. Throw an error rather than guess at what the user intended
   until changed.
 - The `uniquename` counter, the `Memoization` cache for B-spline tangent optimization, and the
   PolyText font caches are process-global.
+- `render_kwargs.jl` keeps the set of keyword arguments `render!` recognizes, to which each
+  `OptionalStyle` adds its flag, and the set of unknown keyword arguments `render!` has
+  already warned about.
 - Some warnings are shown once per session: deprecation warnings with `maxlog=1` (see
-  [Deprecations](@ref dev-deprecations)), and `recover_curves` warns once per entity type
-  about lost curves. Test items share a process, so a test asserting such a warning
+  [Deprecations](@ref dev-deprecations)), `recover_curves` warns once per entity type
+  about lost curves, and `render!` warns once about each unknown keyword argument (until the next `Schematic` render). Test items share a process, so a test asserting such a warning
   depends on nothing earlier having triggered it.
 
 ## Style
