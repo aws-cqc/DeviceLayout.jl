@@ -56,7 +56,7 @@ file, the coordinates are interpreted to be in units of `1μm`.
 
 When saving cells to disk, keep in mind that cells should have unique names.
 To help with this, we provide a function [`uniquename`](@ref) to generate unique
-names based on human-readable prefixes. You can also use `save("mycell.gds", cell; options=GDSWriterOptions(rename_duplicates=true))` to automatically provide unique names when saving. (That setting is not the default because duplicate names may indicate a problem in geometry construction; a message about the duplicate name is shown either way.) [`GDSWriterOptions`](@ref) provides some additional control over warnings shown when saving Cells.
+names based on human-readable prefixes. By default, `save` automatically provides unique names for duplicate cells and logs each rename. To keep duplicate names and get a warning instead, pass `save("mycell.gds", cell; options=GDSWriterOptions(rename_duplicates=false))`. A message about the duplicate name is shown either way. [`GDSWriterOptions`](@ref) provides some additional control over warnings shown when saving Cells.
 
 When saving cells to disk, there will be a tree of interdependencies and logically
 one would prefer to write the leaf nodes of the tree before any dependent cells.
