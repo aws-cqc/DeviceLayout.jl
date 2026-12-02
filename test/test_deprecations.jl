@@ -16,6 +16,13 @@
         @test (@test_deprecated layers(c)) == gdslayers(c) == [3]
     end
 
+    @testset "cell -> structure" begin
+        c = Cell("deprecations", nm)
+        ref = sref(c)
+        @test (@test_deprecated cell(ref)) === c
+        @test structure(ref) === c
+    end
+
     @testset "cliptree -> clip(...).tree" begin
         r1 = centered(Rectangle(2μm, 2μm))
         r2 = centered(Rectangle(1μm, 1μm))

@@ -6,6 +6,11 @@ The format of this changelog is based on
 
 ## Unreleased
 
+### Deprecated
+
+  - `cell` is deprecated in favor of `structure`. Use `structure(ref)` to get the structure
+    that a reference points to.
+
 ## 1.24.0 (2026-12-01)
 
 ### Changed
