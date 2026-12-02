@@ -75,6 +75,11 @@ The format of this changelog is based on
     the model keeps entities that OpenCASCADE no longer has, as the global fragmentation of
     `render!` can leave behind, for example when it runs in `post_fragment_ops`. It
     restricts the entities OpenCASCADE has, and drops the others from their groups.
+  - `SolidModels.restrict_to_volume!` keeps in their groups the entities that OpenCASCADE's
+    intersection reports deleted while its result has identical ones, as it does for surfaces
+    embedded in the volume such as a bridge's deck and legs, which used to drop out of their
+    groups (and so out of a saved mesh). They are recovered by bounding box, as the global
+    fragmentation recovers them.
 
 ### Deprecated
 

@@ -1832,9 +1832,10 @@ function _fragment_and_map!(
     return _synchronize!(sm)
 end
 """
-    _remap_orphans!(entmap, allents, boxes_before, ents_before, frag_dims)
+    _remap_orphans!(entmap, allents, boxes_before, ents_before, frag_dims; operation="fragment")
 
-Fill in empty fragment-map entries by bounding box.
+Fill in empty map entries of a Boolean operation (`operation`, named in the messages) by
+bounding box.
 
 OpenCASCADE's boolean history can report an operand as deleted with no successor while the
 result contains a geometrically identical entity under a new tag. Left alone, such entities
@@ -1842,7 +1843,14 @@ drop out of their physical groups. Each operand with an empty map entry is match
 dimension, against entities that are new and referenced by no map entry. A unique match is
 recorded; an ambiguous one is left unmapped with a warning.
 """
-function _remap_orphans!(entmap, allents, boxes_before, ents_before, frag_dims)
+function _remap_orphans!(
+    entmap,
+    allents,
+    boxes_before,
+    ents_before,
+    frag_dims;
+    operation="fragment"
+)
     lost = [i for i in eachindex(entmap) if isempty(entmap[i])]
     isempty(lost) && return entmap
     mapped = Set{Tuple{Int32, Int32}}(vcat(entmap...))
@@ -1866,11 +1874,11 @@ function _remap_orphans!(entmap, allents, boxes_before, ents_before, frag_dims)
             entmap[i] = cands
             n_fixed += 1
         elseif length(cands) > 1
-            @warn "fragment: $(dt) vanished and $(length(cands)) new entities share its bounding box; leaving it unmapped"
+            @warn "$operation: $(dt) vanished and $(length(cands)) new entities share its bounding box; leaving it unmapped"
         end
     end
     n_fixed > 0 &&
-        @info "fragment: recovered $n_fixed of $(length(lost)) entities reported deleted"
+        @info "$operation: recovered $n_fixed of $(length(lost)) entities reported deleted"
     return entmap
 end
 

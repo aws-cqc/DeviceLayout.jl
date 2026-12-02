@@ -2444,6 +2444,37 @@ end
     @test !((2, stale) in dimtags(sm["plane", 2]))
 end
 
+@testitem "restrict_to_volume! keeps surfaces embedded in the volume" setup =
+    [CommonTestSetup] begin
+    using DeviceLayout.SolidModels
+    import DeviceLayout.SolidModels: gmsh, dimtags
+
+    # A sheet upright in a vacuum, touching its bottom as a bridge's leg does or floating,
+    # which fragmentation embeds in the vacuum: OpenCASCADE's history of the restriction to a
+    # box holding it reports it deleted, and its group keeps the identical successor.
+    for z0 in (0.0, 2.0)
+        sm = SolidModel("embedded_sheet"; overwrite=true)
+        occ = gmsh.model.occ
+        vacuum = occ.addBox(-50, -50, 0, 100, 100, 50)
+        sheet = occ.addRectangle(-5, 0, 0, 10, 10)
+        occ.rotate([(2, sheet)], -5, 0, 0, 1, 0, 0, pi / 2)  # in the plane y = 0
+        occ.translate([(2, sheet)], 0, 0, z0)
+        occ.synchronize()
+        sm["vacuum"] = [(3, vacuum)]
+        sm["sheet"] = [(2, sheet)]
+        SolidModels._fragment_three_pass!(sm)
+        sm["small"] = [(3, occ.addBox(-20, -20, -1, 40, 40, 30))]
+        @test_logs (:info, r"restrict: recovered") SolidModels.restrict_to_volume!(
+            sm,
+            "small"
+        )
+        @test length(dimtags(sm["sheet", 2])) == 1
+        @test gmsh.model.occ.getMass(only(dimtags(sm["sheet", 2]))...) ≈ 100
+        @test only(dimtags(sm["sheet", 2])) in
+              gmsh.model.mesh.getEmbedded(only(dimtags(sm["vacuum", 3]))...)
+    end
+end
+
 @testitem "Pinned physical group tags" setup = [CommonTestSetup, QuietGmshSetup] begin
     using DeviceLayout.SolidModels
     import DeviceLayout.SolidModels: gmsh, physical_group_tags, reindex_physical_groups!

@@ -729,7 +729,9 @@ corresponding to that group's intersection with the volume.
 
 Only the entities that OpenCASCADE has are restricted. Entities that the model keeps but
 OpenCASCADE no longer has, which the global fragmentation of `render!` can leave behind, are
-dropped from their groups.
+dropped from their groups. An entity that OpenCASCADE's history reports as deleted while the
+result has a geometrically identical one, as for surfaces embedded in the volume (a bridge's
+deck and legs), keeps its groups, recovered by its bounding box.
 """
 function restrict_to_volume!(sm::SolidModel, volume)
 
@@ -756,12 +758,19 @@ function restrict_to_volume!(sm::SolidModel, volume)
         (name, filter(in(live), dimtags(pg))) for dim in dims for
         (name, pg) in pairs(dimgroupdict(sm, dim))
     ]
+    # Bounding boxes for `_remap_orphans!`, while the entities exist, and the entities of the
+    # model (also those OpenCASCADE no longer has), so that none is taken for a new one.
+    boxes_before = Dict(dt => gmsh.model.getBoundingBox(dt...) for dt in allents)
+    ents_before =
+        Set{Tuple{Int32, Int32}}(vcat([gmsh.model.get_entities(d) for d in dims]...))
     out_dim_tags, out_dim_tags_map =
         kernel(sm).intersect(allents, dimtags(sm[volume, 3]), -1, true, true)
     _synchronize!(sm)
+    entmap = out_dim_tags_map[eachindex(allents)]  # the objects' entries, not the tool's
+    _remap_orphans!(entmap, allents, boxes_before, ents_before, dims; operation="restrict")
     for (name, dim_tags) in groups
         isempty(dim_tags) && continue
-        sm[name] = vcat((out_dim_tags_map[indexin(dim_tags, allents)])...)
+        sm[name] = vcat((entmap[indexin(dim_tags, allents)])...)
     end
     return dimtags(sm[volume, 3])
 end
