@@ -1308,28 +1308,15 @@ of one connected component.
   - For dim=3 (volumes): shares boundary surfaces (dim=2)
   - For dim=2 (surfaces): shares boundary curves (dim=1)
 """
-function connected_components(sm::SolidModel, groups, dim=2; kwargs...)
+function connected_components(sm::SolidModel, groups, dim=2)
     tags = reduce(vcat, [entitytags(sm[name, dim]) for name in groups], init=Int32[])
     unique!(tags)
-    return connected_components(dim, tags; kwargs...)
+    return connected_components(dim, tags)
 end
-connected_components(sm::SolidModel, group::Union{String, Symbol}, dim=2; kwargs...) =
-    connected_components(dim, entitytags(sm[group, dim]); kwargs...)
+connected_components(sm::SolidModel, group::Union{String, Symbol}, dim=2) =
+    connected_components(dim, entitytags(sm[group, dim]))
 
-function connected_components(
-    dim::Integer,
-    tags::Vector{Int32};
-    detect_non_boundary_contacts=false,
-    non_boundary_contact_tol=0.0
-)
-    if detect_non_boundary_contacts != false || !iszero(non_boundary_contact_tol)
-        Base.depwarn(
-            "The `detect_non_boundary_contacts` and `non_boundary_contact_tol` keywords are " *
-            "deprecated and have no effect: non-boundary contacts through embedded curves " *
-            "are now always detected. Remove these keywords.",
-            :connected_components
-        )
-    end
+function connected_components(dim::Integer, tags::Vector{Int32})
     n = length(tags)
     isempty(tags) && return Vector{Tuple{Int32, Int32}}[]
     n == 1 && return [[(Int32(dim), only(tags))]]
@@ -1454,22 +1441,7 @@ landing on a ground plane) are detected automatically.
 
 See also [`connected_components`](@ref).
 """
-function check_port_connectivity(
-    sm::SolidModel,
-    port_names,
-    metal_groups;
-    dim::Integer=2,
-    detect_non_boundary_contacts=false,
-    non_boundary_contact_tol=0.0
-)
-    if detect_non_boundary_contacts != false || !iszero(non_boundary_contact_tol)
-        Base.depwarn(
-            "The `detect_non_boundary_contacts` and `non_boundary_contact_tol` keywords are " *
-            "deprecated and have no effect: non-boundary contacts through embedded curves " *
-            "are now always detected. Remove these keywords.",
-            :check_port_connectivity
-        )
-    end
+function check_port_connectivity(sm::SolidModel, port_names, metal_groups; dim::Integer=2)
     SolidModels._synchronize!(sm)
 
     # Build connected-components tag → component-index map.

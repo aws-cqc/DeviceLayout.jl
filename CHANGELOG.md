@@ -31,6 +31,7 @@ The format of this changelog is based on
   - Integer `location` in `attach!` for `Path`, `RouteComponent`, and `SchematicGraph` (deprecated in favor of `:left`, `:center`, or `:right`)
   - `zero(::Segment)` and `zero(::Type{Segment{T}})` (deprecated in favor of `zero(eltype(seg))` or `zero(T)`)
   - Keyword synonyms in `sref`, `aref`, `StructureReference`, `ArrayReference`, `addref!`, and `addarr!` (deprecated in favor of `xrefl`, `mag`, `rot`, `dc`, `dr`, `nc`, and `nr`). Unsupported keywords now throw a `MethodError` instead of being silently ignored
+  - The no-op `detect_non_boundary_contacts` and `non_boundary_contact_tol` keywords of `SolidModels.connected_components` and `SolidModels.check_port_connectivity` (deprecated in 1.21.0); non-boundary contacts through embedded curves are always detected
 
 ## Unreleased
 
