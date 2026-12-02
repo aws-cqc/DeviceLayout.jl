@@ -53,6 +53,61 @@
     end
     measure(sm, groupname, dim) =
         sum(gmsh.model.occ.getMass(dim, t) for (_, t) in dimtags(sm[groupname, dim]))
+
+    # Γ as Palace writes it: the offline mesh's faces of Γ (triangles or quadrilaterals, of the
+    # mesh's order), with `attribute`, the one Palace gives Γ, above those it generates at
+    # material interfaces.
+    function write_interface(path, sm, region; attribute=42)
+        nodes = Dict{Int, Vector{Float64}}()
+        elements = Tuple{Int, Vector{Int}}[]
+        for f in interface_faces(sm, region)
+            types, _, conn = gmsh.model.mesh.getElements(f...)
+            for (type, c) in zip(types, conn)
+                npe = gmsh.model.mesh.getElementProperties(type)[4]
+                for i = 1:npe:length(c)
+                    push!(elements, (type, Int.(c[i:(i + npe - 1)])))
+                    for n in last(elements[end])
+                        nodes[n] = gmsh.model.mesh.getNode(n)[1]
+                    end
+                end
+            end
+        end
+        order = first(elements)[1] in (2, 3) ? 1 : 2
+        open(path, "w") do io
+            println(io, "\$MeshFormat\n2.2 0 8\n\$EndMeshFormat")
+            println(
+                io,
+                "\$PalaceInterface\nversion 1\nmodel 0123abcd\ngeometric_order $order"
+            )
+            println(io, "order 1\nlength_unit 1e-06\n\$EndPalaceInterface")
+            println(io, "\$Nodes\n$(length(nodes))")
+            for (n, x) in sort!(collect(nodes))
+                println(io, n, " ", join(x, " "))
+            end
+            println(io, "\$EndNodes\n\$Elements\n$(length(elements))")
+            for (i, (type, e)) in enumerate(elements)
+                println(io, i, " ", type, " 2 ", attribute, " 1 ", join(e, " "))
+            end
+            return println(io, "\$EndElements")
+        end
+        return elements, nodes
+    end
+    # The elements on the given faces, by their corners, with their other nodes (rounded).
+    function elements_of(faces)
+        key(x) = Tuple(round.(Int, x .* 1e6))
+        els = Dict{Any, Vector{Any}}()
+        for f in faces
+            types, _, conn = gmsh.model.mesh.getElements(f...)
+            for (type, c) in zip(types, conn)
+                npe, nv = gmsh.model.mesh.getElementProperties(type)[[4, 6]]
+                for i = 1:npe:length(c)
+                    xs = [key(gmsh.model.mesh.getNode(n)[1]) for n in c[i:(i + npe - 1)]]
+                    els[Tuple(sort(xs[1:nv]))] = xs[(nv + 1):end]
+                end
+            end
+        end
+        return els
+    end
 end
 
 @testitem "Substructuring region" setup =
@@ -186,69 +241,7 @@ end
     [CommonTestSetup, QuietGmshSetup, SubstructuringSetup] begin
     import DeviceLayout.SolidModels: interface_group, mesh_against_interface!
 
-    # Γ as Palace writes it: the offline mesh's faces of Γ, with the attribute Palace gives Γ,
-    # above those it generates at material interfaces.
     gamma_attribute = 42
-    function write_interface(path, sm, region)
-        nodes = Dict{Int, Vector{Float64}}()
-        elements = Vector{Vector{Int}}()
-        for f in interface_faces(sm, region)
-            types, _, conn = gmsh.model.mesh.getElements(f...)
-            for (type, c) in zip(types, conn)
-                npe = gmsh.model.mesh.getElementProperties(type)[4]
-                for i = 1:npe:length(c)
-                    push!(elements, Int.(c[i:(i + npe - 1)]))
-                    for n in elements[end]
-                        nodes[n] = gmsh.model.mesh.getNode(n)[1]
-                    end
-                end
-            end
-        end
-        order = length(first(elements)) == 6 ? 2 : 1
-        open(path, "w") do io
-            println(io, "\$MeshFormat\n2.2 0 8\n\$EndMeshFormat")
-            println(
-                io,
-                "\$PalaceInterface\nversion 1\nmodel 0123abcd\ngeometric_order $order"
-            )
-            println(io, "order 1\nlength_unit 1e-06\n\$EndPalaceInterface")
-            println(io, "\$Nodes\n$(length(nodes))")
-            for (n, x) in sort!(collect(nodes))
-                println(io, n, " ", join(x, " "))
-            end
-            println(io, "\$EndNodes\n\$Elements\n$(length(elements))")
-            for (i, e) in enumerate(elements)
-                println(
-                    io,
-                    i,
-                    " ",
-                    order == 2 ? 9 : 2,
-                    " 2 ",
-                    gamma_attribute,
-                    " 1 ",
-                    join(e, " ")
-                )
-            end
-            return println(io, "\$EndElements")
-        end
-        return elements, nodes
-    end
-    key(x) = Tuple(round.(Int, x .* 1e6))
-    # The faces of the elements on the given faces, by their corners, with their other nodes.
-    function triangles_of(faces)
-        tris = Dict{Any, Vector{Any}}()
-        for f in faces
-            types, _, conn = gmsh.model.mesh.getElements(f...)
-            for (type, c) in zip(types, conn)
-                npe = gmsh.model.mesh.getElementProperties(type)[4]
-                for i = 1:npe:length(c)
-                    xs = [key(gmsh.model.mesh.getNode(n)[1]) for n in c[i:(i + npe - 1)]]
-                    tris[Tuple(sort(xs[1:3]))] = xs[4:end]
-                end
-            end
-        end
-        return tris
-    end
     # Whether the triangles of the given faces are faces of the mesh's tetrahedra.
     function conforming(faces)
         tetfaces = Set{Any}()
@@ -334,8 +327,8 @@ end
             @test embedded_in_region(offline, "region/deck")
             @test conforming(dimtags(offline["region/deck", 2]))
             interface_path = joinpath(tdir, "environment_interface_$order.msh")
-            elements, nodes = write_interface(interface_path, offline, region)
-            frozen = triangles_of(interface_faces(offline, region))
+            elements, _ = write_interface(interface_path, offline, region)
+            frozen = elements_of(interface_faces(offline, region))
 
             redesign(neighborhood) = begin
                 sm = SolidModel("redesign"; overwrite=true)
@@ -365,7 +358,7 @@ end
             @test result.model == "0123abcd"
             @test length(result.faces) == 10
             @test result.triangles == length(elements)
-            @test triangles_of(dimtags(sm[interface_group(region), 2])) == frozen
+            @test elements_of(dimtags(sm[interface_group(region), 2])) == frozen
             @test conforming(dimtags(sm["region/deck", 2]))
             # The offline groups keep their tags, and the new one is numbered above Γ's.
             tags = SolidModels.physical_group_tags(sm)
@@ -415,6 +408,83 @@ end
             small_record,
             interface_path
         )
+    end
+    SolidModels.mesh_order(1)
+end
+
+@testitem "Quadrilateral faces of Γ" setup =
+    [CommonTestSetup, QuietGmshSetup, SubstructuringSetup] begin
+    import DeviceLayout.SolidModels: interface_group, mesh_against_interface!
+
+    # A structured slab (prisms in 4 layers) floating in the vacuum, of the region's footprint,
+    # so that Γ's sides run along its quadrilateral sides.
+    slab_tech = ProcessTechnology(
+        (; sim=GDSMeta(1), chip=GDSMeta(2), metal=GDSMeta(3), film=GDSMeta(4)),
+        (; height=(; sim=-200μm, film=50μm), thickness=(; sim=500μm, chip=200μm))
+    )
+    slab_target = SolidModelTarget(
+        slab_tech;
+        bounding_layers=[:sim],
+        substrate_layers=[:chip],
+        postrender_ops=[
+            ("substrate", SolidModels.union_geom!, ("chip_extrusion", 3)),
+            (
+                "film_layers",
+                SolidModels.extrude_z!,
+                ("film", 20μm, 2),
+                :num_elements => [4],
+                :recombine => true
+            ),
+            (
+                "vacuum",
+                SolidModels.difference_geom!,
+                ("sim_extrusion", ["substrate", "film_layers"], 3, 3)
+            )
+        ],
+        retained_physical_groups=[
+            ("substrate", 3),
+            ("vacuum", 3),
+            ("film_layers", 3),
+            ("metal", 2)
+        ]
+    )
+    function slab_chip()
+        sch = strip_schematic(TestLogger())
+        render!(
+            sch.coordinate_system,
+            centered(Rectangle(200μm, 200μm)),
+            SemanticMeta(:film)
+        )
+        return sch
+    end
+    region = SubstructuringRegion(centered(Rectangle(200μm, 200μm)), (-100μm, 100μm))
+    for order in (1, 2)
+        @testset "geometric order $order" begin
+            offline = SolidModel("slab"; overwrite=true)
+            # Gmsh's high-order optimization fails on second-order prisms and pyramids.
+            SolidModels.mesh_order(order, 0)
+            sch = slab_chip()
+            render!(offline, sch, with_region(slab_target, region); strict=:warn)
+            record_path = joinpath(tdir, "slab_design_$order.json")
+            write_design_record(record_path, sch, offline, slab_target, region)
+            gmsh.model.mesh.generate(3)
+            interface_path = joinpath(tdir, "slab_interface_$order.msh")
+            elements, _ = write_interface(interface_path, offline, region)
+            quadrilaterals = count(e -> e[1] in (3, 10), elements)
+            @test quadrilaterals > 0
+            frozen = elements_of(interface_faces(offline, region))
+
+            sm = SolidModel("slab_redesign"; overwrite=true)
+            SolidModels.mesh_order(order, 0)
+            record = DesignRecord(record_path)
+            render!(sm, slab_chip(), with_region(slab_target, record); neighborhood=true)
+            result = mesh_against_interface!(sm, record, interface_path)
+            @test result.quadrilaterals == quadrilaterals
+            @test result.triangles == length(elements) - quadrilaterals
+            # Γ's quadrilaterals and triangles, their second-order nodes and the centers of the
+            # quadrilaterals included, are the file's.
+            @test elements_of(dimtags(sm[interface_group(region), 2])) == frozen
+        end
     end
     SolidModels.mesh_order(1)
 end

@@ -14,6 +14,10 @@ Lengths without units are in μm. The box's faces inside the rendered volume are
 on the rendered volume's boundary are the region's part of that boundary. A box reaching past
 the rendered volume is clipped to it, at the cost of an intersection of the whole model.
 
+The box may not cut through a structured extrusion (`extrude_z!` with `num_elements` and
+`recombine`), whose pieces gmsh cannot mesh, but may run along its sides, which make faces of Γ
+of quadrilaterals.
+
 `name` prefixes the groups of the region's entities (see [`SolidModels.region_group`](@ref)).
 A positive `interface_meshsize` bounds the mesh size on the box's faces, which sets the number
 of unknowns on Γ and so the size of the condensed model; otherwise, Γ's mesh follows the
@@ -370,14 +374,14 @@ of these attributes. So write the solver's configuration of a redesign from
 curves and faces get the file's nodes, each curve the edges of the file's faces along it, and
 the model is meshed against them, at the geometric order of the file (which must be
 `SolidModels.mesh_order()`), so that Γ comes out as in the file, its second-order nodes
-included. Returns `(; model, faces, triangles)`: the ID of the condensed model the file names,
-and Γ's CAD faces and its number of triangles.
+included. Γ's faces are triangles or quadrilaterals (the sides of a structured extrusion, along
+which Γ may run), against which the volume mesh has pyramids. Returns `(; model, faces, triangles, quadrilaterals)`: the ID of the condensed model the file names, Γ's CAD faces, and
+its numbers of triangles and quadrilaterals.
 
 Errors name the position of a mismatch: a face of the file on no face of the model's boundary,
 an edge of the file's faces on no curve of Γ (so a face of Γ the file's faces do not cover),
 a curve of Γ that the file's faces do not meet along, or a curve or point embedded in a face
 of Γ (Γ's geometry, or a feature crossing or touching Γ, differs from the offline run's).
-Quadrilateral faces of Γ are not supported.
 
 !!! warning "Experimental API"
 
@@ -401,9 +405,12 @@ function mesh_against_interface!(
         "Γ in the interface file $path is of geometric order $order: set " *
         "`SolidModels.mesh_order($order)` before meshing against it"
     )
-    npe = order == 1 ? 3 : 6
-    all(e -> e[1] == (order == 1 ? 2 : 9), iface.elements) ||
-        error("the faces of the interface file $path are not all triangles")
+    # Gmsh's types of the file's triangles and quadrilaterals, by geometric order
+    types = order == 1 ? Dict(2 => 3, 3 => 4) : Dict(9 => 3, 10 => 4)
+    all(e -> haskey(types, e[1]), iface.elements) || error(
+        "the faces of the interface file $path are not all triangles or quadrilaterals of " *
+        "geometric order $order"
+    )
     gamma = interface_group(region)
     for ((groupname, dim), tag) in group_tags
         dim == 2 &&
@@ -415,7 +422,10 @@ function mesh_against_interface!(
             )
     end
     coords(t) = iface.nodes[t]
-    triangles = [nodes[1:npe] for (_, nodes) in iface.elements]
+    # The file's faces, by their nodes (corners first, as Gmsh orders them)
+    elements = [nodes for (_, nodes) in iface.elements]
+    ncorners = [types[type] for (type, _) in iface.elements]
+    corners_of(i) = elements[i][1:ncorners[i]]
     position(x) = round.(x, digits=3)
 
     # Γ's CAD faces: the faces of the model's boundary that the file's faces lie on.
@@ -424,8 +434,8 @@ function mesh_against_interface!(
         length(gmsh.model.getAdjacencies(2, s)[1]) == 1
     ]
     box = Dict(e => gmsh.model.getBoundingBox(e...) for e in boundary)
-    face_of = map(triangles) do tri
-        c = Tuple(sum(collect(coords(t)) for t in tri[1:3]) ./ 3)
+    face_of = map(eachindex(elements)) do i
+        c = Tuple(sum(collect(coords(t)) for t in corners_of(i)) ./ ncorners[i])
         k = findfirst(f -> _on_entity(f, box[f], c), boundary)
         isnothing(k) && error(
             "Γ's face at $(position(c)) μm in $path is on no face of the region's boundary: " *
@@ -450,11 +460,11 @@ function mesh_against_interface!(
 
     # The entity of each of the file's nodes, the lowest dimension first.
     owner = Dict{Int, Tuple{Int32, Int32}}()
-    corners = unique(t for tri in triangles for t in tri[1:3])
+    corners = unique(t for i in eachindex(elements) for t in corners_of(i))
     for e in [points; curves], t in corners
         haskey(owner, t) || (_on_entity(e, box[e], coords(t)) && (owner[t] = e))
     end
-    for (i, tri) in enumerate(triangles), t in tri[1:3]
+    for i in eachindex(elements), t in corners_of(i)
         haskey(owner, t) || (owner[t] = face_of[i])
     end
     # Each curve's mesh: the edges of the file's faces along it, which are the edges of only
@@ -466,14 +476,14 @@ function mesh_against_interface!(
     for f in faces
         count = Dict{Tuple{Int, Int}, Int}()
         middle = Dict{Tuple{Int, Int}, NTuple{3, Float64}}()
-        for (i, tri) in enumerate(triangles)
+        for i in eachindex(elements)
             face_of[i] == f || continue
-            for (a, b, m) in ((1, 2, 4), (2, 3, 5), (3, 1, 6))
-                edge = minmax(tri[a], tri[b])
+            for (a, b, m) in _element_edges(ncorners[i])
+                edge = minmax(elements[i][a], elements[i][b])
                 count[edge] = get(count, edge, 0) + 1
                 middle[edge] =
-                    npe == 6 ? coords(tri[m]) :
-                    Tuple((collect(coords(tri[a])) .+ coords(tri[b])) ./ 2)
+                    order == 2 ? coords(elements[i][m]) :
+                    Tuple((collect(coords(elements[i][a])) .+ coords(elements[i][b])) ./ 2)
             end
         end
         for (edge, n) in count
@@ -527,15 +537,16 @@ function mesh_against_interface!(
             end
         end
         _add_interface_nodes!(tags, owner, coords, (2,))
-        for f in faces
+        for f in faces, (type, nv) in ((2, 3), (3, 4))  # first-order triangles, quadrilaterals
             nodes = [
-                tags[t] for (i, tri) in enumerate(triangles) if face_of[i] == f for
-                t in tri[1:3]
+                tags[t] for
+                i in eachindex(elements) if face_of[i] == f && ncorners[i] == nv for
+                t in corners_of(i)
             ]
-            gmsh.model.mesh.addElementsByType(f[2], 2, Int[], nodes)
+            isempty(nodes) || gmsh.model.mesh.addElementsByType(f[2], type, Int[], nodes)
         end
         gmsh.model.mesh.generate(3)
-        order == 2 && _set_interface_order2!(faces, triangles, coords)
+        order == 2 && _set_interface_order2!(faces, elements, ncorners, coords)
     finally
         set_gmsh_option("Mesh.ElementOrder", element_order)
         set_gmsh_option("Mesh.MeshOnlyEmpty", only_empty)
@@ -546,27 +557,48 @@ function mesh_against_interface!(
     )
     pinned[(gamma, 2)] = iface.attribute
     reindex_physical_groups!(sm; group_tags=pinned)
-    return (; model=iface.model, faces, triangles=length(triangles))
+    return (;
+        model=iface.model,
+        faces,
+        triangles=count(==(3), ncorners),
+        quadrilaterals=count(==(4), ncorners)
+    )
 end
 
-# Raise the mesh to order 2, and set Γ's second-order nodes to the file's: raising the order
-# reproduces them to rounding only.
-function _set_interface_order2!(faces, triangles, coords)
+# The edges of a face of `n` corners, as (corner, corner, second-order node) in Gmsh's order
+_element_edges(n) =
+    n == 3 ? ((1, 2, 4), (2, 3, 5), (3, 1, 6)) :
+    ((1, 2, 5), (2, 3, 6), (3, 4, 7), (4, 1, 8))
+
+# Raise the mesh to order 2, and set Γ's second-order nodes (the middles of the edges, and the
+# centers of the quadrilaterals) to the file's: raising the order reproduces them to rounding
+# only.
+function _set_interface_order2!(faces, elements, ncorners, coords)
     gmsh.model.mesh.setOrder(2)
-    mid = Dict{Tuple{NTuple{3, Int}, NTuple{3, Int}}, NTuple{3, Float64}}()
-    for tri in triangles, (a, b, m) in ((1, 2, 4), (2, 3, 5), (3, 1, 6))
-        mid[minmax(_node_key(coords(tri[a])), _node_key(coords(tri[b])))] = coords(tri[m])
+    edge_key(a, b) = minmax(_node_key(a), _node_key(b))
+    mid = Dict{Any, NTuple{3, Float64}}()
+    for (i, nodes) in enumerate(elements)
+        for (a, b, m) in _element_edges(ncorners[i])
+            mid[edge_key(coords(nodes[a]), coords(nodes[b]))] = coords(nodes[m])
+        end
+        ncorners[i] == 4 &&
+            (mid[sort([_node_key(coords(t)) for t in nodes[1:4]])] = coords(nodes[9]))
+    end
+    set!(node, x) = begin
+        _, _, dim, tag = gmsh.model.mesh.getNode(node)
+        uv = dim > 0 ? gmsh.model.getParametrization(dim, tag, collect(x)) : Float64[]
+        return gmsh.model.mesh.setNode(node, collect(x), uv)
     end
     for f in faces
-        _, _, conn = gmsh.model.mesh.getElements(f...)
-        for nodes in conn, i = 1:6:length(nodes)
-            for (a, b, m) in ((1, 2, 4), (2, 3, 5), (3, 1, 6))
-                xa = gmsh.model.mesh.getNode(nodes[i + a - 1])[1]
-                xb = gmsh.model.mesh.getNode(nodes[i + b - 1])[1]
-                x = collect(mid[minmax(_node_key(xa), _node_key(xb))])
-                _, _, dim, tag = gmsh.model.mesh.getNode(nodes[i + m - 1])
-                uv = dim > 0 ? gmsh.model.getParametrization(dim, tag, x) : Float64[]
-                gmsh.model.mesh.setNode(nodes[i + m - 1], x, uv)
+        types, _, conn = gmsh.model.mesh.getElements(f...)
+        for (type, nodes) in zip(types, conn)
+            npe, nv = gmsh.model.mesh.getElementProperties(type)[[4, 6]]
+            for i = 1:npe:length(nodes)
+                x(k) = gmsh.model.mesh.getNode(nodes[i + k - 1])[1]
+                for (a, b, m) in _element_edges(nv)
+                    set!(nodes[i + m - 1], mid[edge_key(x(a), x(b))])
+                end
+                nv == 4 && set!(nodes[i + 8], mid[sort([_node_key(x(k)) for k = 1:4])])
             end
         end
     end

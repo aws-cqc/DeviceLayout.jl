@@ -38,7 +38,9 @@ The format of this changelog is based on
     solver's interface file (Palace's `environment_interface.msh`), so that Γ's triangles and
     second-order nodes are the file's, with Γ's faces in the group
     `SolidModels.interface_group(region)` of the file's tag, and the groups the offline
-    model lacks numbered above it, clear of the boundary attributes Palace generates.
+    model lacks numbered above it, clear of the boundary attributes Palace generates. Γ's
+    faces may be quadrilaterals, where Γ runs along the sides of a structured extrusion
+    (`extrude_z!` with `num_elements` and `recombine`), which the box may not cut through.
   - `render!(sm::SolidModel, ...)` accepts `neighborhood`, a `Rectangle`: only the elements
     whose bounds meet it are added to the model, while the mesh-size control points come
     from all elements, so that the mesh sizes near it are those of a render of the whole.
