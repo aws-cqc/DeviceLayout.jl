@@ -4,6 +4,36 @@ The format of this changelog is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## 2.0.0 (upcoming)
+
+### Breaking
+
+  - `route!` for schematic graphs now defaults to `global_waypoints=true`, so `waypoints` and `waydirs` are interpreted in the global coordinate system of the parent `Schematic`; pass `global_waypoints=false` for the previous route-local interpretation
+  - `perimeter(::ClippedPolygon)` now includes the lengths of all contours (holes and nested islands), not just the outermost contours (#264)
+  - `perimeter(::CurvilinearPolygon)` and `perimeter(::CurvilinearRegion)` now measure curves by arclength rather than by the chord between their endpoints, and `perimeter(::CurvilinearRegion)` now includes holes, matching `ClippedPolygon`
+  - `Rounded` now defaults to `selection_tolerance=1.0nm` (`0.001` for unitless coordinates), so `p0` only selects vertices within that distance; pass an infinite tolerance (e.g. `selection_tolerance=Inf*μm`) to restore the previous nearest-vertex selection. Explicitly non-finite tolerances no longer warn
+  - `GDSWriterOptions` now defaults to `rename_duplicates=true`, so `save` automatically renames duplicate cell names in the GDS output and logs each rename; pass `GDSWriterOptions(rename_duplicates=false)` to keep duplicate names and warn instead. In-memory `Cell` objects are not renamed
+
+### Changed
+
+  - `generate_pdk` and `generate_component_package` develop the running DeviceLayout when it is a local checkout, rather than adding DeviceLayout from the registry
+
+### Removed
+
+  - `MeshingParameters` and the `meshing_parameters` keyword argument for `SolidModel` rendering (deprecated in 1.8.0 in favor of `mesh_scale`, `mesh_order`, `mesh_grading_default` accessed from `SolidModels`)
+  - `rounded` keyword for rendering `Ellipse` to `SolidModel` (deprecated in 1.6.0 in favor of `Δθ`)
+  - `cliptree` (deprecated in 1.13.0 in favor of `clip(...).tree`)
+  - `circle` (deprecated in 1.6.0 in favor of `Circle` or `circle_polygon`)
+  - `layers` (deprecated in favor of `gdslayers`)
+  - `ExamplePDK.filter_params` (use `SchematicDrivenLayout.filter_parameters`)
+  - DXF export (`save("file.dxf", c, python)`) (deprecated in favor of saving to GDS and converting with an external tool such as KLayout)
+  - `Paths.GeneralStrands` and `Paths.Strands` with a callable `offset`, `width`, or `spacing` (deprecated in favor of constant arguments, or drawing each strand as its own `Path`)
+  - `Paths.CompoundRouteRule` (deprecated in favor of one `route!` per leg, or channel routing); `RouteComponent`'s `sty` field is now a single `Paths.Style` rather than a vector of styles
+  - Integer `location` in `attach!` for `Path`, `RouteComponent`, and `SchematicGraph` (deprecated in favor of `:left`, `:center`, or `:right`)
+  - `zero(::Segment)` and `zero(::Type{Segment{T}})` (deprecated in favor of `zero(eltype(seg))` or `zero(T)`)
+  - Keyword synonyms in `sref`, `aref`, `StructureReference`, `ArrayReference`, `addref!`, and `addarr!` (deprecated in favor of `xrefl`, `mag`, `rot`, `dc`, `dr`, `nc`, and `nr`). Unsupported keywords now throw a `MethodError` instead of being silently ignored
+  - The no-op `detect_non_boundary_contacts` and `non_boundary_contact_tol` keywords of `SolidModels.connected_components` and `SolidModels.check_port_connectivity` (deprecated in 1.21.0); non-boundary contacts through embedded curves are always detected
+
 ## Unreleased
 
 ## 1.24.0 (2026-12-01)

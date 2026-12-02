@@ -74,11 +74,12 @@ Options controlling warnings and validation during GDS file writing.
   - `max_datatype::Int = 32767`: Maximum datatype number that will not throw a warning.
   - `warn_invalid_names::Bool = true`: Whether to warn about cell/text names that violate
     the GDSII spec (must be ≤32 chars, only A-Z, a-z, 0-9, '_', '?', '\$').
-  - `rename_duplicates::Bool = false`: If `true`, automatically rename duplicate cell names
+  - `rename_duplicates::Bool = true`: If `true`, automatically rename duplicate cell names
     during GDS save using [`uniquename`](@ref) with a save-scoped counter. Renaming is
     case-insensitive (GDS readers like KLayout treat cell names case-insensitively).
     The original `Cell` objects are not mutated; renamed names are only written to the file.
-    New names may exceed the GDSII spec's 32 character limit.
+    New names may exceed the GDSII spec's 32 character limit. If `false`, duplicate names
+    are kept and a warning is shown instead.
   - `normalize::Bool = false`: If `true`, save with a fixed timestamp and a canonical sorting
     of elements to allow geometry validation by bitwise file comparison.
 
@@ -93,7 +94,7 @@ these records as unsigned integers, allowing values up to 65535.
 # Examples
 
 ```julia
-# Default: modern limits, name warnings enabled
+# Default: modern limits, name warnings enabled, duplicate cell names auto-renamed
 opts = GDSWriterOptions()
 
 # Strict GDSII spec compliance
@@ -106,15 +107,15 @@ opts = GDSWriterOptions(
     warn_invalid_names=false
 )
 
-# Auto-rename duplicate cell names on save
-opts = GDSWriterOptions(rename_duplicates=true)
+# Warn about duplicate cell names without renaming them
+opts = GDSWriterOptions(rename_duplicates=false)
 ```
 """
 @kwdef struct GDSWriterOptions
     max_layer::Int = 32767
     max_datatype::Int = 32767
     warn_invalid_names::Bool = true
-    rename_duplicates::Bool = false
+    rename_duplicates::Bool = true
     normalize::Bool = false
 end
 
@@ -657,9 +658,9 @@ Keyword arguments include:
     with inferior unit support.
   - `modify`: date of last modification.
   - `acc`: date of last accession. It would be unusual to have this differ from `now()`.
-  - `options`: a [`GDSWriterOptions`](@ref) controlling validation of `Cell` names, warnings
-    for maximum layer/datatype numbers, and whether to normalize output (overriding `modify`
-    and `acc` with a fixed timestamp and sorting records in a canonical order)
+  - `options`: a [`GDSWriterOptions`](@ref) controlling validation and automatic renaming of
+    `Cell` names, warnings for maximum layer/datatype numbers, and whether to normalize output
+    (overriding `modify` and `acc` with a fixed timestamp and sorting records in a canonical order)
   - `spec_warnings`: if `false`, disables all warnings for max layer/datatype and invalid names
   - `verbose`: monitor the output of [`traverse!`](@ref) and [`order!`](@ref) to see if
     something funny is happening while saving.

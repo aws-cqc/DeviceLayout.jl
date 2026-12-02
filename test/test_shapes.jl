@@ -58,18 +58,15 @@
     @test_nowarn render!(Cell("test", nm), cs)
 
     # Rounding of subset of vertices with style
-    rs1 = Polygons.Rounded(0.25μm, p0=points(r1)[[1, 3]], selection_tolerance=1nm)(r1)
-    rs2 = Polygons.Rounded(0.25μm, p0=points(r2)[[1, 3]], selection_tolerance=1nm)(r2)
+    rs1 = Polygons.Rounded(0.25μm, p0=points(r1)[[1, 3]])(r1)
+    rs2 = Polygons.Rounded(0.25μm, p0=points(r2)[[1, 3]])(r2)
 
     # Clipping subrounded style
     rd1 = Polygons._round_poly(difference2d(r1, r2), 0.25μm, corner_indices=[1, 3])
-    rd2 = with_test_logger(
-        log ->
-            log.level == Logging.Warn &&
-                occursin("Non-finite `selection_tolerance`", log.message)
-    ) do
-        return Polygons.Rounded(0.25μm, p0=points(r1)[[1, 3]])(difference2d(r1, r2))
-    end
+    # Infinite tolerance selects the nearest vertex of every contour
+    rd2 = Polygons.Rounded(0.25μm, p0=points(r1)[[1, 3]], selection_tolerance=Inf * μm)(
+        difference2d(r1, r2)
+    )
     @test all(isapprox.(to_polygons(rd1), to_polygons(rd2), atol=0.1nm))
 
     # StyleDict to apply different style at each level.
@@ -172,11 +169,7 @@
     @test to_polygons(DeviceLayout.styled(rd1, d3)) == to_polygons(rds)
 
     # Apply a Rounding style specified by target points
-    sty = Polygons.Rounded(
-        2.0μm,
-        p0=[Point(1.0μm, 1.0μm), Point(-1.0μm, -1.0μm)],
-        selection_tolerance=1nm
-    )
+    sty = Polygons.Rounded(2.0μm, p0=[Point(1.0μm, 1.0μm), Point(-1.0μm, -1.0μm)])
     r = centered(Rectangle(2.0μm, 2.0μm))
     rs = styled(r, sty)
     cs = CoordinateSystem("test", nm)
@@ -206,8 +199,7 @@
     sty = Polygons.Rounded(
         2.0μm,
         p0=[Point(1.0μm, 1.0μm), Point(-1.0μm, -1.0μm)],
-        inverse_selection=true,
-        selection_tolerance=1nm
+        inverse_selection=true
     )
     rs = styled(r, sty)
     cs = CoordinateSystem("test", nm)
@@ -235,7 +227,7 @@
 
     r = Rectangle(2μm, 1μm)
     cs_local = CoordinateSystem("test", μm)
-    sty = Rounded(0.25μm, p0=points(r), selection_tolerance=1nm)
+    sty = Rounded(0.25μm, p0=points(r))
     place!(cs_local, styled(r, sty), GDSMeta())
     cs = CoordinateSystem("outer", nm)
     addref!(cs, sref(cs_local, rot=π / 2))
@@ -248,7 +240,7 @@
     # mixing rendering units works, and directly on polygons works
     r = to_polygons(Rectangle(2μm, 1μm))
     cs_local = CoordinateSystem("test", nm)
-    sty = Rounded(0.25μm, p0=points(r), selection_tolerance=1nm)
+    sty = Rounded(0.25μm, p0=points(r))
     place!(cs_local, styled(r, sty), GDSMeta())
     cs = CoordinateSystem("outer", nm)
     addref!(cs, sref(cs_local, rot=π / 2))
@@ -290,20 +282,8 @@
         difference2d(centered(Rectangle(4.0μm, 4.0μm)), centered(Rectangle(2.0μm, 2.0μm)))
 
     sty = StyleDict()
-    sty[1] = with_test_logger(
-        log ->
-            log.level == Logging.Warn &&
-                occursin("Non-finite `selection_tolerance`", log.message)
-    ) do
-        return RelativeRounded(0.5, p0=[Point(2.0μm, 2.0μm), Point(-2.0μm, -2.0μm)])
-    end
-    sty[1, 1] = with_test_logger(
-        log ->
-            log.level == Logging.Warn &&
-                occursin("Non-finite `selection_tolerance`", log.message)
-    ) do
-        return RelativeRounded(0.5, p0=[Point(2.0μm, -2.0μm), Point(-2.0μm, 2.0μm)])
-    end
+    sty[1] = RelativeRounded(0.5, p0=[Point(2.0μm, 2.0μm), Point(-2.0μm, -2.0μm)])
+    sty[1, 1] = RelativeRounded(0.5, p0=[Point(1.0μm, -1.0μm), Point(-1.0μm, 1.0μm)])
     e = styled(poly, sty)
     # correct end points removed
     pp = points(to_polygons(e)[1])
@@ -333,13 +313,7 @@
     c = Cell("test", nm)
     @test_nowarn render!(c, cs)
 
-    er = with_test_logger(
-        log ->
-            log.level == Logging.Warn &&
-                occursin("Non-finite `selection_tolerance`", log.message)
-    ) do
-        return Rotation(90°)(e)
-    end
+    er = Rotation(90°)(e)
     pp = points(Rotation(-90°)(to_polygons(er)[1]))
     # Should be equivalent to original (although keyhole will be different)
     # correct end points removed
@@ -374,13 +348,8 @@
     r1 = centered(Rectangle(2.0μm, 2.0μm))
     r2 = centered(Rectangle(4.0μm, 4.0μm))
     p0 = [Point(1.0μm, 1.0μm)] # should be only point on outer poly
-    sty = with_test_logger(
-        log ->
-            log.level == Logging.Warn &&
-                occursin("Non-finite `selection_tolerance`", log.message)
-    ) do
-        return Rounded(1.0μm; p0)
-    end
+    # Infinite tolerance selects the nearest vertex of every contour
+    sty = Rounded(1.0μm; p0, selection_tolerance=Inf * μm)
 
     # Removes top right
     pp = points(to_polygons(styled(r1, sty)))
@@ -410,8 +379,8 @@
     @test Point(-2.0μm, -2.0μm) ∈ pp
     @test Point(2.0μm, -2.0μm) ∈ pp
 
-    # Rounded style with tight tolerance
-    sty = Rounded(1.0μm; p0, selection_tolerance=1nm)
+    # Default tolerance selects only vertices near p0
+    sty = Rounded(1.0μm; p0)
 
     # Removes top right
     pp = points(to_polygons(styled(r1, sty)))
@@ -603,6 +572,36 @@ end
     rec = union2d_curved(cr_curved)
     @test sum(sum(length(h.curves) for h in r.holes; init=0) for r in rec) == 2
     @test isempty(to_polygons(xor2d(rec, cr_curved)))
+end
+
+@testitem "Curvilinear perimeter" setup = [CommonTestSetup] begin
+    using DeviceLayout.Curvilinear: to_curvilinear
+    # Curves count by arclength, not by the chord between their endpoints
+    t = Paths.Turn(180°, 1.0μm, p0=Point(1.0μm, 0.0μm), α0=90°)
+    half_disk = CurvilinearPolygon([Point(-1.0μm, 0.0μm), Point(1.0μm, 0.0μm)], [t], [2])
+    @test perimeter(half_disk) ≈ (2 + π)μm
+    # Offset curves count by their own length, not the length of the original curve
+    half_disk_offset = CurvilinearPolygon(
+        [Point(-0.5μm, 0.0μm), Point(0.5μm, 0.0μm)],
+        [Paths.offset(t, 0.5μm)],
+        [2]
+    )
+    @test perimeter(half_disk_offset) ≈ (1 + π / 2)μm
+    @test perimeter(to_curvilinear(RelativeRounded(0.5)(centered(Rectangle(2μm, 2μm))))) ≈
+          2π * μm
+
+    # Holes count, as for ClippedPolygon
+    hole = CurvilinearPolygon(
+        points(convert(Polygon, Rectangle(1.0μm, 0.4μm) + Point(-0.5μm, 0.1μm)))
+    )
+    @test perimeter(CurvilinearRegion(half_disk, [hole])) ≈ (2 + π + 2.8)μm
+    outer = centered(Rectangle(4μm, 4μm))
+    inner = centered(Rectangle(2μm, 2μm))
+    region = CurvilinearRegion(
+        CurvilinearPolygon(points(convert(Polygon, outer))),
+        [CurvilinearPolygon(points(convert(Polygon, inner)))]
+    )
+    @test perimeter(region) ≈ perimeter(difference2d(outer, inner)) ≈ 24μm
 end
 
 @testitem "CurvilinearPolygon orientation" setup = [CommonTestSetup] begin
@@ -890,9 +889,6 @@ end
     # Last two points are not too close together
     poly = points(to_polygons(e, atol=60nm))
     @test norm(poly[1] - poly[end]) > norm(poly[end] - poly[end - 1]) / 2
-
-    # circle is deprecated
-    @test_logs (:warn, r"deprecated") circle(10.0)
 
     # Issue #228
     @test Circle(Point(1µm, 1µm), 1.0µm) isa Ellipse  # was MethodError

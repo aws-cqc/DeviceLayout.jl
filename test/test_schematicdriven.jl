@@ -322,6 +322,7 @@
                 z_node => :feedline, # 0.5mm, 0.5mm - 100nm, -pi/2 (in)
                 sty,
                 meta;
+                global_waypoints=false,
                 waypoints=[
                     Point(0.1mm, 0.1mm),
                     Point(0.2mm, 0.2mm),
@@ -343,8 +344,7 @@
             flat = flatten(floorplan.coordinate_system)
             @test count(flat.element_metadata .== GDSMeta(100)) == 3
 
-            r2.component.sty[1] =
-                Paths._overlay!(r2.sty[1], Paths.Trace(1000nm), GDSMeta(1))
+            r2.component.sty = Paths._overlay!(r2.sty, Paths.Trace(1000nm), GDSMeta(1))
             empty!(r2._path)
             path = SchematicDrivenLayout.path(r2.component)
             @test path[1].sty.s isa Paths.OverlayStyle
@@ -1881,18 +1881,6 @@ end
     @test !_cross_sections_match(
         Paths.Strands(5μm, 2μm, 2μm, 3),
         Paths.Strands(5μm, 2μm, 2μm, 2)
-    )
-    # Varying strands give their dimensions at the hook
-    strands = @test_deprecated Paths.Strands(x -> 5μm, x -> 2μm + x / 10, x -> 2μm, 3)
-    pa_strands = Path()
-    @test_logs min_level = Logging.Error straight!(pa_strands, 100μm, strands)
-    @test _cross_sections_match(
-        hook_style(p0_hook(pa_strands)),
-        Paths.Strands(5μm, 2μm, 2μm, 3)
-    )
-    @test _cross_sections_match(
-        hook_style(p1_hook(pa_strands)),
-        Paths.Strands(5μm, 12μm, 2μm, 3)
     )
 
     # Hand-written hook styles that are not cross sections

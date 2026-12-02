@@ -24,9 +24,6 @@ Optional pieces:
 - **Revise** in your default environment (`] add Revise`), which can be imported before
   a package under development to automatically reload changed code without restarting Julia.
 - **VS Code Julia extension** if you want the Testing sidebar (see below).
-- **Python + ezdxf** for the deprecated DXF export and its test: `pip install -r requirements.txt`.
-  The test calls `python3` from `PATH`; without ezdxf, the "DXF export" testset in the
-  "Deprecations" test item fails. Everything else works without Python.
 
 Reviewers who just want to try a branch can `] add DeviceLayout#branch-name` for a branch on
 the main repository, or `] add https://github.com/<user>/DeviceLayout.jl#branch-name` for a

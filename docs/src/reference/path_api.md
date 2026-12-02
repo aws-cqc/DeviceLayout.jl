@@ -89,7 +89,6 @@
     Paths.TaperTrace
     Paths.TaperCPW
     Paths.SimpleStrands
-    Paths.GeneralStrands
     Paths.CompoundStyle
     Paths.DecoratedStyle
     Paths.PeriodicStyle
@@ -111,7 +110,6 @@
     Paths.BSplineRouting
     Paths.StraightAnd90
     Paths.StraightAnd45
-    Paths.CompoundRouteRule
     Paths.SingleChannelRouting
     Paths.RouteChannel
     Paths.ChannelRouter

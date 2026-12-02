@@ -65,14 +65,6 @@ function __init__()
         ".gds",
         [:DeviceLayout => UUID("ebf59a4a-04ec-49d7-8cd4-c9382ceb8e85")]
     )
-    # A .dxf file should start with "0" on the first line and "SECTION" on the next, but
-    # sometimes there's extra whitespace. For now we'll trust the file extension.
-    add_format(
-        format"DXF",
-        (),
-        ".dxf",
-        [:DeviceLayout => UUID("ebf59a4a-04ec-49d7-8cd4-c9382ceb8e85"), FileIO.SAVE]
-    )
     # SolidModels can be saved to various formats depending on the geometry kernel
     add_format(
         format"STEP",
@@ -397,11 +389,9 @@ import .Polygons:
     Rounded,
     StyleDict,
     addstyle!,
-    circle,
     circle_polygon,
     clip,
     clip_tiled,
-    cliptree,
     difference2d,
     difference2d_layerwise,
     gridpoints_in_polygon,
@@ -428,10 +418,8 @@ export Polygons,
     Rounded,
     StyleDict,
     addstyle!,
-    circle,
     circle_polygon,
     clip,
-    cliptree,
     difference2d,
     difference2d_layerwise,
     gridpoints_in_polygon,
@@ -573,8 +561,8 @@ export Paths,
     undecorated
 
 include("cells.jl")
-import .Cells: Cell, CellReference, CellArray, cell, gdslayers, layers, text!
-export Cells, Cell, CellReference, CellArray, cell, gdslayers, layers, text!
+import .Cells: Cell, CellReference, CellArray, cell, gdslayers, text!
+export Cells, Cell, CellReference, CellArray, cell, gdslayers, text!
 
 include("render/discretization.jl")
 
@@ -638,7 +626,6 @@ export GDSWriterOptions
 include("backends/graphics.jl")
 import .Graphics: RenderArtifact
 export RenderArtifact
-include("backends/dxf.jl")
 
 include("solidmodels/solidmodels.jl")
 import .SolidModels: SolidModel

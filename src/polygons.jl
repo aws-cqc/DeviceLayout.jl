@@ -65,10 +65,8 @@ import IntervalSets.(..)
 import IntervalSets.endpoints
 
 export Polygon, ClippedPolygon, Ellipse, Circle, LineSegment
-export circle,
-    circle_polygon,
+export circle_polygon,
     clip,
-    cliptree,
     circularapprox,
     circularequality,
     difference2d,
@@ -638,11 +636,11 @@ end
 """
     perimeter(poly::ClippedPolygon)
 
-The (Euclidean) perimeter of the outermost contours of a `ClippedPolygon`.
+The (Euclidean) perimeter of a `ClippedPolygon`: the total length of all of its contours,
+including holes and islands nested at any depth.
 """
 function perimeter(p::ClippedPolygon{T}) where {T}
-    isempty(p.tree.children) && return zero(T)
-    return sum([sum(norm.(points(c) .- circshift(points(c), -1))) for c in p.tree.children])
+    return sum(c -> sum(norm.(c .- circshift(c, -1))), _all_contours(p.tree); init=zero(T))
 end
 
 """
@@ -685,15 +683,6 @@ Return a circular `Polygon` centered about the origin with radius `r` and angula
 """
 circle_polygon(r, Δθ=10°) =
     Polygon([Point(r * cos(a), r * sin(a)) for a in ((0°):Δθ:(360° - Δθ))])
-function circle(r, α=10°)
-    @warn """
-        `circle(r, α)` is deprecated. Use `Circle(r)` or `Circle(center, r)` to create an \
-        exact circle that will be discretized at render time according to rendering keywords \
-        `atol` and `rtol` (default absolute-only 1nm) or `Δθ` (if provided). To construct the \
-        polygon directly, use `circle_polygon(r, α)`.
-    """ maxlog = 1
-    return circle_polygon(r, α)
-end
 
 """
     struct Rounded{T <: Coordinate} <: GeometryEntityStyle
@@ -703,6 +692,7 @@ end
         min_angle::Float64 = 1e-3
         p0::Vector{Point{T}} = []
         inverse_selection::Bool = false
+        selection_tolerance::T = 1.0nm
     end
 
 Rounded polygon style defined by either radius absolute radius `abs_r` or relative radius
@@ -754,9 +744,9 @@ rounded_rect_discretized_poly = to_polygons(rounded_rect)
   - `inverse_selection`: If true, the selection from `p0` is inverted;
     that is, all corners will be rounded except those selected by `p0`.
   - `selection_tolerance`: Selections using `p0` will only be chosen if they are within
-    `selection_tolerance` distance of `p0`. The current default of infinite reflects the
-    legacy behaviour of always finding the closest point, and will be replaced with a small
-    non-zero tolerance to capture floating point precision in future (approximately 1.0nm).
+    `selection_tolerance` distance of `p0`. The default of 1nm (or `0.001` for unitless
+    coordinates) absorbs floating point error. To select the nearest vertex to each point of
+    `p0` regardless of distance, pass an infinite tolerance (e.g. `selection_tolerance=Inf*μm`).
 """
 Base.@kwdef struct Rounded{T <: Coordinate} <: GeometryEntityStyle
     abs_r::T = zero(T)
@@ -765,7 +755,7 @@ Base.@kwdef struct Rounded{T <: Coordinate} <: GeometryEntityStyle
     min_angle::Float64 = 1e-3
     p0::Vector{Point{T}} = []
     inverse_selection::Bool = false
-    selection_tolerance::T = T(Inf) # TODO: Set to floating point accurate in next major release
+    selection_tolerance::T = DeviceLayout.onenanometer(T)
     function Rounded{T}(
         abs_r::Coordinate,
         rel_r,
@@ -777,10 +767,6 @@ Base.@kwdef struct Rounded{T <: Coordinate} <: GeometryEntityStyle
     ) where {T}
         if !iszero(abs_r) && !iszero(rel_r)
             throw(ArgumentError("`abs_r` and `rel_r` cannot both be non-zero"))
-        end
-        if !isempty(p0) && !isfinite(selection_tolerance)
-            @warn "Non-finite `selection_tolerance` is deprecated and will be replaced with `1.0nm`, after which `p0` will only select points within that distance. Pass `selection_tolerance=1.0nm` to `Rounded` to opt in to the future default now, or pass a tolerance covering the intended selections." maxlog =
-                1
         end
         return new{T}(
             abs_r,
@@ -812,7 +798,7 @@ function Base.show(io::IO, s::Rounded{T}) where {T}
         string(length(s.p0), length(s.p0) == 1 ? " selected point" : " selected points")
     )
     s.inverse_selection && push!(args, "inverse_selection=true")
-    default_tolerance = typeof(s.selection_tolerance)(Inf)
+    default_tolerance = typeof(s.selection_tolerance)(DeviceLayout.onenanometer(T))
     isequal(s.selection_tolerance, default_tolerance) ||
         push!(args, string("selection_tolerance=", s.selection_tolerance))
     if isempty(args)
