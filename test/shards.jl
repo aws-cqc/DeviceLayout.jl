@@ -32,7 +32,6 @@ const TEST_FILE_SECONDS = Dict(
     "test_coordinate_systems.jl" => 50,
     "test_corner_rounding.jl" => 50,
     "test_curve_recovery.jl" => 45,
-    "test_deprecations.jl" => 18,
     "test_entity.jl" => 54,
     "test_examples.jl" => 251,
     "test_intersection.jl" => 20,
