@@ -431,21 +431,29 @@
 
     # L16 — Clipper2 fills a hole bounded by near-coincident edges.
     # Found by: B6 absorption `(A ∖ B) ∪ B` on floats (about once in 1000 draws), B12 on
-    # floats (about once in 5000), and B9 mixed fill rules on integers (Clipper2). The
-    # same absorption on U shapes and combs at μm scale, at random rotations, fills a hole
+    # floats (about once in 5000), and B9 mixed fill rules on integers (Clipper2 2.0). The
+    # same absorption on U shapes and combs at μm scale, at random rotations, filled a hole
     # up to once in 100 trials.
-    # Class: kernel defect, Clipper2 only; Clipper1 gets every case below right. In the
-    # first case, the subject's edges v₁v₂ and v₄v₅ run along the clip edge c₂c₃ less
-    # than one unit inside it, and the concavity v₂v₃v₄ between them encloses, with that
-    # edge, a triangle that is in neither operand. `FixSelfIntersects` sees the touching
-    # point as a two-edge self-intersection and `DoSplitOp` deletes the split-off loop
-    # whenever its orientation is opposite to the parent's, however large: the hole is
-    # filled and v₃, v₄ vanish. Reproduces on Clipper2's `main` of 2026-04. The two
-    # operands overlap only in the sub-unit sliver along the shared edge, so their
-    # even-odd region is the union within 1. The other cases clip the contours of an
-    # xor, whose edges lie within a unit of the operands' by construction, against a
-    # third polygon or an operand, and a region that is in neither comes back filled:
-    # (5,4) is in neither `X` nor `E`, and `xor2d(Y, [G])` should be `F`.
+    # Class: kernel defect, Clipper2 only; Clipper1 gets every case below right, and
+    # Clipper2 3.0 (PolyClipping/Clipper2#17) all but the last. In the first case, the
+    # subject's edges v₁v₂ and v₄v₅ run along the clip edge c₂c₃ less than one unit
+    # inside it, and the concavity v₂v₃v₄ between them encloses, with that edge, a
+    # triangle that is in neither operand. `FixSelfIntersects` sees the touching point as
+    # a two-edge self-intersection and Clipper2 2.0's `DoSplitOp` deleted the split-off
+    # loop whenever its orientation was opposite to the parent's, however large: the hole
+    # was filled and v₃, v₄ vanished. The two operands overlap only in the sub-unit sliver
+    # along the shared edge, so their even-odd region is the union within 1. The other
+    # cases clip the contours of an xor, whose edges lie within a unit of the operands' by
+    # construction, against a third polygon or an operand, where a region that is in
+    # neither came back filled: (5,4) is in neither `X` nor `E`, and `xor2d(Y, [G])` should
+    # be `F`.
+    # The last case was found on Clipper2 3.0 by L20's pattern (a plane minus the pieces
+    # of a comb minus a U, and the U), once in 200 000 trials. Of four disjoint pieces,
+    # three enclose a hole of 313 μm², bounded in part by near-coincident edges, and the
+    # fourth, a 9 μm² triangle, lies in that hole. Their union comes back without the
+    # hole, so 313 μm² too large, with the triangle as a hole of the outer contour but
+    # counterclockwise like it (L18's flag, which the shim corrects). A plane minus the
+    # pieces is 304 μm² too small. Without the triangle the union is right.
     @testset "> L16 hole beside near-coincident edges is filled" begin
         S = Polygon(
             Point{Int}[
@@ -460,7 +468,7 @@
         )
         C = Polygon(Point{Int}[(6864912, 5923282), (-155381, 8234882), (9645694, -2166911)])
         for out in (union2d([S], [C]), union2d([C], [S]), union2d([S, C]))
-            @test_broken first(region_within(out, [S, C], 1))
+            @test first(region_within(out, [S, C], 1))
         end
         X = contour_polygons(
             xor2d(
@@ -472,7 +480,7 @@
         q = (Int128(5), Int128(4))
         @test point_in_region_exact(q, togrid(X)) === false
         @test point_in_region_exact(q, togrid([E])) === false
-        @test_broken point_in_region_exact(q, togrid(union2d(X, [E]))) === false
+        @test point_in_region_exact(q, togrid(union2d(X, [E]))) === false
         F = Polygon(
             Point{Float64}[
                 (-0.446, 0.85),
@@ -489,8 +497,8 @@
             ]
         )
         Y = contour_polygons(xor2d([F], [G]))
-        @test_broken first(region_within(xor2d(Y, [G]), [F], 1))
-        # A U closed by a bar, at μm scale: subtracting the bar and unioning it back fills
+        @test first(region_within(xor2d(Y, [G]), [F], 1))
+        # A U closed by a bar, at μm scale: subtracting the bar and unioning it back filled
         # the 219 μm² hole between them.
         U = Polygon(
             Point{Float64}[
@@ -513,9 +521,54 @@
             ]
         )
         @test count(Clipper.ishole, tree_nodes(union2d(U, bar))) == 1
-        @test_broken first(
-            region_within(union2d(difference2d(U, bar), bar), union2d(U, bar), 1)
-        )
+        @test first(region_within(union2d(difference2d(U, bar), bar), union2d(U, bar), 1))
+        pieces = [
+            Polygon(
+                Point{Float64}[
+                    (27.43126241, 29.066882794),
+                    (0.030332544, 52.565650542),
+                    (-5.068905169, 52.58434631),
+                    (-12.779611379, 43.59321442),
+                    (27.358317624, 9.17132158)
+                ]
+            ),
+            Polygon(
+                Point{Float64}[
+                    (27.517048452, 52.46487366),
+                    (22.939812717, 52.481655568),
+                    (27.502762899, 48.568514405)
+                ]
+            ),
+            Polygon(
+                Point{Float64}[
+                    (27.263476211, -16.696505698),
+                    (27.348319526, 6.444358253),
+                    (19.032935874, -3.251862702),
+                    (-22.44678011, 32.320733444),
+                    (-32.309223985, 20.820550292),
+                    (9.170491998, -14.752045854),
+                    (-0.496676732, -26.02452683),
+                    (-41.976392716, 9.548069317),
+                    (-47.078821139, 3.598341022),
+                    (-47.185527741, -25.505695429),
+                    (-8.639957275, -58.56199726)
+                ]
+            ),
+            Polygon(
+                Point{Float64}[
+                    (43.83273469670104, 68.66135777255285),
+                    (-63.09514140734443, 69.05339652921455),
+                    (-63.560259509964425, -57.80674167292607),
+                    (-47.30417433128831, -57.86634273911983),
+                    (-46.89865729486207, 52.73771028434468),
+                    (27.517048451831172, 52.46487366007049),
+                    (27.111531415404933, -58.13917936339402),
+                    (43.36761659408104, -58.19878042958778)
+                ]
+            )
+        ]
+        @test_broken first(region_within(union2d(pieces), pieces, 1))
+        @test first(region_within(union2d(pieces[[1, 3, 4]]), pieces[[1, 3, 4]], 1))
     end
 
     # L17 — Clipper2 can miss an overlap thinner than a lattice unit.
@@ -566,7 +619,11 @@
     # trials, on trees that nest correctly (Clipper1: 4 in 1000). For a plane minus a comb's
     # pieces and a U, 4 of the 9 trees in 10 000 that needed the sibling move still throw in
     # `to_polygons`: the hole's lowest vertex lies just outside its island, which the hole
-    # nearly fills, so no keyhole cut reaches it (as in L19).
+    # nearly fills, so no keyhole cut reaches it (as in L19). Clipper2 3.0
+    # (PolyClipping/Clipper2#15) nests the cases below correctly, but in 5000 trials each
+    # of absorption and of a plane minus the pieces, for five pairs of rectangles, U shapes
+    # and combs, the shim still corrected the tree in 250 of the 50 000 (2068 on Clipper2
+    # 2.0).
     @testset "> L18 contour nested under a neighbour it touches" begin
         A = Polygon(
             Point{Float64}[
@@ -710,11 +767,12 @@
     # `to_polygons` can't attach.
     # Found by: a plane minus running-bond walls of 9–64 abutting rotated bricks, outside
     # the generated laws. Class: kernel finding, mostly Clipper2: `to_polygons` threw for
-    # 79 of 1000 walls (64 on a build that, like x86_64's, doesn't fuse multiply-adds), and
-    # 2 on Clipper1. Where the corner shared by two bricks lies on the edge of a third, the
-    # plane comes back with the bricks' hole and, beside it, a 3-vertex hole under a fm wide
-    # along the third brick's edge. Its lowest vertex lies just inside the other hole, so no
-    # keyhole cut reaches it. The region is right; the failure is loud.
+    # 58 of 1000 walls on Clipper2 3.0, 79 on 2.0 (64 on a 2.0 build that, like x86_64's,
+    # doesn't fuse multiply-adds), and 2 on Clipper1. Where the corner shared by two bricks
+    # lies on the edge of a third, the plane comes back with the bricks' hole and, beside
+    # it, a 3-vertex hole under a fm wide along the third brick's edge. Its lowest vertex
+    # lies just inside the other hole, so no keyhole cut reaches it. The region is right;
+    # the failure is loud.
     @testset "> L19 sliver hole beside a hole" begin
         bricks = [
             Polygon(
@@ -752,15 +810,17 @@
     # L20 — Clipper2 can return a contour oriented like the hole around it, inside no
     # island; at the top level, a clockwise contour at the root.
     # Found by: a plane minus the pieces of a comb `A ∖ B` and a rotated rectangle B,
-    # outside the generated laws. Class: kernel defect, Clipper2 only. In that pattern it
+    # outside the generated laws. Class: kernel defect, Clipper2 only. On Clipper2 2.0 it
     # happened about once in 1000 trials for two combs, and up to 4 times in 10 000 for a
-    # comb or U against a U or a rectangle, never on Clipper1. Where the 29 μm² hole of
-    # `A ∪ B` should leave an island, the plane's hole holds a clockwise contour of 83 μm²
-    # and no island, so the shim leaves it in place. Read as an island it adds 54 μm² too
-    # much; dropped, the area would be 29 μm² short. No error is raised. One level up (the
-    # outline of `A ∪ B` minus the same pieces) it happened about 4 times in 1000 for two
-    # combs or two U shapes, and 13 in 5000 for a comb against a rectangle, where Clipper1
-    # never gave too much area.
+    # comb or U against a U or a rectangle, never on Clipper1. In the first case, where
+    # the 29 μm² hole of `A ∪ B` should leave an island, the plane's hole held a clockwise
+    # contour of 83 μm² and no island, so the shim left it in place. Read as an island it
+    # added 54 μm² too much; dropped, the area would be 29 μm² short. No error was raised.
+    # One level up (the outline of `A ∪ B` minus the same pieces) it happened about 4 times
+    # in 1000 for two combs or two U shapes, and 13 in 5000 for a comb against a
+    # rectangle, where Clipper1 never gave too much area. Clipper2 3.0 gets both right. In
+    # 200 000 trials of the same patterns (569 failures on 2.0) it failed once, and that
+    # failure is L16's last case.
     @testset "> L20 contour oriented like the hole around it" begin
         A = Polygon(
             Point{Float64}[
@@ -794,12 +854,12 @@
         u = union2d(A, B)
         plane = Rectangle(2000.0, 2000.0) - Point(1000.0, 1000.0)
         cp = difference2d(plane, pieces)
-        @test_broken first(region_within(cp, difference2d(plane, u), 1))
+        @test first(region_within(cp, difference2d(plane, u), 1))
         # At the top level: the outline of `A ∪ B` minus the same pieces has the same
         # clockwise 83 μm² contour at the root, beside the 50 μm² island, where 79 μm² are
         # expected.
         outline = Polygon(only(u.tree.children).contour)
         cp2 = difference2d(outline, pieces)
-        @test_broken first(region_within(cp2, difference2d(outline, u), 1))
+        @test first(region_within(cp2, difference2d(outline, u), 1))
     end
 end

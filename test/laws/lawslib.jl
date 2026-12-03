@@ -68,13 +68,10 @@ const KNOWN_BROKEN =
     get(ENV, "GEOMLAWS_RUN_BROKEN", "0") == "1" ? Set{Symbol}() :
     Set([
         :B3_int_thin,   # L1: thin integer polygons vanish under identity ops
-        :B6_float,      # L16: Clipper2 fills a hole bounded by near-coincident edges
         :B8_int,        # L3: integer output may self-cross after rounding
         :B8_nested,     # L4: a hole vertex may land outside its parent after rounding
         :B8_float_perturbed,  # L8: fm-scale invalid output from a few-fm feature
-        :B9_mixed_int,  # L16 again, in the reference side's union
         :B11_multi,     # L14: a cut next to another hole's cut can cross it unwarned
-        :B12_float,     # L16 again, clipping an xor's output against an operand
         :O1_int_thin,   # L1 again, through offset's internal union
         :O7_taper,      # L12 (#8): taper halos are short of δ at the sides, long at the ends
         :O7_inner       # L13 (#8): halos with an inner offset are open at path ends
