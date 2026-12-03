@@ -6,6 +6,22 @@ The format of this changelog is based on
 
 ## Unreleased
 
+### Fixed
+
+  - `render!` and `render_conformal!` render `Paths.BSpline` curves exactly. These include
+    every segment of a `bspline_approximation`, so every offset curve, taper and other non-arc
+    curve. OpenCASCADE used to interpolate them with tangent magnitudes of its own:
+      + An edge could be microns off its curve, well outside the `atol` of the approximation,
+        and the two edges of a narrow gap could cross. B-spline edges move by up to that error.
+      + A part of a `Paths.BSpline`, as from `Paths.split`, could be far off: it was drawn with
+        the points and end tangents of the whole curve.
+      + A `Paths.BSpline` with interior points left a point in the model at each of them, and
+        `render!` split the edge there.
+  - `render_conformal!` could merge a two-point `Paths.BSpline` with a line or another
+    BSpline on the same end vertices, however far apart they were, so a face bounded by both
+    could have zero area. They now merge only if their midpoints are within
+    `vertex_merge_atol`.
+
 ### Deprecated
 
   - `cell` is deprecated in favor of `structure`. Use `structure(ref)` to get the structure
@@ -148,22 +164,6 @@ The format of this changelog is based on
     `@variant` with `map_meta` maps it too. It gives each segment a new style instead of
     changing the overlay style in place.
   - `copy` of a `Paths.SimpleTrace` keeps the type of its width.
-
-### Fixed
-
-  - `render!` and `render_conformal!` render `Paths.BSpline` curves exactly. These include
-    every segment of a `bspline_approximation`, so every offset curve, taper and other non-arc
-    curve. OpenCASCADE used to interpolate them with tangent magnitudes of its own:
-      + An edge could be microns off its curve, well outside the `atol` of the approximation,
-        and the two edges of a narrow gap could cross. B-spline edges move by up to that error.
-      + A part of a `Paths.BSpline`, as from `Paths.split`, could be far off: it was drawn with
-        the points and end tangents of the whole curve.
-      + A `Paths.BSpline` with interior points left a point in the model at each of them, and
-        `render!` split the edge there.
-  - `render_conformal!` could merge a two-point `Paths.BSpline` with a line or another
-    BSpline on the same end vertices, however far apart they were, so a face bounded by both
-    could have zero area. They now merge only if their midpoints are within
-    `vertex_merge_atol`.
 
 ## 1.22.0 (2026-11-16)
 
