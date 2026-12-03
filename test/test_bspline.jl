@@ -665,10 +665,23 @@ end
     @test Paths.Interpolations.gradient(pa[1].seg.r, 1.0)[1] ≈ Point(200.0μm, 0.0μm) rtol =
         1e-9
 
-    # Tangent 180° from the chord would give an infinite speed; it is capped at 4c
-    pa = Path(Point(0.0μm, 0.0μm), α0=180°)
-    bspline!(pa, [Point(100.0μm, 0.0μm)], 0°, Paths.Trace(1μm))
+    # Ends at different angles to the chord: Hobby's speeds, along the chord at the start and
+    # perpendicular to it at the end
+    pa = Path(Point(0.0μm, 0.0μm), α0=0°)
+    bspline!(pa, [Point(100.0μm, 0.0μm)], 90°, Paths.Trace(1μm))
+    @test norm(Paths.Interpolations.gradient(pa[1].seg.r, 0.0)[1]) ≈
+          100.0μm * (2 - √2 / 16) / (1 + (√5 - 1) / 2) rtol = 1e-9
+    @test norm(Paths.Interpolations.gradient(pa[1].seg.r, 1.0)[1]) ≈
+          100.0μm * (2 + √2 / 16) / (1 + (3 - √5) / 2) rtol = 1e-9
+
+    # Past 120° from the chord the speed is capped at 4c, with and without waypoints
+    pa = Path(Point(0.0μm, 0.0μm), α0=150°)
+    bspline!(pa, [Point(100.0μm, 0.0μm)], -150°, Paths.Trace(1μm))
     @test norm(Paths.Interpolations.gradient(pa[1].seg.r, 0.0)[1]) ≈ 400.0μm rtol = 1e-9
+    @test norm(Paths.Interpolations.gradient(pa[1].seg.r, 1.0)[1]) ≈ 400.0μm rtol = 1e-9
+    pa = Path(Point(0.0μm, 0.0μm), α0=150°)
+    bspline!(pa, [Point(100.0μm, 0.0μm), Point(200.0μm, 0.0μm)], 0°, Paths.Trace(1μm))
+    @test norm(Paths.Interpolations.gradient(pa[1].seg.r, 0.0)[1]) ≈ 800.0μm rtol = 1e-9
 
     # Routes keep their shape at any scale: length near the chord, endpoint bend radius a fixed
     # fraction of the chord
@@ -680,14 +693,31 @@ end
         @test abs(Paths.curvatureradius(pa[1].seg, zero(chord))) > 0.5chord
     end
 
-    # A zero-length first span has no direction to estimate from
+    # A zero-length first or last span has no direction to estimate from
     pa = Path(Point(0.0μm, 0.0μm), α0=0°)
-    @test_throws ErrorException bspline!(
+    @test_throws "zero length" bspline!(
         pa,
         [Point(0.0μm, 0.0μm), Point(100.0μm, 0.0μm)],
         0°,
         Paths.Trace(1μm)
     )
+    pa = Path(Point(0.0μm, 0.0μm), α0=0°)
+    @test_throws "zero length" bspline!(
+        pa,
+        [Point(100.0μm, 0.0μm), Point(100.0μm, 0.0μm)],
+        0°,
+        Paths.Trace(1μm)
+    )
+    # `auto_speed` doesn't use the default speeds, so it doesn't need them
+    pa = Path(Point(0.0μm, 0.0μm), α0=0°)
+    bspline!(
+        pa,
+        [Point(0.0μm, 0.0μm), Point(100.0μm, 50.0μm)],
+        0°,
+        Paths.Trace(1μm);
+        auto_speed=true
+    )
+    @test p1(pa) ≈ Point(100.0μm, 50.0μm)
 
     # Unitless routes use the default speeds too
     r = Paths.Route(Paths.BSplineRouting(), Point(0.0, 0.0), Point(100.0, 100.0), 0°, 90°)
