@@ -372,6 +372,55 @@ function _split(seg::BSpline{T}, x) where {T}
     BSpline(copy(seg.p), seg.t0, seg.t1, s2, p20, p21, α20, α21)
 end
 
+"""
+    _clamped_bspline(b::BSpline)
+
+Return `(poles, knots)` of `b` as a clamped cubic B-spline in `t ∈ [0, 1]`.
+
+`knots` lists each distinct knot once: `0`, the knots of `b.r` between, and `1`. The end
+knots have multiplicity 4 and the interior knots 1, so `length(poles) == length(knots) + 2`,
+and `poles[1]` and `poles[end]` are `p0(b)` and `p1(b)` up to rounding.
+"""
+function _clamped_bspline(b::BSpline)
+    # `b.r` is the uniform cubic B-spline with coefficients `c[0:(n + 1)]` and a knot at the
+    # parameter of each point in `b.p`. Clamping it changes the two outer poles at each end.
+    c = b.r.itp.coefs
+    n = length(b.p)
+    poles = [
+        (c[0] + 4c[1] + c[2]) / 6,
+        (2c[1] + c[2]) / 3,
+        c[2:(n - 1)]...,
+        (c[n - 1] + 2c[n]) / 3,
+        (c[n - 1] + 4c[n] + c[n + 1]) / 6
+    ]
+    # A piece split at one of the curve's points has a knot at 0 or 1, up to rounding.
+    # Snap it, or the knot inserted beside it leaves a span OCC rejects as too short.
+    ts = map(t -> abs(t) < 1e-12 ? 0.0 : abs(t - 1) < 1e-12 ? 1.0 : t, b.r.ranges[1])
+    (first(ts) == 0 && last(ts) == 1) && return poles, ts
+    # `b` is part of the curve `b.r`, as after `split`: insert `0` and `1` as knots of
+    # multiplicity 3, and keep the poles between them
+    knots = [fill(first(ts), 4); ts[2:(end - 1)]; fill(last(ts), 4)]
+    for u in (0.0, 1.0), _ = (count(==(u), knots) + 1):3
+        knots, poles = _insert_knot(knots, poles, u)
+    end
+    i0 = findlast(==(0.0), knots) - 3
+    i1 = findfirst(==(1.0), knots) - 1
+    return poles[i0:i1], [0.0; filter(t -> 0 < t < 1, knots); 1.0]
+end
+
+# Boehm's algorithm: the knot vector and poles of the cubic B-spline with knot vector `U`
+# and poles `P`, with `u` inserted once into `U`
+function _insert_knot(U, P, u)
+    k = searchsortedlast(U, u) # U[k] ≤ u < U[k + 1]
+    Q = map(1:(length(P) + 1)) do i
+        i <= k - 3 && return P[i]
+        i > k && return P[i - 1]
+        a = (u - U[i]) / (U[i + 3] - U[i])
+        return (1 - a) * P[i - 1] + a * P[i]
+    end
+    return insert!(copy(U), k + 1, u), Q
+end
+
 # Base grid resolution for the arclength cache. Nodes = max(NMIN, NPERSPAN*spans + 1),
 # where `spans = length(p) - 1` is the number of knot intervals (where dsdt varies).
 # The forward map stays exact regardless of N (see `t_to_arclength`), so N only affects

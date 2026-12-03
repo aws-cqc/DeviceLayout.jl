@@ -37,9 +37,8 @@ overlapping entities, or preconditions are not met, use `render!` or
   - **Two point-merge tolerances**: polygon vertices use a **relaxed** tolerance
     (default 2 nm) to support geometries with sliver edges, such as those arising from
     curve intersections calculated using the default discretization tolerance of 1 nm.
-    Arc centers and BSpline control points use the strict tolerance
-    (`POINT_MERGE_ATOL`) — merging those at the relaxed tolerance would corrupt
-    geometry.
+    Arc centers use the strict tolerance (`POINT_MERGE_ATOL`) — merging those at the
+    relaxed tolerance would corrupt geometry.
   - **Per-render cache**: the cache lives on a [`ConformalRenderContext`](@ref) struct
     passed through calls. There is no global mutable state — one render, one
     context.
@@ -56,7 +55,10 @@ using ..SolidModels:
     _render_orchestrator!,
     _fragment_three_pass!,
     _add_curve!,
-    _get_or_add_point!
+    _add_bspline!,
+    _bspline_poles,
+    _get_or_add_point!,
+    _remove_scratch_points!
 import DeviceLayout
 import DeviceLayout:
     AbstractCoordinateSystem,
@@ -102,13 +104,13 @@ Per-render cache and settings for a `render_conformal!` call.
     Default `2e-3` µm = 2 nm, chosen to absorb chord errors from curve intersections
     calculated using the default discretization tolerance of 1 nm. Also used as the
     tolerance for the curve-midpoint geometric check.
-  - `center_merge_atol` (µm): tolerance for merging arc centers and BSpline control
-    points. Kept strict (`POINT_MERGE_ATOL` = 1e-9 µm = 1 pm) because relaxing here
-    would corrupt curve geometry.
+  - `center_merge_atol` (µm): tolerance for merging arc centers. Kept strict
+    (`POINT_MERGE_ATOL` = 1e-9 µm = 1 pm) because relaxing here would corrupt curve
+    geometry.
   - `curve_cache`: exact dedup by `(type, geometry_key…)`. Same request → same tag.
-  - `endpoint_curve_index`: `(min_pt, max_pt) → EndpointCurveEntry`, registered
-    by arcs and splines. Enforces the "prefer curve" invariant subject to a
-    midpoint match.
+  - `endpoint_curve_index`: `(min_pt, max_pt) → Vector{EndpointCurveEntry}`, every arc
+    and spline registered on those end vertices. Enforces the "prefer curve" invariant
+    subject to a midpoint match.
   - `point_coords`: `tag → (x, y, z)`, populated for every point emitted through
     the cached point helpers. Used to compute curve midpoints without a
     Gmsh round-trip.
@@ -119,7 +121,7 @@ mutable struct ConformalRenderContext
     vertex_merge_atol::Float64
     center_merge_atol::Float64
     curve_cache::Dict{Tuple, Int}
-    endpoint_curve_index::Dict{Tuple{Int, Int}, EndpointCurveEntry}
+    endpoint_curve_index::Dict{Tuple{Int, Int}, Vector{EndpointCurveEntry}}
     point_coords::Dict{Int, NTuple{3, Float64}}
     stats::Dict{Symbol, Int}
 end
@@ -131,7 +133,7 @@ ConformalRenderContext(;
     vertex_merge_atol,
     center_merge_atol,
     Dict{Tuple, Int}(),
-    Dict{Tuple{Int, Int}, EndpointCurveEntry}(),
+    Dict{Tuple{Int, Int}, Vector{EndpointCurveEntry}}(),
     Dict{Int, NTuple{3, Float64}}(),
     Dict{Symbol, Int}(
         :hits => 0,
@@ -146,6 +148,21 @@ ConformalRenderContext(;
 # Return true if two midpoints agree to within the context's vertex tolerance.
 _midpoint_match(a::NTuple{3, Float64}, b::NTuple{3, Float64}, atol::Float64) =
     abs(a[1] - b[1]) <= atol && abs(a[2] - b[2]) <= atol && abs(a[3] - b[3]) <= atol
+
+# The first curve in `entries` whose midpoint agrees with `mid`, or `nothing`. Different
+# curves can share both end vertices, like the two sides of a lens, so a vertex pair keeps
+# every curve registered on it: a reversed neighbor of either side must find its own.
+function _matching_curve(entries, mid::NTuple{3, Float64}, atol::Float64)
+    for e in entries
+        _midpoint_match(mid, e.midpoint, atol) && return e
+    end
+    return nothing
+end
+
+_register_curve!(ctx::ConformalRenderContext, lo, hi, signed_tag, mid) = push!(
+    get!(Vector{EndpointCurveEntry}, ctx.endpoint_curve_index, (lo, hi)),
+    EndpointCurveEntry(signed_tag, mid)
+)
 
 # ─── Point merge ─────────────────────────────────────────────────────────────
 
@@ -169,8 +186,8 @@ function _cached_point_relaxed!(
     return tag
 end
 
-# Strict point insert. Used for arc centers and BSpline control points where
-# any merge would corrupt geometry.
+# Strict point insert. Used for arc centers, where any merge would corrupt
+# geometry.
 function _cached_point_strict!(
     k,
     ctx::ConformalRenderContext,
@@ -203,8 +220,8 @@ function _cached_add_line!(k, ctx::ConformalRenderContext, p1::Integer, p2::Inte
     end
     # Prefer-curve: a curve already spans these endpoints → reuse only if the
     # midpoint agrees. A line's midpoint is the average of its endpoints.
-    existing_curve = get(ctx.endpoint_curve_index, (lo, hi), nothing)
-    if !isnothing(existing_curve)
+    existing_curves = get(ctx.endpoint_curve_index, (lo, hi), nothing)
+    if !isnothing(existing_curves)
         lo_xyz = get(ctx.point_coords, lo, nothing)
         hi_xyz = get(ctx.point_coords, hi, nothing)
         if !isnothing(lo_xyz) && !isnothing(hi_xyz)
@@ -213,7 +230,9 @@ function _cached_add_line!(k, ctx::ConformalRenderContext, p1::Integer, p2::Inte
                 0.5 * (lo_xyz[2] + hi_xyz[2]),
                 0.5 * (lo_xyz[3] + hi_xyz[3])
             )
-            if _midpoint_match(line_mid, existing_curve.midpoint, ctx.vertex_merge_atol)
+            existing_curve =
+                _matching_curve(existing_curves, line_mid, ctx.vertex_merge_atol)
+            if !isnothing(existing_curve)
                 ctx.stats[:hits] += 1
                 return p1 < p2 ? existing_curve.signed_tag : -existing_curve.signed_tag
             end
@@ -280,9 +299,10 @@ function _cached_add_arc!(
     arc_mid = have_coords ? _arc_midpoint(p1_xyz, p2_xyz, center_xyz) : nothing
     # Any curve already on these endpoints → reuse only if its midpoint
     # matches this arc's midpoint.
-    existing_curve = get(ctx.endpoint_curve_index, (lo, hi), nothing)
-    if !isnothing(existing_curve) && !isnothing(arc_mid)
-        if _midpoint_match(arc_mid, existing_curve.midpoint, ctx.vertex_merge_atol)
+    existing_curves = get(ctx.endpoint_curve_index, (lo, hi), nothing)
+    if !isnothing(existing_curves) && !isnothing(arc_mid)
+        existing_curve = _matching_curve(existing_curves, arc_mid, ctx.vertex_merge_atol)
+        if !isnothing(existing_curve)
             ctx.stats[:hits] += 1
             return p1 < p2 ? existing_curve.signed_tag : -existing_curve.signed_tag
         end
@@ -312,63 +332,53 @@ function _cached_add_arc!(
     signed_tag = p1 < p2 ? tag : -tag
     ctx.curve_cache[key] = signed_tag
     if !isnothing(arc_mid)
-        ctx.endpoint_curve_index[(lo, hi)] = EndpointCurveEntry(signed_tag, arc_mid)
+        _register_curve!(ctx, lo, hi, signed_tag, arc_mid)
     end
     return tag
 end
 
-# Add an interpolating BSpline. Deduped by exact control-net; unified with its
-# reversal; and participates in the prefer-curve invariant via
-# `endpoint_curve_index` — a later request for a line (or arc) on the same
-# endpoints will reuse this spline instead of creating a duplicate edge.
-# Approximate midpoint of an interpolating BSpline from its control points.
-# For our (endpoint-anchored) BSplines the middle interior control point is a
-# good proxy for the geometric midpoint; when the control net is short we fall
-# back to the chord midpoint.
-function _spline_midpoint(ctx::ConformalRenderContext, pts::Vector{<:Integer})
-    coords = [get(ctx.point_coords, p, nothing) for p in pts]
-    all(!isnothing, coords) || return nothing
-    n = length(coords)
-    if n == 2
-        return (
-            0.5 * (coords[1][1] + coords[2][1]),
-            0.5 * (coords[1][2] + coords[2][2]),
-            0.5 * (coords[1][3] + coords[2][3])
-        )
-    elseif isodd(n)
-        return coords[(n + 1) ÷ 2]
-    else
-        a = coords[n ÷ 2]
-        b = coords[n ÷ 2 + 1]
-        return (0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2]), 0.5 * (a[3] + b[3]))
-    end
+# Midpoint of a BSpline. Reversal maps `t` to `1 - t`, so it is the same either way.
+function _spline_midpoint(seg::Paths.BSpline, z)
+    m = seg.r(0.5)
+    return (
+        Float64(ustrip(STP_UNIT, getx(m))),
+        Float64(ustrip(STP_UNIT, gety(m))),
+        Float64(ustrip(STP_UNIT, z))
+    )
 end
 
+# Add a BSpline. Deduped by its end vertices and interior poles, and unified with its
+# reversal. It takes part in the prefer-curve invariant through `endpoint_curve_index`: a
+# later line, arc or spline on the same end vertices reuses it if their midpoints agree.
 function _cached_add_spline!(
     k,
     ctx::ConformalRenderContext,
-    pts::Vector{<:Integer},
-    tangents
+    endpoints,
+    seg::Paths.BSpline,
+    z,
+    points_cache
 )
-    p1, p2 = pts[1], pts[end]
+    p1, p2 = endpoints
     lo, hi = minmax(p1, p2)
-    key = (:bspline, pts...)
+    poles, knots = _bspline_poles(seg, z)
+    key = (:bspline, p1, p2, poles...)
     existing = get(ctx.curve_cache, key, nothing)
     if !isnothing(existing)
         ctx.stats[:hits] += 1
         return existing
     end
-    rkey = (:bspline, reverse(pts)...)
+    rkey = (:bspline, p2, p1, reverse(poles)...)
     existing_r = get(ctx.curve_cache, rkey, nothing)
     if !isnothing(existing_r)
         ctx.stats[:hits] += 1
         return -existing_r
     end
     # Any curve already on these endpoints → reuse only if the midpoint agrees.
-    spline_mid = _spline_midpoint(ctx, pts)
-    existing_curve = get(ctx.endpoint_curve_index, (lo, hi), nothing)
-    if !isnothing(existing_curve) && !isnothing(spline_mid)
-        if _midpoint_match(spline_mid, existing_curve.midpoint, ctx.vertex_merge_atol)
+    spline_mid = _spline_midpoint(seg, z)
+    existing_curves = get(ctx.endpoint_curve_index, (lo, hi), nothing)
+    if !isnothing(existing_curves)
+        existing_curve = _matching_curve(existing_curves, spline_mid, ctx.vertex_merge_atol)
+        if !isnothing(existing_curve)
             ctx.stats[:hits] += 1
             return p1 < p2 ? existing_curve.signed_tag : -existing_curve.signed_tag
         end
@@ -376,12 +386,10 @@ function _cached_add_spline!(
     end
     ctx.stats[:misses] += 1
     ctx.stats[:splines] += 1
-    tag = k.addSpline(pts, -1, tangents)
+    tag = _add_bspline!(k, endpoints, poles, knots, points_cache)
     signed_tag = p1 < p2 ? tag : -tag
     ctx.curve_cache[key] = tag
-    if !isnothing(spline_mid)
-        ctx.endpoint_curve_index[(lo, hi)] = EndpointCurveEntry(signed_tag, spline_mid)
-    end
+    _register_curve!(ctx, lo, hi, signed_tag, spline_mid)
     return tag
 end
 
@@ -579,7 +587,10 @@ function add_conformal_loop!(
     atol=onenanometer(coordinatetype(cl)),
     reverse=false
 )
-    return _add_conformal_loop!(ctx, cl, k, z; points_cache, atol, reverse)
+    loop = _add_conformal_loop!(ctx, cl, k, z; points_cache, atol, reverse)
+    # Remove the scratch points that held the poles of BSpline curves (see `_add_bspline!`)
+    _remove_scratch_points!(k, points_cache)
+    return loop
 end
 
 function _add_conformal_loop!(
@@ -636,6 +647,17 @@ function _add_conformal_loop!(
     end
     return k.add_curve_loop(curves_out)
 end
+
+# OCC point for the vertex `p` at height `z`, merged at the relaxed tolerance
+_add_relaxed_point!(ctx::ConformalRenderContext, p::Point, k, z, points_cache) =
+    _cached_point_relaxed!(
+        k,
+        ctx,
+        Float64(ustrip(STP_UNIT, getx(p))),
+        Float64(ustrip(STP_UNIT, gety(p))),
+        Float64(ustrip(STP_UNIT, z)),
+        points_cache
+    )
 
 # ─── Curve dispatch (arcs, BSplines, offsets) ────────────────────────────────
 
@@ -694,10 +716,9 @@ function _add_conformal_curve!(
     end
 end
 
-# Interpolating BSpline: exact, cached by control-net; strict tolerance on
-# intermediate control points so a spline traversed from both sides collapses
-# to one OCC entity.
-function _add_conformal_curve!(
+# BSpline: exact (see `_add_bspline!`), cached so that a spline traversed from both sides
+# collapses to one OCC entity.
+_add_conformal_curve!(
     ctx::ConformalRenderContext,
     endpoints,
     seg::Paths.BSpline,
@@ -705,28 +726,7 @@ function _add_conformal_curve!(
     z,
     points_cache;
     kwargs...
-)
-    midpts = [
-        _cached_point_strict!(
-            k,
-            ctx,
-            Float64(ustrip(STP_UNIT, getx(p))),
-            Float64(ustrip(STP_UNIT, gety(p))),
-            Float64(ustrip(STP_UNIT, z)),
-            points_cache
-        ) for p in seg.p[2:(end - 1)]
-    ]
-    pts = [endpoints[1], midpts..., endpoints[2]]
-    tangents = [
-        ustrip(STP_UNIT, seg.t0.x),
-        ustrip(STP_UNIT, seg.t0.y),
-        0.0,
-        ustrip(STP_UNIT, seg.t1.x),
-        ustrip(STP_UNIT, seg.t1.y),
-        0.0
-    ]
-    return _cached_add_spline!(k, ctx, pts, tangents)
-end
+) = _cached_add_spline!(k, ctx, endpoints, seg, z, points_cache)
 
 # Offset segment: a constant offset of a Turn is still a circular arc (exact);
 # general offset (variable, or offset of a BSpline) is approximated by a
@@ -817,6 +817,79 @@ _add_conformal_curve!(
     )
 )
 
+# ─── BSpline pre-pass ────────────────────────────────────────────────────────
+
+# `render_conformal!` emits the BSpline curves of every group before the rest of the model.
+# Each BSpline edge moves scratch points into place as its poles (see `_add_bspline!`), and
+# moving a point makes OCC scan every edge and point in the model, so with the splines
+# emitted among the other curves the render time grows with the product of the spline and
+# edge counts.
+#
+# The pre-pass creates only the points the splines need: their end vertices and joints. So
+# a later vertex within `vertex_merge_atol` of a spline end vertex merges into it, whichever
+# face comes first. Likewise a line on the end vertices of a spline, with its midpoint within
+# `vertex_merge_atol` of the spline's, is replaced by the spline (see `_cached_add_line!`),
+# where a line emitted first would have been kept beside it.
+function _add_conformal_splines!(
+    ctx::ConformalRenderContext,
+    groups,
+    k::OpenCascade;
+    zmap,
+    points_cache,
+    atol=nothing,
+    kwargs...
+)
+    for (meta, els) in groups
+        _add_conformal_splines!(ctx, els, k, zmap(meta), points_cache, atol)
+    end
+    return nothing
+end
+
+_add_conformal_splines!(ctx, els::AbstractVector, k, z, points_cache, atol) =
+    foreach(el -> _add_conformal_splines!(ctx, el, k, z, points_cache, atol), els)
+
+_add_conformal_splines!(ctx, x::CurvilinearPolygon, k, z, points_cache, atol) =
+    _add_conformal_splines!(ctx, CurvilinearRegion(x), k, z, points_cache, atol)
+
+function _add_conformal_splines!(
+    ctx,
+    surf::CurvilinearRegion{T},
+    k,
+    z,
+    points_cache,
+    atol
+) where {T}
+    atol = something(atol, onenanometer(T))
+    _add_loop_splines!(ctx, surf.exterior, k, z, points_cache, atol)
+    for hole in surf.holes
+        hole = DeviceLayout.Curvilinear._reverse(hole) # as `_add_conformal_loop!` traverses it
+        _add_loop_splines!(ctx, hole, k, z, points_cache, atol)
+    end
+end
+
+# Other primitives have no BSpline curves (or the main pass throws for them)
+_add_conformal_splines!(ctx, x, k, z, points_cache, atol) = nothing
+
+function _add_loop_splines!(ctx, cl::CurvilinearPolygon, k, z, points_cache, atol)
+    p = points(cl)
+    for (curve_idx, i) in enumerate(cl.curve_start_idx)
+        seg = cl.curves[curve_idx]
+        _renders_as_spline(seg) || continue
+        endpoints = (
+            _add_relaxed_point!(ctx, p[i], k, z, points_cache),
+            _add_relaxed_point!(ctx, p[mod1(i + 1, length(p))], k, z, points_cache)
+        )
+        _add_conformal_curve!(ctx, endpoints, seg, k, z, points_cache; atol)
+    end
+    return nothing
+end
+
+# Whether `_add_conformal_curve!` renders `seg` as BSplines
+_renders_as_spline(::Paths.BSpline) = true
+_renders_as_spline(seg::Paths.OffsetSegment) =
+    !(seg.seg isa Paths.Turn && seg.offset isa DeviceLayout.Coordinate)
+_renders_as_spline(::Paths.Segment) = false
+
 # ─── Public entry point ──────────────────────────────────────────────────────
 
 """
@@ -891,6 +964,14 @@ function render_conformal!(
             context,
             els,
             meta,
+            k;
+            zmap=zmap,
+            points_cache=points_cache,
+            kwargs...
+        ),
+        (prepare!)=(groups, k; zmap, points_cache, kwargs...) -> _add_conformal_splines!(
+            context,
+            groups,
             k;
             zmap=zmap,
             points_cache=points_cache,
