@@ -1226,7 +1226,7 @@
         comp = GDSComponent(joinpath(tdir, "gdstest.gds"), "c")
         cs = geometry(comp)
         c2 = Cell(cs, nm)
-        c3 = cell(c2.refs[1])
+        c3 = structure(c2.refs[1])
         @test c3.elements[1] == Polygon(points(Rectangle(1000nm, 2000nm)))
         @test c3.element_metadata[1] == GDSMeta(1)
         @test c3.elements[2] == Polygon(points(centered(Rectangle(4000nm, 5000nm))))

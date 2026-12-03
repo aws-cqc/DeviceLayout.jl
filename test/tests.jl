@@ -423,7 +423,7 @@ end
 
     @test bounds(c3) == Rectangle(0, 0)
     @test !isproper(bounds(c3))
-    @test cell(c2ref) === c2
+    @test structure(c2ref) === c2
     @test bounds(c2ref) == Rectangle(0, 0) + Point(-10.0, 0.0)
 
     r = Rectangle(5, 10)
