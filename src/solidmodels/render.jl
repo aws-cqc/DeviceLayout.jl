@@ -1423,6 +1423,9 @@ _in_region(region, b) = any(r -> _boxes_touch(r, b), region)
 #   - `fragment!(sm; reporter)`: post-postrender fragment pass. Stock always runs the
 #     three-pass `_fragment_and_map!`; conformal only runs it when
 #     `fragment_backstop=true`.
+#   - `prepare!(groups, k; zmap, points_cache, kwargs...)`, optional: called once with the
+#     `(meta, primitives)` of every rendered group before any group is emitted. Conformal
+#     uses it to emit all BSpline curves first.
 # Every other step (gmsh setup, metadata loop, control-point collection,
 # postrender, retained-group cleanup, final synchronize) is common.
 function _render_orchestrator!(
@@ -1430,6 +1433,7 @@ function _render_orchestrator!(
     cs::AbstractCoordinateSystem{T};
     emit!,
     fragment!,
+    (prepare!)=nothing,
     map_meta=layer,
     postrender_ops=[],
     post_fragment_ops=[],
@@ -1485,17 +1489,35 @@ function _render_orchestrator!(
 
     # Create physical groups
     _note(reporter, "render!: rendering entities to physical groups of model $(name(sm))")
-    for meta in unique(element_metadata(flat)) # For each unique (layer, level, index) triple
+    # Each unique (layer, level, index) triple that is rendered
+    metas = filter(unique(element_metadata(flat))) do meta
         mapped_name = map_meta(meta)
-        isnothing(mapped_name) && continue
-        if !isnothing(used_names) &&
-           string(mapped_name) ∉ used_names &&
-           string(layer(meta)) ∉ used_names
-            continue
+        isnothing(mapped_name) && return false
+        return isnothing(used_names) ||
+               string(mapped_name) ∈ used_names ||
+               string(layer(meta)) ∈ used_names
+    end
+    # A strategy with a `prepare!` step sees every group's primitives before any is emitted
+    primitives = Dict{eltype(metas), Any}()
+    if !isnothing(prepare!)
+        for meta in metas
+            idx = (element_metadata(flat) .== meta)
+            primitives[meta] = to_primitives.(sm, elements(flat)[idx]; kwargs...)
         end
+        prepare!(
+            [(meta, primitives[meta]) for meta in metas],
+            kernel(sm);
+            zmap=zmap,
+            points_cache=points_cache,
+            kwargs...
+        )
+    end
+    for meta in metas
+        mapped_name = map_meta(meta)
         t_group = time_ns()
         idx = (element_metadata(flat) .== meta) # Get the corresponding elements
-        els = to_primitives.(sm, elements(flat)[idx]; kwargs...)
+        els =
+            get(() -> to_primitives.(sm, elements(flat)[idx]; kwargs...), primitives, meta)
         meshsizes = sizeandgrading.(elements(flat)[idx]; kwargs...)
 
         # Add to model using kernel via the strategy-specific emit function.
@@ -1541,6 +1563,8 @@ function _render_orchestrator!(
             end
         end
     end
+    # Remove the scratch points that held the poles of BSpline curves (see `_add_bspline!`)
+    _remove_scratch_points!(kernel(sm), points_cache)
     # Synchronize the entities to the model.
     _synchronize!(sm)
 
@@ -1835,6 +1859,9 @@ Orchestrator-local state for point deduplication during a `render!` /
     `_add_to_current_solidmodel!(::CurvilinearRegion)`), and reset to
     `false` by `_refresh_live_points!` the next time a liveness check
     needs to know.
+  - `scratch`, `scratch_xyz` — free OCC points that `_add_bspline!` moves into place as
+    the poles of each BSpline curve, and their coordinates. `_remove_scratch_points!`
+    removes them.
 
 `_render_orchestrator!` creates one `PointsCache` per pass and threads it
 through the emit-callback into `_add_to_current_solidmodel!` /
@@ -1844,8 +1871,11 @@ mutable struct PointsCache
     tree::RTree{Float64, 3, SpatialIndexing.SpatialElem{Float64, 3, Nothing, Int32}}
     live::Set{Int32}
     stale::Bool
+    scratch::Vector{Int32}
+    scratch_xyz::Vector{NTuple{3, Float64}}
 end
-PointsCache() = PointsCache(RTree{Float64, 3}(Int32), Set{Int32}(), true)
+PointsCache() =
+    PointsCache(RTree{Float64, 3}(Int32), Set{Int32}(), true, Int32[], NTuple{3, Float64}[])
 
 function _get_or_add_points!(k, pts_xy, z, points_cache; atol=POINT_MERGE_ATOL)
     return _get_or_add_point!.(
@@ -2053,7 +2083,7 @@ function _add_loop!(
         if isnothing(curve_idx)
             return k.add_line(endpoints[1], endpoints[2])
         else
-            return _add_curve!(endpoints, cl.curves[curve_idx], k, z; atol)
+            return _add_curve!(endpoints, cl.curves[curve_idx], k, z; atol, points_cache)
         end
     end
     return k.add_curve_loop(collect(Iterators.flatten(curves)))
@@ -2100,31 +2130,80 @@ function _add_curve!(endpoints, seg::Paths.Turn, k::OpenCascade, z; kwargs...)
     end
 end
 
-# Exact *interpolating* cubic BSpline in OCC
-# (occ.addBSpline and geo.addBSpline instead use control points, and geo.addSpline uses Catmull-Rom splines)
-function _add_curve!(endpoints, seg::Paths.BSpline, k::OpenCascade, z; kwargs...)
-    midpts =
-        k.add_point.(
-            ustrip.(STP_UNIT, getx.(seg.p[2:(end - 1)])),
-            ustrip.(STP_UNIT, gety.(seg.p[2:(end - 1)])),
-            ustrip(STP_UNIT, z)
-        )
-    pts = [endpoints[1], midpts..., endpoints[2]]
-    # Tangents for start and end as concatenated 3d vectors
-    tangents = [
-        ustrip(STP_UNIT, seg.t0.x),
-        ustrip(STP_UNIT, seg.t0.y),
-        0,
-        ustrip(STP_UNIT, seg.t1.x),
-        ustrip(STP_UNIT, seg.t1.y),
-        0
-    ]
-    return k.addSpline( # C2 B-spline that goes through pts
-        pts,
-        -1, # just use next tag
-        tangents
-    )
+# Cubic BSpline in OCC
+function _add_curve!(
+    endpoints,
+    seg::Paths.BSpline,
+    k::OpenCascade,
+    z;
+    points_cache=nothing,
+    kwargs...
+)
+    poles, knots = _bspline_poles(seg, z)
+    return _add_bspline!(k, endpoints, poles, knots, points_cache)
 end
+
+# The interior poles of `seg` at height `z` as STP coordinates, and its distinct knots (see
+# `Paths._clamped_bspline`)
+function _bspline_poles(seg::Paths.BSpline, z)
+    poles, knots = Paths._clamped_bspline(seg)
+    zf = _stp_float(z)
+    inner = [(_stp_float(getx(q)), _stp_float(gety(q)), zf) for q in poles[2:(end - 1)]]
+    return inner, knots
+end
+
+"""
+    _add_bspline!(k::OpenCascade, endpoints, poles, knots, points_cache)
+
+Add the clamped cubic B-spline curve from the point tag `endpoints[1]` to `endpoints[2]`
+with interior `poles` (STP coordinates) and distinct `knots`, as from `_bspline_poles`.
+
+This is the curve of a `Paths.BSpline` exactly. `occ.addSpline` would interpolate its points
+instead, with tangent magnitudes of its own.
+
+The interior poles are not vertices of the curve, but OCC takes them as point tags. With a
+`PointsCache`, they are the cache's scratch points, moved into place for each curve;
+otherwise they are added and removed again. Removing a point makes OCC scan every edge and
+point in the model, and moving one costs about a tenth of that.
+"""
+function _add_bspline!(k::OpenCascade, endpoints, poles, knots, points_cache)
+    tags = [_pole_point!(k, points_cache, i, xyz) for (i, xyz) in enumerate(poles)]
+    multiplicities = [4; ones(Int, length(knots) - 2); 4]
+    curve = k.add_bspline(
+        [first(endpoints); tags; last(endpoints)],
+        -1,
+        3,
+        Float64[],
+        knots,
+        multiplicities
+    )
+    isnothing(points_cache) && k.remove([(0, t) for t in tags])
+    return curve
+end
+
+_pole_point!(k, ::Nothing, i, xyz) = k.add_point(xyz...)
+
+# Scratch point `i`, moved to `xyz`. A curve built from it earlier doesn't move with it.
+function _pole_point!(k, cache::PointsCache, i, xyz)
+    if i > length(cache.scratch)
+        push!(cache.scratch, k.add_point(xyz...))
+        push!(cache.scratch_xyz, xyz)
+    elseif cache.scratch_xyz[i] != xyz
+        d = xyz .- cache.scratch_xyz[i]
+        k.translate([(0, cache.scratch[i])], d...)
+        # As OCC computes it, so that rounding errors don't accumulate
+        cache.scratch_xyz[i] = cache.scratch_xyz[i] .+ d
+    end
+    return cache.scratch[i]
+end
+
+function _remove_scratch_points!(k, cache::PointsCache)
+    isempty(cache.scratch) || k.remove([(0, t) for t in cache.scratch])
+    empty!(cache.scratch)
+    empty!(cache.scratch_xyz)
+    return nothing
+end
+_remove_scratch_points!(k, ::Nothing) = nothing
 
 # Offset curves
 _add_curve!(endpoints, seg::Paths.OffsetSegment, k, z; kwargs...) =
@@ -2151,7 +2230,8 @@ function _add_offset_curve!(
     offset,
     k,
     z;
-    atol=DeviceLayout.onenanometer(typeof(offset))
+    atol=DeviceLayout.onenanometer(typeof(offset)),
+    points_cache=nothing
 )
     bspline_approx = bspline_approximation(Paths.offset(seg, offset); atol)
     newstarts = DeviceLayout.p0.(bspline_approx.segments)[2:end]
@@ -2164,7 +2244,7 @@ function _add_offset_curve!(
     starts = [first(endpoints), newpts...]
     stops = [newpts..., last(endpoints)]
     endp_pairs = [[start, stop] for (start, stop) in zip(starts, stops)]
-    return _add_curve!.(endp_pairs, bspline_approx.segments, k, z)
+    return _add_curve!.(endp_pairs, bspline_approx.segments, k, z; points_cache)
 end
 
 """

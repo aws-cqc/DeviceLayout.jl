@@ -149,15 +149,19 @@
     sm = SolidModel("test"; overwrite=true)
     zmap = (m) -> (layer(m) == :l1 ? 25μm : 0μm)
     render!(sm, cs, zmap=zmap)
-    x0, y0, z0, x1, y1, z1 = SolidModels.bounds3d(sm["l1", 2])
-    # Compare 3D model bounds with discretized version from cs
+    # Compare the bounds of the 3D model's curves with the discretized version from cs.
+    # (`bounds3d` is looser: OCC's box for a spline encloses its control points.)
+    xy = mapreduce(vcat, SolidModels.gmsh.model.getEntities(1)) do (_, c)
+        lo, hi = SolidModels.gmsh.model.getParametrizationBounds(1, c)
+        v = SolidModels.gmsh.model.getValue(1, c, collect(range(lo[1], hi[1], length=1001)))
+        return [v[1:3:end] v[2:3:end]]
+    end
+    x0, y0 = minimum(xy, dims=1)
+    x1, y1 = maximum(xy, dims=1)
     x0d, y0d = bounds(cs).ll.x, bounds(cs).ll.y
     x1d, y1d = bounds(cs).ur.x, bounds(cs).ur.y
-    # Why only accurate to within 1um? Shouldn't it be ~1nm?
-    # bbox is approximate (and not tight even when exact geometry makes it easy)
-    # but it may be that the approximation isn't so good near sharper turns
     @test all(
-        isapprox.([x0, y0, x1, y1], ustrip.(STP_UNIT, [x0d, y0d, x1d, y1d]), atol=1.0)
+        isapprox.([x0, y0, x1, y1], ustrip.(STP_UNIT, [x0d, y0d, x1d, y1d]), atol=2e-3)
     )
     n_bnd = length(SolidModels.get_boundary(sm["l1", 2]))
     # Try BSpline approximation with fewer points
@@ -2954,4 +2958,166 @@ end
         read(joinpath(logdir, "verbose_sch.log"), String),
         "debug_check | [Debug] verbose_sch debug message"
     )
+end
+
+@testitem "SolidModel BSpline edges reproduce their BSplines" setup =
+    [CommonTestSetup, QuietGmshSetup] begin
+    using DeviceLayout.Curvilinear: CurvilinearPolygon
+    const gmsh = SolidModels.gmsh
+    stp(p) = ustrip.(μm, [getx(p), gety(p)])
+    # Points along every spline edge in the model
+    function spline_samples(n)
+        curves = [
+            t for
+            (_, t) in gmsh.model.getEntities(1) if gmsh.model.getType(1, t) == "BSpline"
+        ]
+        return map(curves) do c
+            lo, hi = gmsh.model.getParametrizationBounds(1, c)
+            v = gmsh.model.getValue(1, c, collect(range(lo[1], hi[1], length=n)))
+            return [v[(3i - 2):(3i - 1)] for i = 1:n]
+        end
+    end
+    # Largest distance from the spline edges to the polyline through `exact`
+    function max_deviation(exact)
+        segdist(x, a, b) =
+            norm(x - (a + clamp(dot(x - a, b - a) / dot(b - a, b - a), 0, 1) * (b - a)))
+        function dist(x)
+            i = argmin(j -> norm(exact[j] - x), eachindex(exact))
+            nbrs = [j for j in (i - 1, i + 1) if checkbounds(Bool, exact, j)]
+            return minimum(j -> segdist(x, exact[i], exact[j]), nbrs)
+        end
+        return maximum(dist, Iterators.flatten(spline_samples(201)))
+    end
+    renders = (render!, SolidModels.render_conformal!)
+
+    @testset "Two-point BSpline" begin
+        # An S-shaped segment whose shape depends on its tangent magnitudes. OCC keeps only
+        # the directions of the end tangents `addSpline` is given, which would put this edge
+        # 5.6 μm off the BSpline.
+        b = Paths.BSpline(
+            [Point(0.0μm, 0.0μm), Point(100.0μm, 230.0μm)],
+            Point(0.0μm, 450.0μm),
+            Point(0.0μm, 450.0μm)
+        )
+        cp = CurvilinearPolygon(
+            [Point(-50.0μm, 0.0μm), b.p[1], b.p[2], Point(-50.0μm, 230.0μm)],
+            [b],
+            [2]
+        )
+        exact = [stp(b.r(t)) for t in range(0, 1, length=40001)]
+        for render in renders
+            cs = CoordinateSystem("bspline_edge", nm)
+            place!(cs, cp, :a)
+            sm = SolidModel("bspline_edge"; overwrite=true)
+            render(sm, cs)
+            @test length(spline_samples(2)) == 1
+            @test max_deviation(exact) < 1e-6 # 1 pm
+            # No control point is left in the model
+            @test length(gmsh.model.getEntities(0)) == 4
+            gmsh.finalize()
+        end
+    end
+
+    # The 4-point S-curve that the offset test below offsets
+    s_curve = Paths.BSpline(
+        Point.([(0, 0), (40, 20), (80, -20), (120, 20)]) .* μm,
+        Point(100.0, 0.0)μm,
+        Point(100.0, 0.0)μm
+    )
+
+    @testset "BSpline with interior points" begin
+        # `addSpline` would interpolate the points with tangent magnitudes of its own,
+        # 10.6 μm off the BSpline, and leave them in the model as points.
+        b = s_curve
+        cp = CurvilinearPolygon(
+            [b.p[1], b.p[end], Point(120.0μm, -30.0μm), Point(0.0μm, -30.0μm)],
+            [b],
+            [1]
+        )
+        exact = [stp(b.r(t)) for t in range(0, 1, length=40001)]
+        for render in renders
+            cs = CoordinateSystem("bspline_points", nm)
+            place!(cs, cp, :a)
+            sm = SolidModel("bspline_points"; overwrite=true)
+            render(sm, cs)
+            @test length(spline_samples(2)) == 1
+            @test max_deviation(exact) < 1e-6 # 1 pm
+            @test length(gmsh.model.getEntities(0)) == 4
+            gmsh.finalize()
+        end
+    end
+
+    @testset "Part of a BSpline" begin
+        # After `split`, a BSpline is part of the curve through its points
+        L = Paths.pathlength(s_curve)
+        for b in (
+            Paths.split(s_curve, L / 3)...,
+            Paths.reverse(last(Paths.split(s_curve, L / 3)))
+        )
+            cp = CurvilinearPolygon(
+                [Paths.p0(b), Paths.p1(b), Point(60.0μm, -60.0μm)],
+                [b],
+                [1]
+            )
+            exact = [stp(b.r(t)) for t in range(0, 1, length=40001)]
+            for render in renders
+                cs = CoordinateSystem("bspline_part", nm)
+                place!(cs, cp, :a)
+                sm = SolidModel("bspline_part"; overwrite=true)
+                render(sm, cs)
+                @test length(spline_samples(2)) == 1
+                @test max_deviation(exact) < 1e-6 # 1 pm
+                gmsh.finalize()
+            end
+        end
+    end
+
+    @testset "Part of a BSpline split at one of its points" begin
+        # The part has a knot of its parent at 1, up to rounding (0.9999999999999999). The knot
+        # inserted at 1 beside it would leave a span OCC rejects as too short.
+        b = Paths.BSpline(
+            [Point(20.0i, 20.0 * isodd(i))μm for i = 0:7],
+            Point(20.0, 0.0)μm,
+            Point(20.0, 0.0)μm
+        )
+        part = Paths.reverse(last(Paths.split(b, Paths.t_to_arclength(b, 4 / 7))))
+        cp = CurvilinearPolygon(
+            [Paths.p0(part), Paths.p1(part), Point(110.0μm, -100.0μm)],
+            [part],
+            [1]
+        )
+        exact = [stp(part.r(t)) for t in range(0, 1, length=40001)]
+        for render in renders
+            cs = CoordinateSystem("bspline_part_at_point", nm)
+            place!(cs, cp, :a)
+            sm = SolidModel("bspline_part_at_point"; overwrite=true)
+            render(sm, cs)
+            @test length(spline_samples(2)) == 1
+            @test max_deviation(exact) < 1e-6 # 1 pm
+            gmsh.finalize()
+        end
+    end
+
+    @testset "Offset BSpline within atol" begin
+        # The edges of the BSpline approximation of an offset curve are within `atol` of the
+        # offset curve itself, not only DeviceLayout's approximation of it
+        seg = Paths.offset(s_curve, 2μm)
+        P0, P1 = Paths.p0(seg), Paths.p1(seg)
+        cp = CurvilinearPolygon(
+            [P0, P1, Point(getx(P1), -30μm), Point(getx(P0), -30μm)],
+            [seg],
+            [1]
+        )
+        L = Paths.pathlength(seg)
+        exact = [stp(seg(s)) for s in range(zero(L), L, length=40001)]
+        for render in renders
+            cs = CoordinateSystem("offset_bspline_edge", nm)
+            place!(cs, cp, :a)
+            sm = SolidModel("offset_bspline_edge"; overwrite=true)
+            render(sm, cs)
+            @test !isempty(spline_samples(2))
+            @test max_deviation(exact) < 1e-3 # 1 nm
+            gmsh.finalize()
+        end
+    end
 end
