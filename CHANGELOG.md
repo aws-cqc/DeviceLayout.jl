@@ -13,6 +13,7 @@ The format of this changelog is based on
   - `perimeter(::CurvilinearPolygon)` and `perimeter(::CurvilinearRegion)` now measure curves by arclength rather than by the chord between their endpoints, and `perimeter(::CurvilinearRegion)` now includes holes, matching `ClippedPolygon`
   - `Rounded` now defaults to `selection_tolerance=1.0nm` (`0.001` for unitless coordinates), so `p0` only selects vertices within that distance; pass an infinite tolerance (e.g. `selection_tolerance=Inf*μm`) to restore the previous nearest-vertex selection. Explicitly non-finite tolerances no longer warn
   - `GDSWriterOptions` now defaults to `rename_duplicates=true`, so `save` automatically renames duplicate cell names in the GDS output and logs each rename; pass `GDSWriterOptions(rename_duplicates=false)` to keep duplicate names and warn instead. In-memory `Cell` objects are not renamed
+  - `bspline!` and `BSplineRouting` now default to `endpoints_speed=nothing`, which sets each endpoint's speed from the adjacent span as `2c/(1 + cos α)` (capped at `4c` for `α > 120°`) instead of a fixed 2500μm. Default-speed BSplines change shape: short routes no longer get the hairpins and detours the fixed speed produced, and long routes no longer get tight endpoint bends. Pass `endpoints_speed=2500μm` to keep the previous geometry (#265)
 
 ### Changed
 

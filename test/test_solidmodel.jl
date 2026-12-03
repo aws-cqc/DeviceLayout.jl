@@ -139,11 +139,13 @@
     pa = Path(-0.5mm, 0nm)
     straight!(pa, 500μm, Paths.SimpleCPW(10μm, 6μm))
     turn!(pa, 180°, 50μm, Paths.TaperCPW(10μm, 6μm, 2μm, 1μm))
+    # Pinned speed: the bounds tolerance below was set for this geometry
     bspline!(
         pa,
         [Point(-0.5mm, 0.2mm), Point(-0.5mm, 0.0mm)],
         0,
-        Paths.TaperCPW(2μm, 1μm, 10μm, 6μm)
+        Paths.TaperCPW(2μm, 1μm, 10μm, 6μm);
+        endpoints_speed=2500.0μm
     )
     place!(cs, pa, SemanticMeta(:l1))
     sm = SolidModel("test"; overwrite=true)

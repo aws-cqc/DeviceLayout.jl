@@ -1040,7 +1040,14 @@ end
         # target's rendering options
         cs = CoordinateSystem("atol", nm)
         p = Path(0nm, 0nm)
-        bspline!(p, [Point(500μm, 50μm), Point(1000μm, 0μm)], 0°, Paths.SimpleTrace(10.0μm))
+        # Pinned speed: this fixture needs an approximation whose error depends on `atol`
+        bspline!(
+            p,
+            [Point(500μm, 50μm), Point(1000μm, 0μm)],
+            0°,
+            Paths.SimpleTrace(10.0μm);
+            endpoints_speed=2500.0μm
+        )
         p[1].seg = Paths.offset(p[1].seg, 5μm)
         place!(cs, p, :a)
         retained = [("a", 2)]

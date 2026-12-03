@@ -108,7 +108,7 @@ StraightAnd45(r) = StraightAnd45(min_bend_radius=r, max_bend_radius=r)
 
 """
     Base.@kwdef struct BSplineRouting <: RouteRule
-        endpoints_speed = 2500μm
+        endpoints_speed = nothing
         auto_speed = false
         endpoints_curvature = nothing
         auto_curvature = false
@@ -121,6 +121,8 @@ the supplied keyword arguments.
 
 The `endpoints_speed` is "how fast" the interpolation leaves and enters its endpoints. Higher
 speed means that the start and end directions are maintained over a longer distance.
+By default (`endpoints_speed=nothing`), the speeds are estimated from the adjacent spans, as in
+[`Paths.bspline!`](@ref).
 
 If `auto_speed` is `true`, then `endpoints_speed` is ignored. Instead, the
 endpoint speeds are optimized to make curvature changes gradual as possible
@@ -140,7 +142,7 @@ does not have any previous segments.
 iterables to specify initial and final boundary conditions separately.
 """
 Base.@kwdef struct BSplineRouting <: RouteRule
-    endpoints_speed = 2500μm
+    endpoints_speed = nothing
     auto_speed = false
     endpoints_curvature = nothing
     auto_curvature = false

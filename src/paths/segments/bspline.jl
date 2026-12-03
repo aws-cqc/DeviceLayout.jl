@@ -498,7 +498,7 @@ end
 
 """
     bspline!(p::Path{T}, nextpoints, α_end, sty::Style=nextstyle(p);
-        endpoints_speed=2500.0 * DeviceLayout.onemicron(T),
+        endpoints_speed=nothing,
         endpoints_curvature=nothing,
         auto_speed=false,
         auto_curvature=false,
@@ -510,6 +510,11 @@ The interpolation reaches `nextpoints[end]` making the angle `α_end` with the p
 The `endpoints_speed` is "how fast" the interpolation leaves and enters its endpoints. Higher
 speed means that the start and end angles are approximately `α1(p)` and `α_end` over a longer
 distance.
+
+By default (`endpoints_speed=nothing`), the speed at each endpoint is `2c/(1 + cos α)`, where `c` is
+the length of the adjacent span and `α` is the angle between the endpoint direction and that span.
+For a single span this matches a circular arc exactly, and it adapts to the route's scale. It is
+capped at `4c` for `α > 120°`, where the formula would otherwise diverge.
 
 If `auto_speed` is `true`, then `endpoints_speed` is ignored. Instead, the
 endpoint speeds are optimized to make curvature changes gradual as possible
@@ -532,7 +537,7 @@ function bspline!(
     nextpoints,
     α_end,
     sty::Style=nextstyle(p);
-    endpoints_speed=2500.0 * DeviceLayout.onemicron(T),
+    endpoints_speed=nothing,
     endpoints_curvature=nothing,
     auto_speed=false,
     auto_curvature=false,
@@ -544,7 +549,12 @@ function bspline!(
     ps = [p1(p)]
     append!(ps, nextpoints)
     tangent_scale = 1 / (length(ps) - 1) # From scaling interpolation from i=1:length(ps) => t=0..1
-    t0, t1 = _bspline_tangents(tangent_scale, α1(p), α_end, endpoints_speed)
+    speeds = if isnothing(endpoints_speed)
+        _angle_corrected_speeds(ps, α1(p), α_end)
+    else
+        endpoints_speed
+    end
+    t0, t1 = _bspline_tangents(tangent_scale, α1(p), α_end, speeds)
     seg = BSpline(ps, t0, t1)
     auto_curvature && (endpoints_curvature = _last_curvature(p))
     if auto_speed
@@ -567,6 +577,28 @@ function _bspline_tangents(scale, dir0, dir1, speed0::Coordinate, speed1=speed0)
     t0 = scale * speed0 * Point(cos(dir0), sin(dir0))
     t1 = scale * speed1 * Point(cos(dir1), sin(dir1))
     return t0, t1
+end
+
+# Speeds are per unit of the spline parameter `t`, which covers all `length(ps) - 1` spans, so a
+# span of length `c` contributes `(length(ps) - 1) * c` (cf. `tangent_scale` in `bspline!`).
+function _angle_corrected_speeds(ps, dir0, dir1)
+    n = length(ps)
+    return (
+        _angle_corrected_speed(ps[2] - ps[1], dir0, n),
+        _angle_corrected_speed(ps[end] - ps[end - 1], dir1, n)
+    )
+end
+
+# `2c/(1 + cos α)` is the Hermite speed of the circular arc that leaves at angle α to a chord of
+# length `c`. It diverges as α → 180°, so `cos α` is floored at -1/2, which caps the speed at `4c`.
+# Beyond 120° the curve must double back, so the estimate is only a rough guide there.
+function _angle_corrected_speed(chord, dir, n)
+    c = norm(chord)
+    iszero(c) && error(
+        "`endpoints_speed` must be given when a BSpline's first or last span has zero length."
+    )
+    cosα = dot(chord, Point(cos(dir), sin(dir))) / c
+    return (n - 1) * 2c / (1 + max(cosα, -one(cosα) / 2))
 end
 
 """
