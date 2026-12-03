@@ -434,7 +434,8 @@ end
 Return the rectangular prism defined bounding `group` or `dimtags` with an offset of `delta`.
 
 Note that OpenCASCADE bounding boxes are not tight, and will typically extend beyond the exact
-bounding box by 1e-7μm at each face.
+bounding box by 1e-7μm at each face. A spline's bounds also enclose its control points, which
+may lie far from the curve itself.
 
 The result is returned as the tuple `(xmin, ymin, zmin, xmax, ymax, zmax)`.
 """

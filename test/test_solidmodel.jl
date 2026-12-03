@@ -3014,7 +3014,6 @@ end
             @test max_deviation(exact) < 1e-6 # 1 pm
             # No control point is left in the model
             @test length(gmsh.model.getEntities(0)) == 4
-            gmsh.finalize()
         end
     end
 
@@ -3043,7 +3042,6 @@ end
             @test length(spline_samples(2)) == 1
             @test max_deviation(exact) < 1e-6 # 1 pm
             @test length(gmsh.model.getEntities(0)) == 4
-            gmsh.finalize()
         end
     end
 
@@ -3067,7 +3065,6 @@ end
                 render(sm, cs)
                 @test length(spline_samples(2)) == 1
                 @test max_deviation(exact) < 1e-6 # 1 pm
-                gmsh.finalize()
             end
         end
     end
@@ -3094,7 +3091,6 @@ end
             render(sm, cs)
             @test length(spline_samples(2)) == 1
             @test max_deviation(exact) < 1e-6 # 1 pm
-            gmsh.finalize()
         end
     end
 
@@ -3117,7 +3113,6 @@ end
             render(sm, cs)
             @test !isempty(spline_samples(2))
             @test max_deviation(exact) < 1e-3 # 1 nm
-            gmsh.finalize()
         end
     end
 end
