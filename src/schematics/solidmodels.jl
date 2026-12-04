@@ -52,17 +52,21 @@ entities from other groups, for example by geometric Boolean operations like int
 These follow the extrusions and `bounding_layers` intersections generated according to
 the `technology` and `rendering_options`.
 
-The `prerenderer`, given by the `prerender_ops` keyword, is a list of 2D operations that
+The `prerenderer`, given by the `prerender_ops` keyword, is a list of operations that
 [`render_conformal!`](@ref)`(sm, sch, target)` uses instead of the `postrenderer` to form
-2D groups, such as the metal, from other groups before they are emitted. It is authored
-like the `postrenderer`, with the operations [`union_geom2d!`](@ref) and
-[`difference_geom2d!`](@ref), which act on 2D region groups rather than on entities in
-the solid model. `render!` doesn't use the `prerenderer`.
+groups, such as the metal, the substrate and the vacuum, from other groups before anything
+is emitted. It is authored like the `postrenderer`, with the operations
+[`union_geom2d!`](@ref) and [`difference_geom2d!`](@ref), which act on 2D groups of regions,
+and `combine_groups` and `SolidModels.exclude_groups`, which act on 3D groups, such as the
+technology's extrusions, by choosing the pieces into which `render_conformal!` cuts the
+model, rather than on entities in the solid model. `SolidModels.extrude_z!` extrudes a 2D
+group, such as one the operations form, to a 3D group. `render!` doesn't use the
+`prerenderer`.
 
 !!! warning "Experimental API"
 
     `prerender_ops`, its operations and `render_conformal!(sm, sch, target)` are experimental
-    and may change in minor versions, for example as 3D construction is added.
+    and may change in minor versions.
 """
 struct SolidModelTarget <: Target
     technology::ProcessTechnology
@@ -546,23 +550,73 @@ end
 
 # ─── Conformal schematic render ──────────────────────────────────────────────
 
-# 1D elements (wave ports) are extruded only in 3D, so the 2D conformal render skips them
+# 1D elements, such as wave ports, which `render!` extrudes to faces and the conformal render
+# skips
 _is_1d(e) = e isa LineSegment || (e isa DeviceLayout.StyledEntity && _is_1d(e.ent))
 
 # ── Prerender operations ─────────────────────────────────────────────────────
 #
 # A prerender op is a tuple `(dest, op_fn, args, op_kwargs...)`, as in `postrender_ops`.
-# `op_fn(groups, args...; op_kwargs...)` is called with `groups`, a `Dict` from group name
-# to geometry, and returns the new `Vector{CurvilinearRegion}` for `dest`. A group holds the
-# primitives of its layer's elements, as `to_primitives` gives them with their curves, until
-# an op replaces it with regions.
+# `op_fn(groups, args...; op_kwargs...)` is called with `groups`, a `Dict` from
+# `(name, dimension)` to geometry, and returns the new geometry for `dest`. A name may have
+# a 2D and a 3D group, as it may have a physical group of each dimension in a `SolidModel`.
+# A 2D group holds the primitives of its layer's elements, as `to_primitives` gives them
+# with their curves, until an op replaces it with a `Vector{CurvilinearRegion}`. A 3D group,
+# such as the extrusion of a layer by the target's technology, is a `_Group3D`: a set
+# expression over the extrusions, which the slab construction evaluates on each piece it
+# cuts the model into. Ops on 3D groups only build these expressions, so they form no
+# geometry.
+
+# A 3D group: the pieces in any of `included` and in none of `excluded`, each the name of an
+# extrusion or another 3D group. Each piece lies in some set of the extrusions, so whether a
+# 3D group contains it follows from the names of those extrusions alone. The terms nest,
+# since a difference of differences, such as the simulated area less a substrate that is
+# the chip area less its conductors, is not a difference of extrusions.
+struct _Group3D
+    included::Vector{Union{String, _Group3D}}
+    excluded::Vector{Union{String, _Group3D}}
+end
+_Group3D(extrusion::String) = _Group3D([extrusion], [])
+Base.isempty(g::_Group3D) = isempty(g.included)
+# Whether `x` contains the piece in the extrusions named `extrusions`
+_contains(x::String, extrusions) = x in extrusions
+_contains(g::_Group3D, extrusions) =
+    any(x -> _contains(x, extrusions), g.included) &&
+    !any(x -> _contains(x, extrusions), g.excluded)
+# The extrusions that decide which pieces are in `x`
+_extrusions(x::String) = [x]
+_extrusions(g::_Group3D) = _extrusions([g.included; g.excluded])
+_extrusions(xs::AbstractVector) = unique!(reduce(vcat, _extrusions.(xs); init=String[]))
+# The extrusions that the pieces of `x` lie in
+_support(x::String) = [x]
+_support(g::_Group3D) = _support(g.included)
+_support(xs::AbstractVector) = unique!(reduce(vcat, _support.(xs); init=String[]))
 
 _names(x) = x isa AbstractVector ? string.(x) : [string(x)]
-_group_geom(groups, x) = reduce(vcat, (get(groups, n, []) for n in _names(x)); init=[])
-_missing_groups(groups, x) = filter(n -> !haskey(groups, n), _names(x))
-_not_groups(names) =
-    length(names) == 1 ? "$(only(names)) is not a group" :
-    "$(join(names, ", ")) are not groups"
+# The names among `x` that have no group of dimension `d`
+_missing_groups(groups, x, d) = filter(n -> !haskey(groups, (n, d)), _names(x))
+_not_groups(names, d) =
+    length(names) == 1 ? "($(only(names)), $d) is not a group" :
+    "$(join(["($n, $d)" for n in names], ", ")) are not groups"
+
+# The primitives and regions of the 2D groups `names`
+function _geom2d(groups, names)
+    geom = []
+    for n in _names(names)
+        append!(geom, get(groups, (n, 2), []))
+    end
+    return geom
+end
+
+# The non-empty 3D groups among `names`
+function _groups3d(groups, names)
+    out = _Group3D[]
+    for n in _names(names)
+        g = get(groups, (n, 3), nothing)
+        isnothing(g) || isempty(g) || push!(out, g)
+    end
+    return out
+end
 
 function _check_2d(op, d1, d2)
     return d1 == d2 == 2 || throw(
@@ -577,13 +631,13 @@ end
         remove_object=false, remove_tool=false)
     union_geom2d!(groups, object, d; remove_object=true)
 
-Prerender operation: the union of the groups `object` and `tool`, or of `object` with
+Prerender operation: the union of the 2D groups `object` and `tool`, or of `object` with
 itself, each a group name or a vector of names. Returns the merged
 `Vector{CurvilinearRegion}` from [`union2d_curved`](@ref), which keeps the curves it doesn't
 cut. As in `SolidModels.union_geom!`, missing groups are logged and the others are used,
 `remove_object` / `remove_tool` remove the inputs, and the form with a single dimension `d`
-is a self-union that removes `object`. The dimensions must be 2. See `prerender_ops` in
-[`SolidModelTarget`](@ref).
+is a self-union that removes `object`. The dimensions must be 2; for 3D groups, use
+`combine_groups`. See `prerender_ops` in [`SolidModelTarget`](@ref).
 
 !!! warning "Experimental API"
 
@@ -591,14 +645,15 @@ is a self-union that removes `object`. The dimensions must be 2. See `prerender_
 """
 function union_geom2d!(groups::AbstractDict, object, tool=object, d1=2, d2=2; kwargs...)
     _check_2d(:union_geom2d!, d1, d2)
-    missing = unique([_missing_groups(groups, object); _missing_groups(groups, tool)])
-    if length(missing) == length(unique([_names(object); _names(tool)]))
-        @error "union_geom2d!(groups, $object, $tool): $(_not_groups(missing))."
-    elseif !isempty(missing)
-        @info "union_geom2d!(groups, $object, $tool): $(_not_groups(missing)), using the rest."
+    missingnames =
+        unique([_missing_groups(groups, object, 2); _missing_groups(groups, tool, 2)])
+    if length(missingnames) == length(unique([_names(object); _names(tool)]))
+        @error "union_geom2d!(groups, $object, $tool): $(_not_groups(missingnames, 2))."
+    elseif !isempty(missingnames)
+        @info "union_geom2d!(groups, $object, $tool): $(_not_groups(missingnames, 2)), using the rest."
     end
-    operand = _group_geom(groups, object)
-    _names(tool) == _names(object) || append!(operand, _group_geom(groups, tool))
+    operand = _geom2d(groups, object)
+    _names(tool) == _names(object) || append!(operand, _geom2d(groups, tool))
     _consume!(groups, object, tool; kwargs...)
     return isempty(operand) ? CurvilinearRegion[] : union2d_curved(operand)
 end
@@ -609,12 +664,13 @@ union_geom2d!(groups::AbstractDict, object, d::Integer; remove_object=true, kwar
     difference_geom2d!(groups, object, tool, d1=2, d2=2;
         remove_object=false, remove_tool=false)
 
-Prerender operation: the difference of the groups `object` and `tool`, each a group name or
-a vector of names. Returns the resulting `Vector{CurvilinearRegion}` from
+Prerender operation: the difference of the 2D groups `object` and `tool`, each a group name
+or a vector of names. Returns the resulting `Vector{CurvilinearRegion}` from
 [`difference2d_curved`](@ref), which keeps the curves it doesn't cut. As in
 `SolidModels.difference_geom!`, a missing `object` is an error, other missing groups are
 logged and the rest are used, and `remove_object` / `remove_tool` remove the inputs. The
-dimensions `d1` and `d2` must be 2. See `prerender_ops` in [`SolidModelTarget`](@ref).
+dimensions `d1` and `d2` must be 2; for 3D groups, use `SolidModels.exclude_groups`. See
+`prerender_ops` in [`SolidModelTarget`](@ref).
 
 !!! warning "Experimental API"
 
@@ -622,37 +678,178 @@ dimensions `d1` and `d2` must be 2. See `prerender_ops` in [`SolidModelTarget`](
 """
 function difference_geom2d!(groups::AbstractDict, object, tool, d1=2, d2=2; kwargs...)
     _check_2d(:difference_geom2d!, d1, d2)
-    missing_object = _missing_groups(groups, object)
-    missing = unique([missing_object; _missing_groups(groups, tool)])
+    missing_object = _missing_groups(groups, object, 2)
+    missingnames = unique([missing_object; _missing_groups(groups, tool, 2)])
     if length(missing_object) == length(_names(object))
-        @error "difference_geom2d!(groups, $object, $tool): $(_not_groups(missing_object))."
-    elseif !isempty(missing)
-        @info "difference_geom2d!(groups, $object, $tool): $(_not_groups(missing)), using the rest."
+        @error "difference_geom2d!(groups, $object, $tool): $(_not_groups(missing_object, 2))."
+    elseif !isempty(missingnames)
+        @info "difference_geom2d!(groups, $object, $tool): $(_not_groups(missingnames, 2)), using the rest."
     end
-    obj = _group_geom(groups, object)
+    obj = _geom2d(groups, object)
     result =
         isempty(obj) ? CurvilinearRegion[] :
-        collect(difference2d_curved(obj, _group_geom(groups, tool)))
+        collect(difference2d_curved(obj, _geom2d(groups, tool)))
     _consume!(groups, object, tool; kwargs...)
     return result
 end
 
-# Honor `remove_object` / `remove_tool`, after the op has read its inputs
+"""
+    combine_groups(groups, names, d)
+
+Prerender operation: the 3D group of the pieces in any of the 3D groups `names`, a group
+name or a vector of names. A 3D group, such as an extrusion `"<layer>_extrusion"` that the
+target's technology defines, is a set of the pieces into which [`render_conformal!`](@ref)
+cuts the model, so the groups are combined without forming geometry. Missing groups are
+logged and the others are used. The dimension `d` must be 3; for 2D groups, use
+[`union_geom2d!`](@ref). To remove the pieces of other 3D groups, use
+`SolidModels.exclude_groups`, as after the fragment pass of `render!`. See `prerender_ops`
+in [`SolidModelTarget`](@ref).
+
+!!! warning "Experimental API"
+
+    Prerender operations are experimental; see [`render_conformal!`](@ref).
+"""
+function combine_groups(groups::AbstractDict, names, d)
+    d == 3 || throw(
+        ArgumentError(
+            "combine_groups: prerender operations act on 3D groups, got dimension $d; " *
+            "for 2D groups, use union_geom2d!"
+        )
+    )
+    missingnames = _missing_groups(groups, names, 3)
+    if length(missingnames) == length(unique(_names(names)))
+        @error "combine_groups(groups, $names, $d): $(_not_groups(missingnames, 3))."
+    elseif !isempty(missingnames)
+        @info "combine_groups(groups, $names, $d): $(_not_groups(missingnames, 3)), using the rest."
+    end
+    return _Group3D(_groups3d(groups, names), [])
+end
+
+# `SolidModels.exclude_groups` as a prerender operation, on 3D groups: the pieces of `group`
+# in none of `excluded`. As after the fragment pass of `render!`, this removes members of a
+# group rather than clipping it, so `apply_precedence` gives prerender operations too.
+function SolidModels.exclude_groups(
+    groups::AbstractDict,
+    group::Union{String, Symbol},
+    excluded,
+    d
+)
+    d == 3 || throw(
+        ArgumentError(
+            "exclude_groups: as a prerender operation, it acts on 3D groups, got " *
+            "dimension $d; for 2D groups, use difference_geom2d!"
+        )
+    )
+    if !haskey(groups, (string(group), 3))
+        @error "exclude_groups(groups, $group, $excluded, $d): " *
+               "$(_not_groups([string(group)], 3))."
+        return _Group3D([], [])
+    end
+    missingnames = _missing_groups(groups, excluded, 3)
+    isempty(missingnames) || @info "exclude_groups(groups, $group, $excluded, $d): " *
+          "$(_not_groups(missingnames, 3)), skipping them."
+    return _Group3D(_groups3d(groups, group), _groups3d(groups, excluded))
+end
+
+# A 2D group to extrude, as the prerender operation `extrude_z!` returns it: the geometry of
+# the 2D group `name`, which `_run_prerender_ops!` extrudes by `dz` from each plane the group
+# lies in
+struct _Extrusion{D}
+    name::String
+    geometry::Vector{Any}
+    dz::D
+end
+
+# `SolidModels.extrude_z!` as a prerender operation: the 3D group of the 2D group `name`
+# extruded by `dz` from the plane of each of its elements, as `extrude_z!` extrudes a physical
+# group in `postrender_ops`. The extrusion is named after the operation's destination, so a
+# group formed by other operations, such as the metal, can be extruded, and a group can be
+# extruded more than once.
+function SolidModels.extrude_z!(
+    groups::AbstractDict,
+    name::Union{String, Symbol},
+    dz,
+    d=2;
+    kwargs...
+)
+    d == 2 || throw(
+        ArgumentError(
+            "extrude_z!: as a prerender operation, it extrudes 2D groups, got dimension $d"
+        )
+    )
+    isempty(kwargs) || throw(
+        ArgumentError(
+            "extrude_z!(groups, $name, $dz, $d): as a prerender operation, it takes no " *
+            "keyword arguments, got $(join(keys(kwargs), ", ")); the conformal render " *
+            "doesn't mesh extrusions in layers, so remove them, or use `extrude_z!` in the " *
+            "`postrender_ops` of `render!`"
+        )
+    )
+    iszero(dz) && throw(
+        ArgumentError(
+            "extrude_z!(groups, $name, $dz, $d): the thickness is zero; give a nonzero " *
+            "thickness, positive to extrude up"
+        )
+    )
+    haskey(groups, (string(name), 2)) ||
+        @info "extrude_z!(groups, $name, $dz, $d): $(_not_groups([string(name)], 2))."
+    return _Extrusion(string(name), collect(Any, get(groups, (string(name), 2), [])), dz)
+end
+
+# Honor `remove_object` / `remove_tool` on the 2D groups, after the op has read its inputs
 function _consume!(groups, object, tool; remove_object=false, remove_tool=false)
-    remove_object && foreach(n -> delete!(groups, n), _names(object))
-    remove_tool && foreach(n -> delete!(groups, n), _names(tool))
+    remove_object && foreach(n -> delete!(groups, (n, 2)), _names(object))
+    remove_tool && foreach(n -> delete!(groups, (n, 2)), _names(tool))
     return nothing
 end
 
-# Run `ops` over `groups`, storing each op's result at its destination. `boolean_out` collects
-# the names of the groups the ops produced. `zs_by_group` holds the heights of each group's
-# elements; a destination gets those of its inputs, which must agree, since each group is
-# rendered in one plane.
-function _run_prerender_ops!(groups::AbstractDict{String}, ops; zs_by_group, boolean_out)
+# Run `ops` over `groups`, storing each op's result at its destination: a 3D group at
+# `(dest, 3)`, and any other result at `(dest, 2)`. An `_Extrusion` is extruded from each plane
+# of its 2D group to the `Prisms` `extruded[dest]`, and its 3D group is the expression
+# naming them; its `(group, dz)` goes in `extrusions`, for the mesh sizes.
+# `op_outputs` collects the keys of the groups the ops produced. `zs_by_group`
+# holds the heights of each 2D group's elements, and `by_plane` the primitives of the
+# elements at each height; a 2D destination gets the heights of its inputs,
+# which must agree, since each 2D group is rendered in one plane. Each op is reported to
+# `reporter`, as `render!` reports its postrender ops.
+function _run_prerender_ops!(
+    groups::AbstractDict{Tuple{String, Int}},
+    ops;
+    zs_by_group,
+    by_plane,
+    extruded,
+    op_outputs,
+    extrusions=Tuple{String, Any}[],
+    reporter=nothing
+)
     for op in ops
         dest, op_fn, args, op_kwargs = string(op[1]), op[2], op[3], op[4:end]
+        # The call alone, since the dimension of `dest` is known only from the result
+        SolidModels._note(
+            reporter,
+            "Executing `$(_prerender_call_string(op_fn, args, op_kwargs))`"
+        )
+        t_op = time_ns()
+        geom = op_fn(groups, args...; op_kwargs...)
+        if geom isa _Extrusion
+            push!(extrusions, (geom.name, geom.dz))
+            geom = _extrude!(extruded, dest, geom; zs_by_group, by_plane, op_outputs)
+        end
+        dim = geom isa _Group3D ? 3 : 2
+        SolidModels._step(
+            reporter,
+            :prerender,
+            "groups[$(repr((dest, dim)))]",
+            SolidModels._seconds_since(t_op),
+            nothing
+        )
+        if dim == 3
+            groups[(dest, 3)] = geom
+            push!(op_outputs, (dest, 3))
+            continue
+        end
         inputs = filter(a -> !(a isa Integer), collect(args[1:min(2, length(args))]))
-        zs = []
+        zs = eltype(valtype(zs_by_group))[]
         for name in reduce(vcat, _names.(inputs); init=String[]),
             z in get(zs_by_group, name, [])
 
@@ -665,61 +862,139 @@ function _run_prerender_ops!(groups::AbstractDict{String}, ops; zs_by_group, boo
             )
         )
         isempty(zs) || (zs_by_group[dest] = zs)
-        groups[dest] = op_fn(groups, args...; op_kwargs...)
-        push!(boolean_out, dest)
+        groups[(dest, 2)] = geom
+        push!(op_outputs, (dest, 2))
     end
     return groups
 end
 _push_z!(zs, z) = any(==(z), zs) ? zs : push!(zs, z)
 
+function _prerender_call_string(op_fn, args, op_kwargs)
+    kwstr = isempty(op_kwargs) ? "" : "; " * join(op_kwargs, ", ")
+    return "$op_fn(groups, $(join(repr.(args), ", "))$kwstr)"
+end
+
+# Extrude `x` to `extruded[dest]`, and return the 3D group naming the extrusion, which is
+# empty if the 2D group is. A group that no op formed is extruded from the plane of each of
+# its elements, as the technology's extrusions are; a group that an op formed is in one plane.
+function _extrude!(
+    extruded::Dict{String, Prisms{T}},
+    dest,
+    x::_Extrusion;
+    zs_by_group,
+    by_plane,
+    op_outputs
+) where {T}
+    haskey(extruded, dest) && throw(
+        ArgumentError(
+            "render_conformal!: the prerender operation extruding $(x.name) to $dest " *
+            "names an extrusion that already exists; give it another destination"
+        )
+    )
+    isempty(x.geometry) && return _Group3D([], [])
+    planes = if (x.name, 2) in op_outputs || !haskey(by_plane, x.name)
+        zs = get(zs_by_group, x.name, T[])
+        Dict{T, Vector{Any}}((isempty(zs) ? zero(T) : only(zs)) => x.geometry)
+    else
+        by_plane[x.name]
+    end
+    prisms = _extrude_planes(planes, x.dz)
+    isnothing(prisms) && return _Group3D([], [])
+    extruded[dest] = prisms
+    return _Group3D(dest)
+end
+
 """
     render_conformal!(sm::SolidModel, sch::Schematic, target::SolidModelTarget;
         strict=:error, context=SolidModels.ConformalRenderContext(), kwargs...)
 
-Render `sch` to `sm` using `target`, as [`render!`](@ref)`(sm, sch, target)` does, but through
-the conformal render: shared boundaries resolve to a single OpenCASCADE curve through an
-edge cache rather than a fragment pass.
+Render `sch` to `sm` using `target`, as [`render!`](@ref)`(sm, sch, target)` does, but
+conformal by construction: shared boundaries resolve to a single OpenCASCADE curve through an
+edge cache, and volumes are bounded by the faces they share, rather than made conformal by a
+fragment pass.
 
 !!! warning "Experimental API"
 
-    This method, the target's `prerender_ops` and the operations [`union_geom2d!`](@ref) and
-    [`difference_geom2d!`](@ref) are experimental and may change in minor versions, for
-    example as 3D construction is added and as they are harmonized with the experimental
-    solid-model pipeline. Current limitations:
+    This method, the target's `prerender_ops` and the operations [`union_geom2d!`](@ref),
+    [`difference_geom2d!`](@ref), `combine_groups`, and `SolidModels.exclude_groups` and
+    `SolidModels.extrude_z!` on groups are experimental and may change in minor versions,
+    for example as they are harmonized with the experimental solid-model pipeline. Current
+    limitations:
 
-      - Only 2D geometry is rendered, each group in the plane at its layer's height, so an
-        emitted group, or the inputs of a prerender operation, at several heights throw.
-      - `postrender_ops`, `post_fragment_ops` and the target's 3D operations (extrusions,
-        `bounding_layers` intersections, bridges) are not run.
+      - Each emitted 2D group, and the inputs of each prerender operation that forms a 2D
+        group, lie in one plane, so groups at several heights throw.
+      - Extrusions are not meshed in layers, so `extrude_z!` as a prerender operation takes
+        none of the keyword arguments it takes in `postrender_ops`.
+      - `postrender_ops`, `post_fragment_ops` and bridges are not run. The volumes are formed
+        by prerender operations on the technology's extrusions.
       - 1D elements such as wave ports are skipped.
       - `SolidModelComponent` parts are not imported; a warning says so.
       - A curve that a prerender operation cuts, or that an overlapping element of its group
         crosses, comes out as a polyline, where `render!` keeps it a curve (see
-        [`recover_curves`](@ref)).
-      - The emitted groups must not overlap, as
-        [`SolidModels.render_conformal!`](@ref)`(sm, cs)` requires.
+        [`recover_curves`](@ref)). So does a curve in the boundary of a 3D group where a 2D
+        group in the plane at the end of the 3D group crosses it, and the wall over that
+        curve is built in as many parts as the polyline has, which can make the volumes on
+        its sides slow to build.
 
-The target's layers, levels, indices, `rendering_options` and physical-group names are used
-as in `render!`. Each element is converted with `to_primitives` and the rendering options, as
-in `render!`, so optional styles resolve the same way: with `simulation=true`,
-fabrication-only elements (`not_simulated`) are dropped. The 2D geometry is formed from these
-primitives by the target's `prerender_ops` instead of its `postrender_ops`:
-[`union_geom2d!`](@ref) and [`difference_geom2d!`](@ref) operations on 2D groups, authored
-like `postrender_ops` but run before emission. Shared boundaries between groups are then
-noded with [`split_t_junctions!`](@ref), self-touching contours are split with
-[`split_pinches`](@ref), and the groups are emitted with
-[`SolidModels.render_conformal!`](@ref)`(sm, cs)`.
+The target's layers, levels, indices, technology, `rendering_options` and physical-group
+names are used as in `render!`. Each element is converted with `to_primitives` and the
+rendering options, as in `render!`, so optional styles resolve the same way: with
+`simulation=true`, fabrication-only elements (`not_simulated`) are dropped.
 
-The groups emitted are the target's `retained_physical_groups` of dimension 2, or all groups
-if `retained_physical_groups` is empty. Only these groups are emitted, and each group no
-operation formed is unioned, so the rendering options `skip_unused_layers` and `auto_union`
-have no effect. Mesh-size control points are sampled from all the elements,
-as `render!` does without `skip_unused_layers`, and the mesh-size callback is installed.
+The geometry is formed from these primitives by the target's `prerender_ops` instead of its
+`postrender_ops`. They are authored like `postrender_ops`, but run before anything is
+emitted. The operations and the groups they act on:
 
-`context` is the edge cache passed to `render_conformal!(sm, cs)`, and its
-`vertex_merge_atol` is also the tolerance for noding and for splitting pinches. Other
-keyword arguments, such as `atol`, are rendering options, overridden by the target's
-`rendering_options` as in `render!`.
+  - [`union_geom2d!`](@ref) and [`difference_geom2d!`](@ref) act on 2D groups.
+  - Each group that the technology gives a thickness is extruded from the plane of each of
+    its elements to a 3D group `"<group>_extrusion"`, as `render!` names its extrusions.
+  - `SolidModels.extrude_z!` as a prerender operation,
+    `("metal_extrusion", SolidModels.extrude_z!, ("metal", dz))`, extrudes any 2D group,
+    including one formed by other operations, by `dz` from the plane of each of its elements
+    to a 3D group named after the destination, as `extrude_z!` does in `postrender_ops`.
+  - A 3D group is a set of the pieces into which the model is cut, described below, so
+    operations on 3D groups form no geometry: they choose pieces. `combine_groups` takes the
+    pieces in any of its groups, and [`SolidModels.exclude_groups`](@ref) removes the pieces
+    in other groups, as it removes entities after the fragment pass of `render!`. So
+    [`SolidModels.apply_precedence`](@ref) gives prerender operations too.
+
+The groups emitted are the target's `retained_physical_groups`, or all groups if
+`retained_physical_groups` is empty. Each 2D group no operation formed is unioned, so the
+rendering options `skip_unused_layers` and `auto_union` have no effect. Mesh-size control
+points are sampled from all the elements, as `render!` does without `skip_unused_layers`,
+repeated along the extrusions of the technology and of `extrude_z!` as `render!` does, and
+the mesh-size callback is installed.
+
+The model is formed from the emitted groups as follows:
+
+  - The domain is the union of the extrusions of the target's `bounding_layers`, or of the
+    extrusions that the emitted 3D groups are made of if there are none. It is cut into
+    slabs at the heights of the 2D groups and wherever the domain or an extrusion that an
+    emitted 3D group refers to starts, ends or changes cross-section, and each slab into
+    pieces by the cross-sections of those extrusions.
+  - Each emitted 3D group consists of the volumes of the pieces its operations choose. The
+    3D groups may overlap, and a 3D group may have the name of a 2D group, as physical
+    groups of different dimensions may in `render!`.
+  - A piece in no emitted 3D group is left empty, as for a perfect conductor, if it lies in
+    an extrusion that an emitted 3D group refers to, other than those of the bounding
+    layers, such as an extrusion excluded from the vacuum. Its boundary with the volumes is
+    in no group unless a 2D group covers it. Any other piece, such as one of a vacuum that
+    no operation forms, is an error, unless no 3D group is emitted.
+  - Each emitted 2D group is in the plane at its layer's height, and the 2D groups in one
+    plane may overlap. With `bounding_layers`, the 2D groups are clipped to the domain, as
+    `render!` restricts the model to the rendered volume, so a group outside it is not
+    emitted. Without them, a 2D group may extend outside the domain.
+  - With `bounding_layers`, the faces on the boundary of the domain form
+    `"exterior_boundary"` and the domain forms `"rendered_volume"`, as in `render!`, if they
+    are emitted.
+
+`context` is the edge cache for the faces, and its `vertex_merge_atol` is also the tolerance
+for noding shared boundaries ([`split_t_junctions!`](@ref)) and for splitting self-touching
+contours ([`split_pinches`](@ref)). Other keyword arguments are rendering options,
+overridden by the target's `rendering_options` as in `render!`: those of `to_primitives`,
+such as `atol`, and `gmsh_options`, `meshing_parameters`, `curvature_sizing` and `verbose`
+as for `render!`. With `verbose=true`, each prerender operation and each step of the
+construction is logged with its elapsed time.
 """
 function SolidModels.render_conformal!(
     sm::SolidModel,
@@ -749,11 +1024,36 @@ function SolidModels.render_conformal!(
     return check_render_strict(sch, strict, :render_solidmodel)
 end
 
+# The keyword arguments that `render!(sm, cs)` declares, rather than passing to the entities
+const _SOLIDMODEL_RENDER_OPTIONS = (
+    :map_meta,
+    :postrender_ops,
+    :post_fragment_ops,
+    :retained_physical_groups,
+    :zmap,
+    :gmsh_options,
+    :meshing_parameters,
+    :skip_postrender,
+    :auto_union,
+    :skip_unused_layers,
+    :preflattened,
+    :curvature_sizing,
+    :verbose
+)
+
 function _render_conformal!(sm, sch, target; context, kwargs...)
+    t_render = time_ns()
     ropts = merge(
         _without_schematic_options(kwargs),
         _without_schematic_options(target.rendering_options)
     )
+    # Options are passed on to the entities, as `render!` passes those it doesn't declare, so
+    # check those as `render!` does
+    DeviceLayout.warn_unknown_render_kwargs(
+        (; (k => v for (k, v) in pairs(ropts) if !(k in _SOLIDMODEL_RENDER_OPTIONS))...),
+        :render_conformal!
+    )
+    reporter = SolidModels._step_reporter(get(ropts, :verbose, false))
     if isempty(target.prerenderer) && !isempty(target.postrenderer)
         @warn "render_conformal!: the target has `postrender_ops` but no `prerender_ops`, " *
               "so the groups its `postrender_ops` form (such as the metal) are not rendered."
@@ -761,7 +1061,7 @@ function _render_conformal!(sm, sch, target; context, kwargs...)
     component_ops = component_solidmodel_ops(sch, target)
     if !isempty(component_ops.postrender) || !isempty(component_ops.post_fragment)
         @warn "render_conformal!: the schematic has `SolidModelComponent` parts, which the " *
-              "2D conformal render doesn't import."
+              "conformal render doesn't import."
     end
     mapf = _map_meta_fn(target)
     zmap = Base.Fix1(layer_z, target)
@@ -769,8 +1069,11 @@ function _render_conformal!(sm, sch, target; context, kwargs...)
     T = coordinatetype(flat)
     # Elements that render to a group, for sampling mesh sizes as `render!` does
     mapped = CoordinateSystem{T}(uniquename("render_conformal"))
-    by_group = Dict{String, Vector{Any}}()
-    zs_by_group = Dict{String, Vector{Any}}()
+    by_group = Dict{Tuple{String, Int}, Any}()
+    zs_by_group = Dict{String, Vector{T}}()
+    dzs = layer_extrusions_dz(target, sch)
+    # The primitives of each group's elements at each height, for extruding the groups
+    by_plane = Dict{String, Dict{T, Vector{Any}}}()
     skipped_1d = Set{String}()
     for (e, m) in zip(elements(flat), element_metadata(flat))
         name = mapf(m)
@@ -783,23 +1086,41 @@ function _render_conformal!(sm, sch, target; context, kwargs...)
         prims = SolidModels.to_primitives(sm, e; ropts...)
         prims = prims isa AbstractVector ? prims : [prims]
         isempty(prims) && continue
-        _push_z!(get!(zs_by_group, name, []), zmap(m))
-        append!(get!(by_group, name, Any[]), prims)
+        z = _coordinate(T, zmap(m))
+        _push_z!(get!(zs_by_group, name, T[]), z)
+        append!(get!(by_group, (name, 2), Any[]), prims)
+        append!(get!(get!(by_plane, name, Dict{T, Vector{Any}}()), z, Any[]), prims)
     end
     for name in sort!(collect(skipped_1d))
-        @info "render_conformal!: skipping the 1D elements of group $name, which only 3D rendering extrudes."
+        @info "render_conformal!: skipping the 1D elements of group $name, which the conformal render doesn't extrude."
     end
 
-    boolean_out = Set{String}()
-    _run_prerender_ops!(by_group, target.prerenderer; zs_by_group, boolean_out)
+    # The `Prisms` of each extrusion, which the 3D groups' expressions refer to
+    extruded = Dict{String, Prisms{T}}()
+    extrusions = _add_extrusions!(by_group, extruded, by_plane, dzs)
+    op_outputs = Set{Tuple{String, Int}}()
+    SolidModels._note(
+        reporter,
+        "render_conformal!: running $(length(target.prerenderer)) prerender operations"
+    )
+    _run_prerender_ops!(
+        by_group,
+        target.prerenderer;
+        zs_by_group,
+        by_plane,
+        extruded,
+        op_outputs,
+        extrusions,
+        reporter
+    )
     emit_all = isempty(target.retained_physical_groups)
-    retained =
-        Set(string(name) for (name, dim) in target.retained_physical_groups if dim == 2)
-    regions = Dict{String, Vector{CurvilinearRegion{T}}}()
-    z_of = Dict{String, Any}()
-    for (name, geom) in by_group
-        emit_all || name in retained || continue
-        zs = get(zs_by_group, name, [])
+    retained = Set((string(name), dim) for (name, dim) in target.retained_physical_groups)
+    isretained(name, dim) = emit_all || (name, dim) in retained
+    # The emitted 2D groups, each with the height of its plane
+    sheets = Dict{String, Tuple{T, Vector{CurvilinearRegion{T}}}}()
+    for ((name, dim), geom) in by_group
+        (dim == 2 && isretained(name, 2)) || continue
+        zs = get(zs_by_group, name, T[])
         length(zs) > 1 && throw(
             ArgumentError(
                 "render_conformal!: group $name has elements at z = $(join(zs, ", ")), but " *
@@ -807,42 +1128,172 @@ function _render_conformal!(sm, sch, target; context, kwargs...)
             )
         )
         # A group no op formed is unioned, which merges overlapping elements
-        regs = name in boolean_out ? geom : union2d_curved(geom)
-        isempty(regs) && continue
-        regions[name] = CurvilinearRegion{T}[r for r in regs]
-        z_of[name] = isempty(zs) ? zero(T) : only(zs)
+        regions = (name, 2) in op_outputs ? geom : union2d_curved(geom)
+        isempty(regions) && continue
+        sheets[name] =
+            (isempty(zs) ? zero(T) : only(zs), CurvilinearRegion{T}[r for r in regions])
     end
-    # Node and split at the tolerance the edge cache merges vertices at
-    merge_atol = context.vertex_merge_atol * DeviceLayout.onemicron(T)
-    split_t_junctions!(regions; atol=merge_atol)
-    regions = split_pinches(regions; atol=merge_atol)
-    # Emit the groups through the coordinate-system render, one metadata entry per group
-    formed = CoordinateSystem{T}(uniquename("render_conformal_formed"))
-    for (name, regs) in regions
-        meta = SemanticMeta(Symbol(name))
-        foreach(r -> place!(formed, r, meta), regs)
-    end
-    # The groups are already selected and unioned. `skip_unused_layers` would skip them all
-    # if the target retains none, since this render runs no operations, and `auto_union`
-    # would union them again.
-    SolidModels.render_conformal!(
-        sm,
-        formed;
-        ropts...,
-        zmap=m -> z_of[string(layer(m))],
-        map_meta=m -> string(layer(m)),
-        skip_unused_layers=false,
-        auto_union=false,
-        context
+    solids = Dict{String, _Group3D}(
+        name => geom for ((name, dim), geom) in by_group if
+        dim == 3 && !isempty(geom) && isretained(name, 3)
     )
-    # That render samples mesh sizes from the formed regions, which carry no `MeshSized`
-    # styles, so sample them again from the original elements, as `render!` does
+    _render_slabs!(
+        sm,
+        sheets,
+        solids,
+        extruded,
+        target,
+        T;
+        context,
+        ropts,
+        isretained,
+        reporter
+    )
+    emit_all || SolidModels.reindex_physical_groups!(sm)
     SolidModels.populate_size_fields_unchecked!(
-        mapped;
+        mapped,
+        extrusions;
+        group_of=mapf,
         primitives_of=(el; kw...) -> SolidModels.to_primitives(sm, el; kw...),
         zmap,
         ropts...
     )
     SolidModels.set_mesh_size_callback!()
+    SolidModels._step(
+        reporter,
+        :render,
+        "render_conformal!: done",
+        SolidModels._seconds_since(t_render),
+        nothing
+    )
+    return nothing
+end
+
+# A height as a coordinate of type `T`; unitless heights and coordinates are in microns
+_coordinate(::Type{T}, z) where {T} = convert(T, z)
+_coordinate(::Type{T}, z::Unitful.Length) where {T <: Real} = T(ustrip(μm, z))
+_coordinate(::Type{T}, z::Real) where {T <: Unitful.Length} = convert(T, z * μm)
+
+# Extrude each group with a thickness `dz` in `dzs` to a 3D group `"<group>_extrusion"`, as
+# `render!` does before its postrender operations, from the plane of each of its elements.
+# `by_plane[group][z]` holds the primitives of the group's elements at height `z`. The
+# extrusion's `Prisms` go in `extruded`, and the 3D group is the expression naming it.
+# Returns the `(group, dz)` of each extrusion.
+function _add_extrusions!(
+    groups,
+    extruded,
+    by_plane::Dict{String, Dict{T, Vector{Any}}},
+    dzs
+) where {T}
+    extrusions = Tuple{String, Any}[]
+    for (name, (dz, dim)) in sort!(collect(pairs(dzs)))
+        (dim == 2 && haskey(by_plane, name)) || continue
+        prisms = _extrude_planes(by_plane[name], dz)
+        isnothing(prisms) && continue
+        extruded[name * "_extrusion"] = prisms
+        groups[(name * "_extrusion", 3)] = _Group3D(name * "_extrusion")
+        push!(extrusions, (name, dz))
+    end
+    return extrusions
+end
+
+# The union of the extrusions by `dz` of the primitives in each plane of `planes`, or
+# `nothing` if there are none
+function _extrude_planes(planes::Dict{T, Vector{Any}}, dz) where {T}
+    prisms = Prisms{T}[]
+    for z in sort!(collect(keys(planes)))
+        regions = union2d_curved(planes[z])
+        isempty(regions) && continue
+        push!(prisms, Prisms(z, z + _coordinate(T, dz), regions))
+    end
+    return isempty(prisms) ? nothing : union_prisms(prisms)
+end
+
+# Build the model of the 2D groups `sheets` and the 3D groups `solids`, whose expressions
+# refer to the extrusions `extruded`, with `render_slabs!`. With bounding layers, the
+# domain is the union of their extrusions and the sheets are clipped to it; without them,
+# it is the union of the extrusions the 3D groups lie in. Only the pieces in an emitted 3D
+# group are built, so without 3D groups, only the sheets are. The steps of `render_slabs!`
+# are reported to `reporter`.
+function _render_slabs!(
+    sm,
+    sheets::Dict{String, Tuple{T, Vector{CurvilinearRegion{T}}}},
+    solids::Dict{String, _Group3D},
+    extruded::Dict{String, Prisms{T}},
+    target,
+    ::Type{T};
+    context,
+    ropts,
+    isretained,
+    reporter
+) where {T}
+    bounding = filter(
+        in(keys(extruded)),
+        [string(ly, "_extrusion") for ly in bounding_layers(target)]
+    )
+    bounded = !isempty(bounding)
+    if !bounded && !isempty(bounding_layers(target)) && !isempty(solids)
+        throw(
+            ArgumentError(
+                "render_conformal!: the target's bounding layers " *
+                "($(join(bounding_layers(target), ", "))) have nothing to extrude, so they " *
+                "bound no volume"
+            )
+        )
+    end
+    domain = union_prisms(
+        Prisms{T}[
+            extruded[n] for n in (bounded ? bounding : _support(collect(values(solids))))
+        ]
+    )
+    # Clip to the domain, as `render!` restricts the model to the rendered volume
+    merge_atol = context.vertex_merge_atol * DeviceLayout.onemicron(T)
+    planes = Dict{String, Tuple{T, Vector{CurvilinearRegion{T}}}}()
+    for (name, (z, regions)) in sheets
+        bounded && (regions = clip_to_section(regions, domain, z; atol=merge_atol))
+        isempty(regions) || (planes[name] = (z, regions))
+    end
+    # The pieces are cut by the extrusions the 3D groups refer to, and by those of the
+    # bounding layers, so that each piece is in an extrusion an error can name. A group's
+    # pieces are those in the extrusions its expression chooses, and a piece in no group is
+    # a void if it is in an extrusion other than those of the bounding layers.
+    cut_by = unique!([bounding; _extrusions(collect(values(solids)))])
+    groups = Dict{String, Any}(n => (l -> _contains(g, l)) for (n, g) in solids)
+    bounded && isretained("rendered_volume", 3) && (groups["rendered_volume"] = _ -> true)
+    SolidModels.gmsh.model.set_current(SolidModels.name(sm))
+    SolidModels._set_meshing_options!(
+        get(ropts, :gmsh_options, Dict{String, Any}()),
+        get(ropts, :meshing_parameters, nothing)
+    )
+    exterior = bounded && isretained("exterior_boundary", 2) ? "exterior_boundary" : nothing
+    SolidModels._note(
+        reporter,
+        "render_conformal!: building $(length(planes)) 2D and $(length(groups)) 3D groups " *
+        "with render_slabs!"
+    )
+    stats = render_slabs!(
+        sm,
+        planes,
+        Dict(n => extruded[n] for n in cut_by),
+        domain;
+        groups,
+        # Without 3D groups, every piece is left empty
+        voids=isempty(groups) ? nothing : setdiff(cut_by, bounding),
+        context,
+        exterior_boundary=exterior
+    )
+    SolidModels._note(
+        reporter,
+        "render_slabs!: $(stats.slabs) slabs, $(stats.pieces) pieces, " *
+        "$(stats.volumes) volumes, $(stats.faces) faces, $(stats.walls) walls"
+    )
+    for (stage, label) in (
+        :arrangement => "slabs, pieces and faces",
+        :emit => "emitting faces",
+        :walls => "walls and volumes",
+        :groups => "physical groups"
+    )
+        SolidModels._step(reporter, :slabs, label, stats.times[stage], nothing)
+    end
     return nothing
 end

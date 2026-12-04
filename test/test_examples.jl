@@ -241,4 +241,42 @@ end
     @test length(metal_comp_tags[1]) == 1 # Transmission line
     @test length(metal_comp_tags[2]) == 2 # Transmon island
     @test length(metal_comp_tags[3]) == 16 # Ground
+
+    @testset "Conformal render" begin
+        gmsh = SolidModels.gmsh
+        stock_volumes = Dict(
+            n => sum(t -> gmsh.model.occ.getMass(3, t), SolidModels.entitytags(sm[n, 3])) for n in ("substrate", "vacuum")
+        )
+        target = SchematicDrivenLayout.ExamplePDK.singlechip_solidmodel_target([
+            "port_1",
+            "port_2",
+            "lumped_element"
+        ])
+        smc = SolidModel("test_conformal", overwrite=true)
+        # The target's bridges are left out, so nothing is logged. The schematic keeps the
+        # errors `render!` logged for them, so `strict=:no`.
+        @test_logs render_conformal!(smc, floorplan, target; strict=:no)
+        @test length(SolidModels.dimtags(smc["exterior_boundary", 2])) == 14
+        @test length(SolidModels.dimtags(smc["vacuum", 3])) == 2
+        @test length(SolidModels.dimtags(smc["substrate", 3])) == 1
+        for n in ("substrate", "vacuum")
+            @test sum(
+                t -> gmsh.model.occ.getMass(3, t),
+                SolidModels.entitytags(smc[n, 3])
+            ) ≈ stock_volumes[n] rtol = 1e-9
+        end
+        @test length(SolidModels.dimtags(smc["port_1", 2])) == 1
+        @test length(SolidModels.dimtags(smc["port_2", 2])) == 1
+        @test length(SolidModels.dimtags(smc["lumped_element", 2])) == 1
+        @test length(SolidModels.connected_components(smc, "metal")) == 3
+        @test length(
+            SolidModels.connected_components(
+                smc,
+                ["metal", "lumped_element", "port_1", "port_2"]
+            )
+        ) == 1
+        gmsh.model.mesh.generate(3)
+        # Earlier test items can leave the global mesh order at 2, so accept volume elements of any order
+        @test any(!isempty, gmsh.model.mesh.getElements(3)[2])
+    end
 end

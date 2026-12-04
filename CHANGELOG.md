@@ -6,6 +6,38 @@ The format of this changelog is based on
 
 ## Unreleased
 
+### Added
+
+  - `render_conformal!(sm, sch, target::SolidModelTarget)` renders the target's 3D groups,
+    conformal by construction: volumes are built from the faces they share, without 3D
+    Booleans or a fragment pass. Each group the technology gives a thickness is a 3D group
+    `"<group>_extrusion"` for the target's `prerender_ops`, and the new `combine_groups` and
+    a `SolidModels.exclude_groups` method act on 3D groups by choosing pieces of the model
+    rather than forming geometry, so `SolidModels.apply_precedence` gives prerender
+    operations too. A `SolidModels.extrude_z!` method extrudes any 2D group, such as the
+    metal that the operations form, to a 3D group, as `extrude_z!` does in
+    `postrender_ops`. The model is cut into slabs where the extrusions start, end or change
+    cross-section, and each slab into pieces by their cross-sections. The walls between
+    pieces are built on the curves of the faces above and below them. A piece in no emitted
+    3D group is left empty where it lies in an extrusion other than the bounding layers',
+    and is an error elsewhere. The `ExamplePDK` single-chip target's `prerender_ops` form
+    its substrate and vacuum too; see `examples/DemoQPU17/solidmodel_conformal.jl`. Like the
+    rest of the schematic-level `render_conformal!`, this is experimental.
+
+### Changed
+
+  - `render_conformal!(sm, sch, target)` builds a model with only 2D groups the same way as
+    one with 3D groups. Its 2D groups in one plane may now overlap, and with
+    `bounding_layers` they are clipped to the rendered volume, as in `render!`, so a 2D
+    group outside it is no longer emitted.
+  - Prerender operations receive the groups as a `Dict` keyed by `(name, dimension)`, as a
+    `SolidModel` keys its physical groups, so a 2D and a 3D group may have the same name.
+
+### Deprecated
+
+  - `cell` is deprecated in favor of `structure`. Use `structure(ref)` to get the structure
+    that a reference points to.
+
 ### Fixed
 
   - `render!` and `render_conformal!` render `Paths.BSpline` curves exactly. These include
@@ -21,11 +53,10 @@ The format of this changelog is based on
     BSpline on the same end vertices, however far apart they were, so a face bounded by both
     could have zero area. They now merge only if their midpoints are within
     `vertex_merge_atol`.
-
-### Deprecated
-
-  - `cell` is deprecated in favor of `structure`. Use `structure(ref)` to get the structure
-    that a reference points to.
+  - `render_conformal!(sm, sch, target)` renders a trace that turns more tightly than half
+    its width, such as a `BSpline` with a sharp hairpin, instead of failing with "Could not
+    create wire": the holes without points that curve recovery leaves in its union are
+    dropped.
 
 ## 1.24.0 (2026-12-01)
 
