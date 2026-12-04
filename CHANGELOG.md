@@ -6,6 +6,14 @@ The format of this changelog is based on
 
 ## Unreleased
 
+### Changed
+
+  - Polygon clipping and offsetting use
+    [Clipper2 3.0.0](https://github.com/PolyClipping/Clipper2/wiki/Changes#version-300),
+    through Clipper.jl 0.8, instead of 2.0.1. The DemoQPU17 example renders identically.
+    Some rare Clipper2 edge-caase bugs (see 1.24.0) are fixed or much rarer, and again
+    most clipping operations are faster.
+
 ### Fixed
 
   - `render!` and `render_conformal!` render `Paths.BSpline` curves exactly. These include
@@ -26,23 +34,6 @@ The format of this changelog is based on
 
   - `cell` is deprecated in favor of `structure`. Use `structure(ref)` to get the structure
     that a reference points to.
-### Changed
-
-  - Polygon clipping and offsetting use Clipper2 3.0.0, through Clipper.jl 0.8, instead of
-    2.0.1. The DemoQPU17 example renders identically. What changes for users:
-
-      + The known Clipper2 limitation with nearly coincident edges (see 1.24.0) is much
-        rarer. In the random trials that found it, a contour oriented like the hole around
-        it (ledger L20) went from 569 in 200 000 to one, and that one is a filled hole
-        (L16). Every earlier ledger reproducer of a filled hole passes.
-      + Results no longer differ between aarch64 and x86_64: Clipper2 is now built
-        without fused multiply-adds.
-      + Many operations are 2 to 4 times faster, for example a union of 20 000 rectangles
-        and a round offset of 1000 thin bars.
-      + `offset` throws an error when the result would leave Clipper2's coordinate range
-        (2^61 grid units, about 2.3 km for floating-point coordinates), where it returned
-        coordinates out of that range, or when round joins would need too many vertices,
-        where it could run out of memory.
 
 ## 1.24.0 (2026-12-01)
 

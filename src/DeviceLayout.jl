@@ -7,7 +7,7 @@ using UUIDs
 include("units.jl")
 export PreferredUnits
 
-# DeviceLayout's own `Clipper` module (Clipper1 names over Clipper.jl 0.7, #199). The rest
+# DeviceLayout's own `Clipper` module (Clipper1 names over Clipper.jl, #199). The rest
 # of `src/` refers to `Clipper.X` and means this module.
 include("clipper_compat.jl")
 import .Clipper

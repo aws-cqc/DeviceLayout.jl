@@ -205,7 +205,7 @@ end
         return dual(triple..., 1)
     end
     # Absorption on floats failed about once in 1000 draws on Clipper2 2.0, where it
-    # filled a hole (ledger L16).
+    # filled a hole (ledger L16); kept as regression test.
     @law :B6_float @lawcheck function absorption_float(triple=float_triple)
         return absorb(triple[1], triple[2], 1)
     end
@@ -337,7 +337,7 @@ end
     # Mixed rules take two operations on each side: within two units on integers (see
     # the verdict conventions above). About once in 10 000 draws on Clipper2 2.0, the union
     # on the right filled a hole that the xor leaves between two contours touching at
-    # vertices (ledger L16).
+    # vertices (ledger L16). Kept as a regression test.
     @law :B9_mixed_int @lawcheck function mixed_rules(triple=int_triple)
         return mixed_holds(triple..., 2)
     end
@@ -448,7 +448,8 @@ end
     @lawcheck function output_as_operand(pair=int_pair, op=ops, other=Data.Booleans())
         return as_operand_holds(pair..., op, other)
     end
-    # On floats, Clipper2 2.0 got about one draw in 5000 grossly wrong (ledger L16).
+    # On floats, Clipper2 2.0 got about one draw in 5000 grossly wrong (ledger L16). Kept
+    # as a regression test.
     @law :B12_float @lawcheck function output_as_operand(
         pair=float_star_pair,
         op=ops,

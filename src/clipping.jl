@@ -624,14 +624,7 @@ function _offset(
     paths = [s0.p for s0 in s if e != Clipper.EndTypeClosedPolygon || !_zero_area(s0)]
     Clipper.add_paths!(c, paths, j, e)
     result = Clipper.execute(c, d)
-    # Clipper1 compat: outer contours come back counterclockwise, which the rest of this
-    # function and its callers rely on. Clipper2 2.0.1 orients its output like the group's
-    # lowest path, and later versions orient outer contours counterclockwise. The contour
-    # of largest area is an outer contour, so its orientation says which of the two this is.
-    if e == Clipper.EndTypeClosedPolygon && !isempty(result)
-        outer = argmax(p -> abs(Clipper.area(p)), result)
-        Clipper.is_positive(outer) || foreach(reverse!, result)
-    end
+
     polys = [Polygon(reinterpret(Point{T}, p)) for p in result]
     # Fast path: single or zero contours cannot contain holes
     if length(polys) <= 1
