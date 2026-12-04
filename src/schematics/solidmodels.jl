@@ -332,7 +332,9 @@ _without_schematic_options(kw) = (;
                 :post_fragment_ops,
                 :component_fragment,
                 :neighborhood,
-                :substructuring_region
+                :substructuring_region,
+                :substructuring_record,
+                :check_design
             )
         )
     )...
@@ -491,7 +493,9 @@ conformal with the rest of the model:
 With `neighborhood=true` (a keyword or a rendering option), a target from
 [`SchematicDrivenLayout.with_region`](@ref)`(target, record)` renders only the elements whose
 bounds meet the redesigned region, with the mesh sizes of a render of the whole (see the
-`neighborhood` keyword of `render!(::SolidModel, ::CoordinateSystem)`).
+`neighborhood` keyword of `render!(::SolidModel, ::CoordinateSystem)`). With such a target,
+`render!` first checks `sch` against the design record
+([`SchematicDrivenLayout.check_design!`](@ref)), unless `check_design=false`.
 
 A large part that is already conformal inside can be imported faster by hand: an [`SolidModels.import_solid!`](@ref) in `post_fragment_ops`, followed by a
 `fragment_near!` of the parts that touch it rather than of the large part itself.
@@ -511,6 +515,13 @@ function render!(sm::SolidModel, sch::Schematic, target::Target; strict=:error, 
     reopen_logfile(sch, :render_solidmodel)
     try
         with_logger(sch.logger) do
+            # A redesign of a substructuring region is checked against its design record
+            # before rendering: on a mesh of the region alone, the solver cannot check the
+            # environment.
+            record = get(target.rendering_options, :substructuring_record, nothing)
+            if !isnothing(record) && get(kwargs, :check_design, true)
+                check_design!(sch, record, target)
+            end
             with_geometry_resolution_context() do
                 # Index layers
                 for ly in indexed_layers(target)

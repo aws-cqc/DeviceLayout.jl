@@ -207,7 +207,11 @@ condensed model on it, as a `NamedTuple`:
     `nodal=true` (as for electrostatic problems), on the mesh refined uniformly
     `uniform_levels` times;
   - `bytes`, the size of a dense matrix on these unknowns (its lower triangle, in complex
-    double precision), as a condensed model stores for each frequency.
+    double precision), as a condensed model stores for each frequency;
+  - `online_bytes`, the size of a full dense matrix on these unknowns (in complex double
+    precision), of which a run on the region alone holds a few at each frequency (the
+    condensed environment, the region's Schur complement, and the factors of their sum), to
+    size its resources.
 
 The unknowns are an upper bound: the solver eliminates those of Dirichlet boundaries on Γ. If
 `sm`'s surfaces are not meshed yet, they are first (`gmsh.model.mesh.generate(2)`), which a
@@ -267,7 +271,8 @@ function substructuring_cost(
         edges=length(edges),
         vertices=length(vertices),
         unknowns,
-        bytes=16 * unknowns * (unknowns + 1) ÷ 2
+        bytes=16 * unknowns * (unknowns + 1) ÷ 2,
+        online_bytes=16 * unknowns^2
     )
 end
 
@@ -282,6 +287,67 @@ The name of the group of Γ's faces in a redesign of `region`, which
     See [`SolidModels.SubstructuringRegion`](@ref).
 """
 interface_group(region::SubstructuringRegion) = region_group(region, "interface")
+
+"""
+    substructuring_attributes(sm::SolidModel, region::SubstructuringRegion;
+                              environment=SolidModels.physical_group_tags(sm))
+    substructuring_attributes(sm::SolidModel, record::SchematicDrivenLayout.DesignRecord)
+
+The tags of `sm`'s groups on both sides of `region`'s interface Γ, to write a solver's
+configuration for the offline model or a redesign with one function, as a `NamedTuple`:
+
+  - `groups`: a `Dict` from each group's name, without the region's prefix, to its tags, the
+    part outside the region first, then the part inside, either of them possibly absent
+    (`"metal" => [5, 12]`, `"port_1" => [7]`). A configuration written for the model without
+    a region with [`SolidModels.attributes`](@ref), `"Attributes" => [attributes(sm)["metal"]]`,
+    takes `"Attributes" => groups["metal"]`. As in `attributes`, a name of groups of several
+    dimensions takes the tags of the highest.
+  - `region`, `environment`: the tags of the volumes inside the region and outside it
+    (Palace's `"Region"` and `"Environment"` attributes), new volumes of a redesign included.
+  - `interface`: the tag of Γ's faces ([`SolidModels.interface_group`](@ref)) in a redesign
+    meshed against Γ, else `nothing`.
+
+The offline model, rendered with `region` split off, holds both sides. A redesign holds the
+region's groups only: the groups outside the region are those of `environment`, the offline
+model's tags, which the method with a design record takes from the record. Call it after
+[`SolidModels.mesh_against_interface!`](@ref), which numbers a redesign's new groups above
+Γ's tag.
+
+!!! warning "Experimental API"
+
+    See [`SolidModels.SubstructuringRegion`](@ref).
+"""
+function substructuring_attributes(
+    sm::SolidModel,
+    region::SubstructuringRegion;
+    environment=physical_group_tags(sm)
+)
+    gamma = interface_group(region)
+    tags = physical_group_tags(sm)
+    prefix = region.name * "/"
+    by_dim = Dict{Tuple{String, Int}, Vector{Int}}()
+    for ((name, dim), tag) in sort!(collect(environment))
+        _isregion_group(region, name) || push!(get!(by_dim, (name, dim), Int[]), tag)
+    end
+    for ((name, dim), tag) in sort!(collect(tags))
+        (_isregion_group(region, name) && name != gamma) || continue
+        push!(get!(by_dim, (String(chopprefix(name, prefix)), dim), Int[]), tag)
+    end
+    groups = Dict{String, Vector{Int}}()
+    for ((name, _), ts) in sort!(collect(by_dim); by=p -> p[1][2])
+        groups[name] = ts
+    end
+    volumes(table, inside) = sort!([
+        tag for ((name, dim), tag) in table if
+        dim == 3 && _isregion_group(region, name) == inside
+    ])
+    return (;
+        groups,
+        region=volumes(tags, true),
+        environment=volumes(environment, false),
+        interface=get(tags, (gamma, 2), nothing)
+    )
+end
 
 # Palace's interface file: a Gmsh 2.2 ASCII mesh of Γ's faces, all of one physical tag, with a
 # `$PalaceInterface` section of `key value` lines (version, model, geometric_order, order,
@@ -336,9 +402,21 @@ function _read_interface(path::AbstractString)
 end
 
 # The tolerance (in μm) within which a node of the interface file is on an entity of the model,
-# and the grid its coordinates are matched on.
+# or is a node of the model's mesh.
 const _INTERFACE_TOL = 1e-6
-_node_key(x) = Tuple(round.(Int, x ./ _INTERFACE_TOL))
+
+# A function giving the node of the interface file among `nodes` nearest to a point, within
+# the tolerance, or `nothing`. Nodes are matched by their distance rather than by their
+# coordinates rounded on a grid, on either side of whose lines two copies of a node that
+# differ by rounding could fall.
+function _node_finder(nodes, coords)
+    isempty(nodes) && return _ -> nothing
+    tree = KDTree(reduce(hcat, [collect(coords(t)) for t in nodes]))
+    return x -> begin
+        i, d = nn(tree, collect(Float64, x))
+        return d <= _INTERFACE_TOL ? nodes[i] : nothing
+    end
+end
 
 _below(dt) =
     [(dt[1] - 1, abs(t)) for (_, t) in gmsh.model.getBoundary([dt], false, false, false)]
@@ -372,9 +450,9 @@ of these attributes. So write the solver's configuration of a redesign from
 
 Γ's CAD faces are the faces of the model's boundary that the file's faces lie on. Γ's points,
 curves and faces get the file's nodes, each curve the edges of the file's faces along it, and
-the model is meshed against them, at the geometric order of the file (which must be
-`SolidModels.mesh_order()`), so that Γ comes out as in the file, its second-order nodes
-included. Γ's faces are triangles or quadrilaterals (the sides of a structured extrusion, along
+the model is meshed against them, at the geometric order of the file, so that Γ comes out as
+in the file, its second-order nodes included (whatever `SolidModels.mesh_order()`, which it
+leaves unchanged, with a message if it differs: the online run needs the file's order). Γ's faces are triangles or quadrilaterals (the sides of a structured extrusion, along
 which Γ may run), against which the volume mesh has pyramids. Returns `(; model, faces, triangles, quadrilaterals)`: the ID of the condensed model the file names, Γ's CAD faces, and
 its numbers of triangles and quadrilaterals.
 
@@ -401,10 +479,11 @@ function mesh_against_interface!(
         "the interface file $path is in units of $(iface.length_unit) m, not of μm as the model"
     )
     order = iface.geometric_order
-    order == round(Int, mesh_order()) || error(
-        "Γ in the interface file $path is of geometric order $order: set " *
-        "`SolidModels.mesh_order($order)` before meshing against it"
-    )
+    order in (1, 2) ||
+        error("Γ in the interface file $path is of geometric order $order, not 1 or 2")
+    order == round(Int, mesh_order()) || @info "mesh_against_interface!: meshing at " *
+          "geometric order $order, Γ's in the interface file $path, rather than at " *
+          "`SolidModels.mesh_order()` = $(round(Int, mesh_order()))"
     # Gmsh's types of the file's triangles and quadrilaterals, by geometric order
     types = order == 1 ? Dict(2 => 3, 3 => 4) : Dict(9 => 3, 10 => 4)
     all(e -> haskey(types, e[1]), iface.elements) || error(
@@ -527,12 +606,12 @@ function mesh_against_interface!(
         gmsh.model.mesh.generate(2)
         gmsh.model.mesh.clear(faces)
         # Meshing can renumber the nodes of the curves: their tags as they are now.
-        by_key = Dict(_node_key(coords(t)) => t for t in keys(owner))
+        on_curves = _node_finder([t for (t, e) in owner if e[1] < 2], coords)
         empty!(tags)
         for e in [curves; points]
             nodetags, xyz, _ = gmsh.model.mesh.getNodes(e..., true)
             for i in eachindex(nodetags)
-                t = get(by_key, _node_key(xyz[(3i - 2):(3i)]), nothing)
+                t = on_curves(xyz[(3i - 2):(3i)])
                 isnothing(t) || (tags[t] = Int(nodetags[i]))
             end
         end
@@ -575,14 +654,26 @@ _element_edges(n) =
 # only.
 function _set_interface_order2!(faces, elements, ncorners, coords)
     gmsh.model.mesh.setOrder(2)
-    edge_key(a, b) = minmax(_node_key(a), _node_key(b))
-    mid = Dict{Any, NTuple{3, Float64}}()
+    # The file's second-order nodes, by the file's corners of their edge or quadrilateral.
+    mid = Dict{Vector{Int}, NTuple{3, Float64}}()
     for (i, nodes) in enumerate(elements)
         for (a, b, m) in _element_edges(ncorners[i])
-            mid[edge_key(coords(nodes[a]), coords(nodes[b]))] = coords(nodes[m])
+            mid[sort([nodes[a], nodes[b]])] = coords(nodes[m])
         end
-        ncorners[i] == 4 &&
-            (mid[sort([_node_key(coords(t)) for t in nodes[1:4]])] = coords(nodes[9]))
+        ncorners[i] == 4 && (mid[sort(nodes[1:4])] = coords(nodes[9]))
+    end
+    corner = _node_finder(
+        unique(t for (i, nodes) in enumerate(elements) for t in nodes[1:ncorners[i]]),
+        coords
+    )
+    file_corner(node) = begin
+        x = gmsh.model.mesh.getNode(node)[1]
+        t = corner(x)
+        isnothing(t) && error(
+            "Γ's mesh has a corner at $(round.(x, digits=3)) μm that is not a node of the " *
+            "interface file"
+        )
+        return t
     end
     set!(node, x) = begin
         _, _, dim, tag = gmsh.model.mesh.getNode(node)
@@ -594,11 +685,11 @@ function _set_interface_order2!(faces, elements, ncorners, coords)
         for (type, nodes) in zip(types, conn)
             npe, nv = gmsh.model.mesh.getElementProperties(type)[[4, 6]]
             for i = 1:npe:length(nodes)
-                x(k) = gmsh.model.mesh.getNode(nodes[i + k - 1])[1]
+                c = [file_corner(nodes[i + k - 1]) for k = 1:nv]
                 for (a, b, m) in _element_edges(nv)
-                    set!(nodes[i + m - 1], mid[edge_key(x(a), x(b))])
+                    set!(nodes[i + m - 1], mid[sort([c[a], c[b]])])
                 end
-                nv == 4 && set!(nodes[i + 8], mid[sort([_node_key(x(k)) for k = 1:4])])
+                nv == 4 && set!(nodes[i + 8], mid[sort(c)])
             end
         end
     end

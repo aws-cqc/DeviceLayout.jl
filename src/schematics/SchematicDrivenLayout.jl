@@ -18,7 +18,9 @@ import Logging:
     shouldlog,
     with_logger
 import LoggingExtras: FormatLogger, MinLevelLogger, TeeLogger
+import Base64
 import JSON
+import SHA
 import StaticArrays
 
 import DeviceLayout:

@@ -9,6 +9,8 @@ const _DESIGN_RECORD_VERSION = 1
 
 The design record of an offline render of a schematic with a substructuring region split off,
 which [`SchematicDrivenLayout.write_design_record`](@ref) writes and `DesignRecord(path)` reads.
+It is one JSON file, the offline layout embedded, so that it travels as one file with the
+condensed model, for example as an artifact of a workflow tool.
 
 Fields:
 
@@ -16,11 +18,14 @@ Fields:
   - `group_tags`: the tags of the offline model's physical groups, as
     [`SolidModels.physical_group_tags`](@ref) gives them;
   - `mesh_order`, `mesh_scale`, `mesh_grading`: the mesh settings of the offline render, for
-    the record (the redesign's are its script's, and its geometric order is checked against the
-    interface file's by [`SolidModels.mesh_against_interface!`](@ref));
+    the record (the redesign's are its script's, and
+    [`SolidModels.mesh_against_interface!`](@ref) meshes Γ at the interface file's geometric
+    order);
   - `technology`: the parameters of the target's technology, as strings;
-  - `layout_file`, `layout_layers`: the offline layout, a GDS file with a layer for each group
-    of 2D entities the target renders (by number);
+  - `operations`: the target's operations and layer roles, which shape the 3D model beyond
+    its layout and technology, as strings (see [`SchematicDrivenLayout.check_design!`](@ref));
+  - `layout`, `layout_layers`: the offline layout, the bytes of a GDS file with a layer for
+    each group of 2D entities the target renders (by number);
   - `devicelayout_version`: the version of DeviceLayout that wrote the record.
 
 !!! warning "Experimental API"
@@ -34,7 +39,8 @@ struct DesignRecord
     mesh_scale::Float64
     mesh_grading::Float64
     technology::Dict{String, String}
-    layout_file::String
+    operations::Vector{String}
+    layout::Vector{UInt8}
     layout_layers::Dict{String, Int}
     devicelayout_version::String
 end
@@ -48,6 +54,13 @@ function DesignRecord(path::AbstractString)
         )
     region = record["region"]
     mesh = record["mesh"]
+    layout = record["layout"]
+    haskey(layout, "gds") || error(
+        "the design record $path holds no layout: write it again with `write_design_record`"
+    )
+    gds = Base64.base64decode(layout["gds"])
+    bytes2hex(SHA.sha256(gds)) == layout["sha256"] ||
+        error("the layout of the design record $path is corrupt: its checksum differs")
     return DesignRecord(
         SolidModels.SubstructuringRegion(
             region["name"],
@@ -61,20 +74,11 @@ function DesignRecord(path::AbstractString)
         Float64(mesh["scale"]),
         Float64(mesh["grading"]),
         Dict{String, String}(record["technology"]),
-        _record_layout(path, record["layout"]["file"]),
-        Dict{String, Int}(record["layout"]["layers"]),
+        String[op for op in record["operations"]],
+        gds,
+        Dict{String, Int}(layout["layers"]),
         record["devicelayout"]
     )
-end
-
-# The record's layout file, which `write_design_record` writes next to the record.
-function _record_layout(path, file)
-    layout = joinpath(dirname(abspath(path)), file)
-    isfile(layout) || error(
-        "the layout of the design record $path, $layout, is missing: keep the record's " *
-        "layout file next to it"
-    )
-    return layout
 end
 
 """
@@ -97,6 +101,11 @@ render lacks are numbered above these tags, and
 [`SolidModels.mesh_against_interface!`](@ref)`(sm, record, path)` numbers them above the tag of
 Γ, which it gives the group of Γ's faces. Render it with `neighborhood=true` to render only the
 elements whose bounds meet the region.
+
+`render!(sm, sch, target)` with this copy first checks `sch` against the record
+([`SchematicDrivenLayout.check_design!`](@ref)), before rendering: on a mesh of the region
+alone, the solver cannot check the environment, so this check is not skipped unless asked
+for with `check_design=false`.
 
 !!! warning "Experimental API"
 
@@ -126,7 +135,8 @@ function with_region(target::SolidModelTarget, record::DesignRecord)
         SolidModels.substructuring_ops(region; redesign=true),
         inside;
         group_tags=record.group_tags,
-        substructuring_region=region
+        substructuring_region=region,
+        substructuring_record=record
     )
 end
 
@@ -140,6 +150,9 @@ SolidModels.mesh_against_interface!(
     path;
     group_tags=record.group_tags
 )
+
+SolidModels.substructuring_attributes(sm::SolidModel, record::DesignRecord) =
+    SolidModels.substructuring_attributes(sm, record.region; environment=record.group_tags)
 
 _retained_groups(target::SolidModelTarget) = get(
     target.rendering_options,
@@ -181,16 +194,15 @@ end
     write_design_record(path, sch::Schematic, sm::SolidModel, target::SolidModelTarget,
                         region::SolidModels.SubstructuringRegion)
 
-Write the design record of `sm`, rendered from `sch` with `with_region(target, region)`: a
-JSON file `path`, and the offline layout next to it, a GDS file named as `path` with
-`_layout.gds` for its extension, which `DesignRecord` reads with it (keep the two together).
-Write it after setting the mesh settings (`SolidModels.mesh_order`, `mesh_scale`,
-`mesh_grading_default`).
+Write the design record of `sm`, rendered from `sch` with `with_region(target, region)`, to
+the JSON file `path`, which `DesignRecord` reads. Write it after setting the mesh settings
+(`SolidModels.mesh_order`, `mesh_scale`, `mesh_grading_default`).
 
 The record holds what a redesign of the region keeps or is checked against (see
 [`SchematicDrivenLayout.DesignRecord`](@ref)): the region, the tags of the model's groups, the
-mesh settings, the layer stack, and the layout, each group of 2D entities the target renders on
-a GDS layer of its own.
+mesh settings, the layer stack, the target's operations, and the layout, each group of 2D
+entities the target renders on a GDS layer of its own. The layout is embedded (the GDS
+file's bytes in Base64, with their SHA-256), so that the record is one file.
 
 !!! warning "Experimental API"
 
@@ -203,28 +215,29 @@ function write_design_record(
     target::SolidModelTarget,
     region::SolidModels.SubstructuringRegion
 )
-    layout_path = string(splitext(path)[1], "_layout.gds")
-    layers = _write_layout(layout_path, sch, target)
+    gds, layers = _layout_gds(sch, target)
     x1, y1, z1, x2, y2, z2 = region.box
-    record = Dict(
-        "devicelayout_substructuring_design" => _DESIGN_RECORD_VERSION,
-        "devicelayout" => string(pkgversion(DeviceLayout)),
-        "region" => Dict(
-            "name" => region.name,
-            "box" => [x1, y1, z1, x2, y2, z2],
-            "interface_meshsize" => region.interface_meshsize
+    # Named tuples keep the fields in order, the layout's bytes last.
+    record = (;
+        devicelayout_substructuring_design=_DESIGN_RECORD_VERSION,
+        devicelayout=string(pkgversion(DeviceLayout)),
+        region=(;
+            name=region.name,
+            box=[x1, y1, z1, x2, y2, z2],
+            interface_meshsize=region.interface_meshsize
         ),
-        "group_tags" => [
-            Dict("name" => groupname, "dim" => dim, "tag" => tag) for
-            ((groupname, dim), tag) in sort!(collect(SolidModels.physical_group_tags(sm)))
+        group_tags=[
+            (; name=groupname, dim, tag) for ((groupname, dim), tag) in
+            sort!(collect(SolidModels.physical_group_tags(sm)))
         ],
-        "mesh" => Dict(
-            "order" => round(Int, SolidModels.mesh_order()),
-            "scale" => SolidModels.mesh_scale(),
-            "grading" => SolidModels.mesh_grading_default()
+        mesh=(;
+            order=round(Int, SolidModels.mesh_order()),
+            scale=SolidModels.mesh_scale(),
+            grading=SolidModels.mesh_grading_default()
         ),
-        "technology" => _technology_strings(target),
-        "layout" => Dict("file" => basename(layout_path), "layers" => layers)
+        technology=_technology_strings(target),
+        operations=_target_operations(target),
+        layout=(; layers, sha256=bytes2hex(SHA.sha256(gds)), gds=Base64.base64encode(gds))
     )
     open(io -> JSON.json(io, record; pretty=true), path, "w")
     return path
@@ -233,6 +246,38 @@ end
 _technology_strings(target::SolidModelTarget) = Dict{String, String}(
     string(k) => repr(v) for (k, v) in pairs(target.technology.parameters)
 )
+
+# The target's operations and layer roles, which shape the 3D model beyond its layout and
+# technology, as strings: its postrendering operations and the post-fragment operations of
+# its rendering options, but those of a substructuring region (see `with_region`), and the
+# layers it bounds, extrudes into the substrate, renders by level or as wave ports, indexes
+# or ignores. A function is told by its name, so that the strings compare across sessions of
+# the same code.
+function _target_operations(target::SolidModelTarget)
+    postrender = collect(target.postrenderer)
+    post_fragment = collect(get(target.rendering_options, :post_fragment_ops, []))
+    # A region's operations all act on its box's group, which adds the box.
+    boxes = Set(op[1] for op in postrender if op[2] === SolidModels._add_region_box!)
+    describe(x) = x isa Function ? string(nameof(x)) : repr(x)
+    operations = String[]
+    for (phase, ops) in (("postrender", postrender), ("post_fragment", post_fragment))
+        for op in ops
+            op[1] in boxes && continue
+            push!(operations, "$phase: " * join(map(describe, op), ", "))
+        end
+    end
+    for field in (
+        :bounding_layers,
+        :substrate_layers,
+        :levelwise_layers,
+        :wave_port_layers,
+        :indexed_layers,
+        :ignored_layers
+    )
+        push!(operations, "$field: " * repr(getfield(target, field)))
+    end
+    return operations
+end
 
 # Options of a solid-model render that select entity styles (such as `simulation=true`), which
 # a 2D render of the layout must share to give the same geometry.
@@ -278,10 +323,24 @@ function _layout_cell(sch::Schematic, target::SolidModelTarget, layers=nothing)
     return cell, layers
 end
 
-function _write_layout(path, sch::Schematic, target::SolidModelTarget)
-    cell, layers = _layout_cell(sch, target)
-    save(path, cell)
-    return layers
+# The bytes of a GDS file of `sch`'s layout (see `_layout_cell`), and its layers.
+function _layout_gds(sch::Schematic, target::SolidModelTarget, layers=nothing)
+    cell, layers = _layout_cell(sch, target, layers)
+    gds = mktempdir() do dir
+        file = joinpath(dir, "layout.gds")
+        save(file, cell)
+        return read(file)
+    end
+    return gds, layers
+end
+
+# The layout cell of the bytes of a GDS file of `_layout_gds`.
+function _load_layout(gds::Vector{UInt8})
+    return mktempdir() do dir
+        file = joinpath(dir, "layout.gds")
+        write(file, gds)
+        return load(file)["layout"]
+    end
 end
 
 """
@@ -298,13 +357,23 @@ next to the region, so it cannot check the rest of the environment's geometry: t
     above or below the region is compared everywhere. Each difference is reported by layer and
     position, with the ids of the schematic's nodes whose bounds hold it.
   - The target's layer stack, the parameters of its technology.
+  - The target's operations and layer roles (its `postrender_ops`, the `post_fragment_ops`
+    of its rendering options, its bounding, substrate, levelwise, wave port, indexed and
+    ignored layers), which shape the environment's 3D geometry beyond the layout, such as a
+    bridge's height. A difference is a warning, not an error: the operations are compared as
+    strings, which a function defined anew can change without changing the geometry, and
+    which an argument read from elsewhere can leave unchanged when the geometry changes.
 
-Anything else inside the region may change, new layers included. (The mesh order, Γ's geometric
-order, is checked by [`SolidModels.mesh_against_interface!`](@ref).) Like `render!`, it indexes
-the target's indexed layers of `sch` (`SchematicDrivenLayout.index_layer!`), so that the
-layout's groups are the rendered model's (such as `port_1`). A record written by another
-version of DeviceLayout can differ by changes of curve discretization or clipping, which the
-error then notes.
+Anything else inside the region may change, new layers included. Parts of `SolidModelComponent`s
+outside the region are not compared. (Γ's geometric order is the interface file's, at which
+[`SolidModels.mesh_against_interface!`](@ref) meshes.) Like `render!`, it indexes the target's
+indexed layers of `sch` (`SchematicDrivenLayout.index_layer!`), so that the layout's groups
+are the rendered model's (such as `port_1`). A record written by another version of
+DeviceLayout can differ by changes of curve discretization or clipping, which the error then
+notes.
+
+`render!(sm, sch, with_region(target, record))` runs this check before rendering, unless
+`check_design=false`.
 
 !!! warning "Experimental API"
 
@@ -342,12 +411,8 @@ function check_design!(
     for n in sort!(collect(setdiff(keys(zs), keys(layers))))
         layers[n] = maximum(values(layers); init=0) + 1
     end
-    cell, _ = _layout_cell(sch, target, layers)
-    current = mktempdir() do dir
-        save(joinpath(dir, "layout.gds"), cell)
-        return load(joinpath(dir, "layout.gds"))["layout"]
-    end
-    offline = load(record.layout_file)["layout"]
+    current = _load_layout(first(_layout_gds(sch, target, layers)))
+    offline = _load_layout(record.layout)
 
     x1, y1, z1, x2, y2, z2 = record.region.box
     band = ustrip(μm, 10atol)
@@ -369,6 +434,7 @@ function check_design!(
             )
         end
     end
+    _warn_operations(record, target)
     isempty(messages) && return nothing
     version = string(pkgversion(DeviceLayout))
     note =
@@ -382,6 +448,23 @@ function check_design!(
         join(messages, "\n  - ") *
         note
     )
+end
+
+# Warn if the target's operations (see `_target_operations`) differ from the record's.
+function _warn_operations(record::DesignRecord, target::SolidModelTarget)
+    operations = _target_operations(target)
+    operations == record.operations && return nothing
+    lines = [
+        ["  - offline only: $op" for op in setdiff(record.operations, operations)]
+        ["  - redesign only: $op" for op in setdiff(operations, record.operations)]
+    ]
+    isempty(lines) && push!(lines, "  - the same operations, in another order")
+    @warn "The target's operations differ from those of the offline design of the " *
+          "substructuring region \"$(record.region.name)\". The layout does not show such " *
+          "a change: if it changes the environment's geometry (such as the height of a " *
+          "bridge outside the region), rerun the offline run.\n" *
+          join(lines, "\n")
+    return nothing
 end
 
 # ", in <ids>" for the top-level nodes of `sch` whose bounds hold the point `p`, or "". Nodes

@@ -198,6 +198,7 @@ end
     @test cost.vertices - cost.edges + cost.triangles == 2
     @test cost.unknowns == cost.edges
     @test cost.bytes == 16 * cost.unknowns * (cost.unknowns + 1) ÷ 2
+    @test cost.online_bytes == 16 * cost.unknowns^2
     @test substructuring_cost(sm, region; nodal=true).unknowns == cost.vertices
     @test substructuring_cost(sm, region; order=2).unknowns ==
           2 * cost.edges + 2 * cost.triangles
@@ -207,12 +208,18 @@ end
 end
 
 @testitem "Design records" setup = [CommonTestSetup, QuietGmshSetup, SubstructuringSetup] begin
+    import JSON
     region = SubstructuringRegion(centered(Rectangle(200μm, 200μm)), (-100μm, 100μm))
     sm, sch = render_with_region(region)
     SolidModels.mesh_order(2)
-    path = joinpath(tdir, "strip_design.json")
+    dir = mktempdir()
+    path = joinpath(dir, "strip_design.json")
     @test write_design_record(path, sch, sm, target, region) == path
-    record = DesignRecord(path)
+    # One file, which reads alone elsewhere, as a workflow tool's copy of it does.
+    @test readdir(dir) == ["strip_design.json"]
+    copied = joinpath(mktempdir(), "record.json")
+    cp(path, copied)
+    record = DesignRecord(copied)
     @test record.region == region
     @test record.group_tags == SolidModels.physical_group_tags(sm)
     @test record.mesh_order == 2
@@ -222,11 +229,23 @@ end
         "thickness" => repr((; sim=500μm, chip=200μm))
     )
     @test record.devicelayout_version == string(pkgversion(DeviceLayout))
-    # The layout: a GDS layer for each group of 2D entities, by name.
+    # The target's operations and layer roles, the region's own operations left out.
+    @test record.operations == SchematicDrivenLayout._target_operations(target)
+    @test record.operations ==
+          SchematicDrivenLayout._target_operations(with_region(target, region))
+    @test "postrender: \"substrate\", union_geom!, (\"chip_extrusion\", 3)" in
+          record.operations
+    @test "substrate_layers: [:chip]" in record.operations
+    # The layout: a GDS layer for each group of 2D entities, by name, embedded.
     @test record.layout_layers == Dict("chip" => 1, "metal" => 2, "sim" => 3)
-    @test record.layout_file == joinpath(tdir, "strip_design_layout.gds")
-    layout = load(record.layout_file)["layout"]
+    layout = SchematicDrivenLayout._load_layout(record.layout)
     @test sort(unique(gdslayer.(layout.element_metadata))) == [1, 2, 3]
+    # A layout that differs from its checksum is told.
+    corrupt = JSON.parsefile(path)
+    corrupt["layout"]["sha256"] = repeat("0", 64)
+    corrupt_path = joinpath(dir, "corrupt.json")
+    open(io -> JSON.json(io, corrupt), corrupt_path, "w")
+    @test_throws "is corrupt" DesignRecord(corrupt_path)
     SolidModels.mesh_order(1)
 
     open(joinpath(tdir, "not_a_record.json"), "w") do io
@@ -368,12 +387,63 @@ end
                 @test tags[(k, dim)] == record.group_tags[(k, dim)]
             end
             @test tags[("region/pad", 2)] > gamma_attribute
+
+            # The attributes of both sides, for a configuration of the offline model and of the
+            # redesign written by one function: those outside the region from the record.
+            attrs = SolidModels.substructuring_attributes(sm, record)
+            offline_attrs = SolidModels.substructuring_attributes(offline, region)
+            offline_tags = SolidModels.physical_group_tags(offline)
+            @test attrs.interface == gamma_attribute
+            @test isnothing(offline_attrs.interface)
+            @test attrs.environment ==
+                  offline_attrs.environment ==
+                  sort([offline_tags[("substrate", 3)], offline_tags[("vacuum", 3)]])
+            @test attrs.region ==
+                  offline_attrs.region ==
+                  sort([tags[("region/substrate", 3)], tags[("region/vacuum", 3)]])
+            @test attrs.groups["metal"] ==
+                  offline_attrs.groups["metal"] ==
+                  [offline_tags[("metal", 2)], offline_tags[("region/metal", 2)]]
+            @test attrs.groups["deck"] == [offline_tags[("region/deck", 2)]]
+            @test attrs.groups["pad"] == [tags[("region/pad", 2)]]
+            @test !haskey(offline_attrs.groups, "pad")
+            @test !haskey(attrs.groups, "interface")
         end
+    end
+
+    @testset "render! checks the redesign against the record first" begin
+        record = DesignRecord(joinpath(tdir, "chip_design_2.json"))
+        sch = chip(redesign=true)
+        # A patch outside the region, which the condensed environment does not have.
+        render!(
+            sch.coordinate_system,
+            Rectangle(20μm, 20μm) + Point(-400μm, 200μm),
+            SemanticMeta(:metal)
+        )
+        sm = SolidModel("checked"; overwrite=true)
+        SolidModels.mesh_order(2)
+        @test_throws r"layer metal differs from the offline design near \(-0\.39 mm, 0\.21 mm\)" render!(
+            sm,
+            sch,
+            with_region(deck_target, record);
+            neighborhood=true
+        )
+        # Before rendering anything
+        @test isempty(gmsh.model.getEntities(3))
+        render!(
+            sm,
+            sch,
+            with_region(deck_target, record);
+            neighborhood=true,
+            check_design=false
+        )
+        @test haskey(SolidModels.physical_group_tags(sm), ("region/vacuum", 3))
     end
 
     @testset "a mismatch is told by its position" begin
         record = DesignRecord(joinpath(tdir, "chip_design_2.json"))
         interface_path = joinpath(tdir, "environment_interface_2.msh")
+        # Meshed at Γ's geometric order in the file, whatever the mesh order, with a message.
         sm = SolidModel("redesign"; overwrite=true)
         SolidModels.mesh_order(1)
         render!(
@@ -382,11 +452,15 @@ end
             with_region(deck_target, record);
             neighborhood=true
         )
-        @test_throws "SolidModels.mesh_order(2)" mesh_against_interface!(
-            sm,
-            record,
-            interface_path
-        )
+        result =
+            @test_logs (:info, r"meshing at geometric order 2") match_mode = :any mesh_against_interface!(
+                sm,
+                record,
+                interface_path
+            )
+        @test SolidModels.mesh_order() == 1
+        types = Set(t for f in result.faces for t in gmsh.model.mesh.getElements(f...)[1])
+        @test types == Set([9])  # 6-node triangles
         # The region shrunk in x: Γ's faces at x = ±100 μm are on no face of the boundary.
         small = SubstructuringRegion(centered(Rectangle(180μm, 200μm)), (-100μm, 100μm))
         small_record = DesignRecord(
@@ -396,7 +470,8 @@ end
             record.mesh_scale,
             record.mesh_grading,
             record.technology,
-            record.layout_file,
+            record.operations,
+            record.layout,
             record.layout_layers,
             record.devicelayout_version
         )
@@ -531,6 +606,24 @@ end
     @test isnothing(check_design!(design(), record, target))
     # Inside the region, anything may change.
     @test isnothing(check_design!(design(patch=true), record, target))
+    # The target's operations, which the layout does not show, are compared too: a
+    # difference is a warning.
+    @test_logs check_design!(design(), record, target)
+    raised = SolidModelTarget(
+        tech;
+        bounding_layers=[:sim],
+        substrate_layers=[:chip],
+        postrender_ops=[
+            target.postrenderer
+            ("raised", SolidModels.extrude_z!, ("metal", 1μm))
+        ],
+        retained_physical_groups=target.retained_physical_groups
+    )
+    @test_logs (:warn, r"redesign only: postrender: \"raised\", extrude_z!") check_design!(
+        design(),
+        record,
+        raised
+    )
     # Outside, nothing: told by layer and position
     @test_throws r"layer metal differs from the offline design near \(0\.41 mm, 0\.225 mm\)" check_design!(
         design(far=Point(400μm, 210μm)),
@@ -552,7 +645,9 @@ end
                 (; height=(; sim=-200μm), thickness=(; sim=600μm, chip=200μm))
             );
             bounding_layers=[:sim],
-            substrate_layers=[:chip]
+            substrate_layers=[:chip],
+            postrender_ops=target.postrenderer,
+            retained_physical_groups=target.retained_physical_groups
         )
     )
 
