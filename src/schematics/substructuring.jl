@@ -26,6 +26,8 @@ Fields:
     its layout and technology, as strings (see [`SchematicDrivenLayout.check_design!`](@ref));
   - `layout`, `layout_layers`: the offline layout, the bytes of a GDS file with a layer for
     each group of 2D entities the target renders (by number);
+  - `layout_beside`: the groups of the layout whose elements are all above or below the
+    region, which the environment holds everywhere, also inside the region's footprint;
   - `devicelayout_version`: the version of DeviceLayout that wrote the record.
 
 !!! warning "Experimental API"
@@ -42,6 +44,7 @@ struct DesignRecord
     operations::Vector{String}
     layout::Vector{UInt8}
     layout_layers::Dict{String, Int}
+    layout_beside::Vector{String}
     devicelayout_version::String
 end
 
@@ -77,6 +80,7 @@ function DesignRecord(path::AbstractString)
         String[op for op in record["operations"]],
         gds,
         Dict{String, Int}(layout["layers"]),
+        String[n for n in layout["beside"]],
         record["devicelayout"]
     )
 end
@@ -215,7 +219,17 @@ function write_design_record(
     target::SolidModelTarget,
     region::SolidModels.SubstructuringRegion
 )
-    gds, layers = _layout_gds(sch, target)
+    tags = SolidModels.physical_group_tags(sm)
+    any(((n, _),) -> SolidModels._isregion_group(region, n), keys(tags)) || throw(
+        ArgumentError(
+            "the model has no group of the substructuring region \"$(region.name)\": " *
+            "render it with `with_region(target, region)`"
+        )
+    )
+    flat = _flat_layout(sch, target)
+    zs = _layer_zs(flat, target)
+    layers = Dict(n => i for (i, n) in enumerate(sort!(collect(keys(zs)))))
+    gds = _layout_gds(flat, target, layers)
     x1, y1, z1, x2, y2, z2 = region.box
     # Named tuples keep the fields in order, the layout's bytes last.
     record = (;
@@ -227,8 +241,7 @@ function write_design_record(
             interface_meshsize=region.interface_meshsize
         ),
         group_tags=[
-            (; name=groupname, dim, tag) for ((groupname, dim), tag) in
-            sort!(collect(SolidModels.physical_group_tags(sm)))
+            (; name=groupname, dim, tag) for ((groupname, dim), tag) in sort!(collect(tags))
         ],
         mesh=(;
             order=round(Int, SolidModels.mesh_order()),
@@ -237,7 +250,12 @@ function write_design_record(
         ),
         technology=_technology_strings(target),
         operations=_target_operations(target),
-        layout=(; layers, sha256=bytes2hex(SHA.sha256(gds)), gds=Base64.base64encode(gds))
+        layout=(;
+            layers,
+            beside=sort!([n for (n, z) in zs if _beside(region, z)]),
+            sha256=bytes2hex(SHA.sha256(gds)),
+            gds=Base64.base64encode(gds)
+        )
     )
     open(io -> JSON.json(io, record; pretty=true), path, "w")
     return path
@@ -288,30 +306,38 @@ _entity_options(target::SolidModelTarget) = (;
     )...
 )
 
-# Index the target's indexed layers of `sch`, as `render!` does, so that the layout has the
-# group names (such as `port_1`) of the rendered model.
-function _index_layers!(sch::Schematic, target::SolidModelTarget)
+# The flattened layout of `sch`, its target's indexed layers indexed as `render!` indexes them,
+# so that the layout has the group names (such as `port_1`) of the rendered model.
+function _flat_layout(sch::Schematic, target::SolidModelTarget)
     for ly in indexed_layers(target)
         haskey(sch.index_dict, ly) || index_layer!(sch, ly)
     end
-    return sch
+    return flatten(sch.coordinate_system)
 end
 
-# The flattened layout of `sch`, each group of 2D entities `target` renders (by the group name
-# of the entity's metadata) on a GDS layer of its own, numbered in the order of the names.
-function _layout_cell(sch::Schematic, target::SolidModelTarget, layers=nothing)
-    _index_layers!(sch, target)
-    flat = flatten(sch.coordinate_system)
+# The z of the elements of each group of 2D entities of the flattened layout `flat` that
+# `target` renders (by the group name of the entity's metadata), in μm.
+function _layer_zs(flat, target::SolidModelTarget)
     groupname = _map_meta_fn(target)
-    names = String[]
+    zs = Dict{String, Vector{Float64}}()
     for (el, m) in zip(DeviceLayout.elements(flat), DeviceLayout.element_metadata(flat))
-        _is_1d(el) && continue
         n = groupname(m)
-        isnothing(n) || push!(names, n)
+        (_is_1d(el) || isnothing(n)) && continue
+        push!(get!(zs, n, Float64[]), ustrip(μm, layer_z(target, m)))
     end
-    if isnothing(layers)
-        layers = Dict(n => i for (i, n) in enumerate(sort!(unique(names))))
-    end
+    return zs
+end
+
+# Whether the elements at `zs` are all above or below the region's box.
+function _beside(region::SolidModels.SubstructuringRegion, zs)
+    z1, z2 = region.box[3], region.box[6]
+    return all(z -> !(z1 <= z <= z2), zs)
+end
+
+# The bytes of a GDS file of the flattened layout `flat`, each group of 2D entities `target`
+# renders on the GDS layer `layers` gives it (groups without one left out).
+function _layout_gds(flat, target::SolidModelTarget, layers)
+    groupname = _map_meta_fn(target)
     cell = Cell("layout", nm)
     options = _entity_options(target)
     for (el, m) in zip(DeviceLayout.elements(flat), DeviceLayout.element_metadata(flat))
@@ -320,18 +346,11 @@ function _layout_cell(sch::Schematic, target::SolidModelTarget, layers=nothing)
         (isnothing(n) || !haskey(layers, n)) && continue
         render!(cell, el, GDSMeta(layers[n], 0); options...)
     end
-    return cell, layers
-end
-
-# The bytes of a GDS file of `sch`'s layout (see `_layout_cell`), and its layers.
-function _layout_gds(sch::Schematic, target::SolidModelTarget, layers=nothing)
-    cell, layers = _layout_cell(sch, target, layers)
-    gds = mktempdir() do dir
+    return mktempdir() do dir
         file = joinpath(dir, "layout.gds")
         save(file, cell)
         return read(file)
     end
-    return gds, layers
 end
 
 # The layout cell of the bytes of a GDS file of `_layout_gds`.
@@ -399,29 +418,25 @@ function check_design!(
 
     # The layout, on the offline layers, a new layer on a number of its own, through a GDS
     # file as the offline layout, so that coordinates are rounded the same way.
-    flat = flatten(_index_layers!(sch, target).coordinate_system)
-    groupname = _map_meta_fn(target)
-    zs = Dict{String, Vector{Float64}}()
-    for (el, m) in zip(DeviceLayout.elements(flat), DeviceLayout.element_metadata(flat))
-        n = groupname(m)
-        (_is_1d(el) || isnothing(n)) && continue
-        push!(get!(zs, n, Float64[]), ustrip(μm, layer_z(target, m)))
-    end
+    flat = _flat_layout(sch, target)
+    zs = _layer_zs(flat, target)
     layers = copy(record.layout_layers)
     for n in sort!(collect(setdiff(keys(zs), keys(layers))))
         layers[n] = maximum(values(layers); init=0) + 1
     end
-    current = _load_layout(first(_layout_gds(sch, target, layers)))
+    current = _load_layout(_layout_gds(flat, target, layers))
     offline = _load_layout(record.layout)
 
-    x1, y1, z1, x2, y2, z2 = record.region.box
+    x1, y1, _, x2, y2, _ = record.region.box
     band = ustrip(μm, 10atol)
     inner = Rectangle(Point(x1 + band, y1 + band)μm, Point(x2 - band, y2 - band)μm)
     names = Dict(v => k for (k, v) in layers)
     for (meta, xor) in
         sort!(collect(xor2d_layerwise(offline, current)); by=p -> gdslayer(p[1]))
         n = names[gdslayer(meta)]
-        beside = all(z -> !(z1 <= z <= z2), get(zs, n, [0.0]))
+        # A layer all above or below the region is the environment's everywhere: as the
+        # redesign's elements tell, or the record for a layer the redesign no longer has.
+        beside = haskey(zs, n) ? _beside(record.region, zs[n]) : n in record.layout_beside
         outside = beside ? xor : difference2d(xor, inner)
         for piece in to_polygons(outside)
             isempty(offset(piece, -atol)) && continue

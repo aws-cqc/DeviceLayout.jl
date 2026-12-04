@@ -343,8 +343,16 @@ _without_schematic_options(kw) = (;
 # The rectangle of a redesigned substructuring region rendered with `neighborhood=true`, or
 # `nothing`.
 function _neighborhood(target::Target, kwargs)
-    get(kwargs, :neighborhood, get(target.rendering_options, :neighborhood, false)) ||
-        return nothing
+    neighborhood =
+        get(kwargs, :neighborhood, get(target.rendering_options, :neighborhood, false))
+    neighborhood isa Bool || throw(
+        ArgumentError(
+            "`neighborhood` of `render!(sm, sch, target)` is `true` or `false`, not " *
+            "$neighborhood: the region of a target from `with_region(target, record)` " *
+            "bounds the neighborhood (`render!(sm, cs; neighborhood)` takes a rectangle)"
+        )
+    )
+    neighborhood || return nothing
     region = get(target.rendering_options, :substructuring_region, nothing)
     isnothing(region) && throw(
         ArgumentError(
@@ -771,6 +779,14 @@ function SolidModels.render_conformal!(
 )
     sch.checked[] || error(
         "cannot render an unchecked Schematic. Run check!(sch::Schematic), or override by setting sch.checked[] = true (not recommended!)"
+    )
+    # The 2D conformal render runs no postrendering operations, so it would neither split a
+    # substructuring region off nor check a redesign.
+    any(op -> op[2] === SolidModels._add_region_box!, target.postrenderer) && throw(
+        ArgumentError(
+            "`render_conformal!` does not split a substructuring region off a model: " *
+            "render a target from `with_region` with `render!`"
+        )
     )
     DeviceLayout.reset_render_kwarg_warnings!()
     reopen_logfile(sch, :render_solidmodel)

@@ -178,6 +178,15 @@ end
         @test ("region/metal", 2) in t.rendering_options.retained_physical_groups
         @test t.retained_physical_groups === t.rendering_options.retained_physical_groups
     end
+
+    @testset "render_conformal! does not split a region" begin
+        region = SubstructuringRegion(centered(Rectangle(200μm, 200μm)), (-100μm, 100μm))
+        @test_throws "does not split a substructuring region" SolidModels.render_conformal!(
+            SolidModel("conformal"; overwrite=true),
+            strip_schematic(TestLogger()),
+            with_region(target, region)
+        )
+    end
 end
 
 @testitem "substructuring_cost counts Γ's mesh" setup =
@@ -229,6 +238,8 @@ end
         "thickness" => repr((; sim=500μm, chip=200μm))
     )
     @test record.devicelayout_version == string(pkgversion(DeviceLayout))
+    # The simulated area, at 200 μm below the chip's surface, is below the region.
+    @test record.layout_beside == ["sim"]
     # The target's operations and layer roles, the region's own operations left out.
     @test record.operations == SchematicDrivenLayout._target_operations(target)
     @test record.operations ==
@@ -246,6 +257,16 @@ end
     corrupt_path = joinpath(dir, "corrupt.json")
     open(io -> JSON.json(io, corrupt), corrupt_path, "w")
     @test_throws "is corrupt" DesignRecord(corrupt_path)
+    # The record of a model rendered without the region
+    plain = SolidModel("plain"; overwrite=true)
+    render!(plain, sch, target)
+    @test_throws "has no group of the substructuring region" write_design_record(
+        joinpath(dir, "plain.json"),
+        sch,
+        plain,
+        target,
+        region
+    )
     SolidModels.mesh_order(1)
 
     open(joinpath(tdir, "not_a_record.json"), "w") do io
@@ -413,6 +434,13 @@ end
 
     @testset "render! checks the redesign against the record first" begin
         record = DesignRecord(joinpath(tdir, "chip_design_2.json"))
+        # `neighborhood` is true or false: the region bounds it.
+        @test_throws "is `true` or `false`" render!(
+            SolidModel("rectangle"; overwrite=true),
+            chip(redesign=true),
+            with_region(deck_target, record);
+            neighborhood=centered(Rectangle(200μm, 200μm))
+        )
         sch = chip(redesign=true)
         # A patch outside the region, which the condensed environment does not have.
         render!(
@@ -461,6 +489,12 @@ end
         @test SolidModels.mesh_order() == 1
         types = Set(t for f in result.faces for t in gmsh.model.mesh.getElements(f...)[1])
         @test types == Set([9])  # 6-node triangles
+        # A model with a mesh already, against which Γ's could not be imposed
+        @test_throws "has a mesh already" mesh_against_interface!(
+            sm,
+            record,
+            interface_path
+        )
         # The region shrunk in x: Γ's faces at x = ±100 μm are on no face of the boundary.
         small = SubstructuringRegion(centered(Rectangle(180μm, 200μm)), (-100μm, 100μm))
         small_record = DesignRecord(
@@ -473,6 +507,7 @@ end
             record.operations,
             record.layout,
             record.layout_layers,
+            record.layout_beside,
             record.devicelayout_version
         )
         sm = SolidModel("small"; overwrite=true)
@@ -553,7 +588,11 @@ end
             SolidModels.mesh_order(order, 0)
             record = DesignRecord(record_path)
             render!(sm, slab_chip(), with_region(slab_target, record); neighborhood=true)
+            # Complete second-order elements whatever the option, as the file's
+            SolidModels.set_gmsh_option("Mesh.SecondOrderIncomplete", 1)
             result = mesh_against_interface!(sm, record, interface_path)
+            @test SolidModels.get_gmsh_number("Mesh.SecondOrderIncomplete") == 1
+            SolidModels.set_gmsh_option("Mesh.SecondOrderIncomplete", 0)
             @test result.quadrilaterals == quadrilaterals
             @test result.triangles == length(elements) - quadrilaterals
             # Γ's quadrilaterals and triangles, their second-order nodes and the centers of the
@@ -703,6 +742,14 @@ end
     @test isnothing(check_design!(top_design(0μm), DesignRecord(path), top_target))
     @test_throws r"layer top differs from the offline design near \(0\.0[0-9]+ mm, 0\.01 mm\)" check_design!(
         top_design(30μm),
+        DesignRecord(path),
+        top_target
+    )
+    # Also when the redesign has no element on that layer any more: the record tells that
+    # it is above the region.
+    @test "top" in DesignRecord(path).layout_beside
+    @test_throws r"layer top differs from the offline design near \(0\.01 mm, 0\.01 mm\)" check_design!(
+        design(),
         DesignRecord(path),
         top_target
     )

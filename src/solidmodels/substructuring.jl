@@ -437,24 +437,31 @@ end
                             group_tags=SolidModels.physical_group_tags(sm))
     mesh_against_interface!(sm::SolidModel, record::SchematicDrivenLayout.DesignRecord, path)
 
-Mesh `sm`, a redesign of `region` rendered with `SchematicDrivenLayout.with_region(target, record)`, against Γ as Palace discretized it, from its interface file `path`
-(`environment_interface.msh` among the offline run's outputs), and add the group of Γ's faces,
-[`SolidModels.interface_group`](@ref)`(region)`, with the file's tag.
+Mesh `sm`, a redesign of `region` rendered with
+`SchematicDrivenLayout.with_region(target, record)`, against Γ as Palace discretized it, from
+its interface file `path` (`environment_interface.msh` among the offline run's outputs), and
+add the group of Γ's faces, [`SolidModels.interface_group`](@ref)`(region)`, with the file's
+tag.
 
 The groups of `group_tags` (with a record, the offline model's) keep their tags, and the
 others, groups the offline model lacks, are numbered above Γ's tag: Palace gives the boundary
 attributes it generates itself (at material interfaces, then Γ's) the numbers above the
 offline mesh's, and a boundary condition on a new group must not apply to the collar's faces
-of these attributes. So write the solver's configuration of a redesign from
-`SolidModels.attributes(sm)` after meshing it against Γ.
+of these attributes. So write the solver's configuration of a redesign after meshing it
+against Γ, from [`SolidModels.substructuring_attributes`](@ref)`(sm, record)`, which also
+gives the tags of the groups outside the region.
 
 Γ's CAD faces are the faces of the model's boundary that the file's faces lie on. Γ's points,
 curves and faces get the file's nodes, each curve the edges of the file's faces along it, and
 the model is meshed against them, at the geometric order of the file, so that Γ comes out as
-in the file, its second-order nodes included (whatever `SolidModels.mesh_order()`, which it
-leaves unchanged, with a message if it differs: the online run needs the file's order). Γ's faces are triangles or quadrilaterals (the sides of a structured extrusion, along
-which Γ may run), against which the volume mesh has pyramids. Returns `(; model, faces, triangles, quadrilaterals)`: the ID of the condensed model the file names, Γ's CAD faces, and
-its numbers of triangles and quadrilaterals.
+in the file, its second-order nodes included. The order is the file's whatever
+`SolidModels.mesh_order()`, which is left unchanged, with a message if it differs: the online
+run needs the file's. Γ's mesh comes first, so a model that has a mesh already is rejected.
+Γ's faces are triangles or quadrilaterals (the sides of a structured extrusion, along which Γ
+may run), against which the volume mesh has pyramids.
+
+Returns `(; model, faces, triangles, quadrilaterals)`: the ID of the condensed model the file
+names, Γ's CAD faces, and its numbers of triangles and quadrilaterals.
 
 Errors name the position of a mismatch: a face of the file on no face of the model's boundary,
 an edge of the file's faces on no curve of Γ (so a face of Γ the file's faces do not cover),
@@ -472,6 +479,12 @@ function mesh_against_interface!(
     group_tags=physical_group_tags(sm)
 )
     gmsh.model.set_current(name(sm))
+    # Γ's curves are meshed first: a mesh cleared from the model would leave gmsh's state of
+    # its curves, to which the imposed curve meshes do not conform.
+    isempty(gmsh.model.mesh.getNodes(-1, -1, false, false)[1]) || error(
+        "the model has a mesh already: `mesh_against_interface!` meshes a redesign that has " *
+        "none, imposing Γ's mesh first (render the redesign again)"
+    )
     iface = _read_interface(path)
     iface.version == 1 ||
         error("the interface file $path is of version $(iface.version), not 1")
@@ -588,11 +601,15 @@ function mesh_against_interface!(
         )
     end
 
-    element_order = get_gmsh_number("Mesh.ElementOrder")
-    only_empty = get_gmsh_number("Mesh.MeshOnlyEmpty")
+    options = Dict(
+        k => get_gmsh_number(k) for
+        k in ("Mesh.ElementOrder", "Mesh.MeshOnlyEmpty", "Mesh.SecondOrderIncomplete")
+    )
     try
         set_gmsh_option("Mesh.ElementOrder", 1)
         set_gmsh_option("Mesh.MeshOnlyEmpty", 1)
+        # Complete second-order elements, as Palace's (9 nodes on a quadrilateral)
+        set_gmsh_option("Mesh.SecondOrderIncomplete", 0)
         tags = Dict{Int, Int}()
         _add_interface_nodes!(tags, owner, coords, (0, 1))
         for (c, edges) in lines
@@ -627,8 +644,9 @@ function mesh_against_interface!(
         gmsh.model.mesh.generate(3)
         order == 2 && _set_interface_order2!(faces, elements, ncorners, coords)
     finally
-        set_gmsh_option("Mesh.ElementOrder", element_order)
-        set_gmsh_option("Mesh.MeshOnlyEmpty", only_empty)
+        for (k, v) in options
+            set_gmsh_option(k, v)
+        end
     end
     sm[gamma] = faces
     pinned = Dict{Tuple{String, Int}, Int}(

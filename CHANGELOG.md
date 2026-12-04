@@ -47,7 +47,9 @@ The format of this changelog is based on
     offline model lacks numbered above it, clear of the boundary attributes Palace
     generates. Γ's faces may be quadrilaterals, where Γ runs along the sides of a structured
     extrusion (`extrude_z!` with `num_elements` and `recombine`), which the box may not cut
-    through.
+    through. A model that has a mesh already is rejected, as Γ's is imposed first, and
+    `render_conformal!` rejects a target from `with_region`, as it runs no postrendering
+    operations to split the region off.
   - `render!(sm::SolidModel, ...)` accepts `neighborhood`, a `Rectangle`: only the elements
     whose bounds meet it are added to the model, while the mesh-size control points come
     from all elements, so that the mesh sizes near it are those of a render of the whole.
