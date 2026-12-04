@@ -69,6 +69,7 @@ import ..Paths: setα0p0!, setp0!, Route, RouteRule, route!
 import ..CoordinateSystems: append_coordsys!
 import ..SolidModels
 import ..SolidModels: render_conformal!
+import ..SolidModels.ConformalRender: Prisms, union_prisms, clip_to_section, render_slabs!
 
 export Component,
     BasicComponent, ComponentNode, GDSComponent, RouteComponent, Spacer, WeatherVane
@@ -132,7 +133,7 @@ export ParameterSet,
     load_parameter_set
 export ProcessTechnology, SimulationTarget, ArtworkTarget, SolidModelTarget
 export base_variant, flipchip!, map_metadata!, @composite_variant, @variant
-export render_conformal!, union_geom2d!, difference_geom2d!
+export render_conformal!, union_geom2d!, difference_geom2d!, combine_groups
 
 """
     const Component = AbstractComponent{typeof(1.0UPREFERRED)}

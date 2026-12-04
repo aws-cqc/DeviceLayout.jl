@@ -373,6 +373,12 @@ with the new groups. (No entities are deleted, just the group entries.)
 function Base.setindex!(sm::SolidModel, dimtags, groupname::String)
     gmsh.model.set_current(name(sm))
     _synchronize!(sm) # Need to synchronize to add elements to physical group
+    return set_group!(sm, dimtags, groupname)
+end
+
+# `sm[groupname] = dimtags` for a model that is already synchronized, so that many groups can
+# be set with one synchronization
+function set_group!(sm::SolidModel, dimtags, groupname::String)
     # Set the group for each dimension
     for dim in unique(first.(dimtags))
         tags = last.(dimtags[first.(dimtags) .== dim])
