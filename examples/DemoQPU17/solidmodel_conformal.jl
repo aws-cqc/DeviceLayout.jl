@@ -4,14 +4,15 @@
 # `SolidModelTarget`, but with `render_conformal!` instead of `render!`:
 #
 #     render!(sm, schematic, target)            # a fragment pass makes shared boundaries conformal
-#     render_conformal!(sm, schematic, target)  # an edge cache does, without a fragment pass
+#     render_conformal!(sm, schematic, target)  # shared faces and edges do, without a fragment pass
 #
-# `render_conformal!` forms the 2D groups with the target's `prerender_ops`
-# (`union_geom2d!` / `difference_geom2d!`) instead of its `postrender_ops`, nodes shared
-# boundaries with `split_t_junctions!`, splits self-touching contours with `split_pinches`,
-# and emits the groups through the geometry-level `render_conformal!`.
-# Fabrication-only fill (`not_simulated`) is dropped for the simulation model, as in
-# `render!`.
+# `render_conformal!` forms the metal, substrate and vacuum with the target's
+# `prerender_ops` (`union_geom2d!` / `difference_geom2d!` on 2D groups, `combine_groups` /
+# `SolidModels.exclude_groups` on the technology's extrusions) instead of its
+# `postrender_ops`. It emits the faces of each plane between slabs of the model through an
+# edge cache, builds the walls between the volumes of each slab on the curves of those
+# faces, and bounds each volume by its faces and walls. Fabrication-only fill
+# (`not_simulated`) is dropped for the simulation model, as in `render!`.
 #
 # To run this script:
 #
@@ -24,9 +25,9 @@
 #     sm = qpu17_solidmodel_conformal(schematic, target)
 #     DeviceLayout.save(joinpath(@__DIR__, "qpu17_conformal.xao"), sm)
 #
-# `render_conformal!(sm, schematic, target)` is experimental. It renders 2D geometry only:
-# the metal, ports and lumped elements. The target's 3D operations (substrate and vacuum
-# extrusion, bridges) are not run.
+# `render_conformal!(sm, schematic, target)` is experimental. It renders the vacuum,
+# substrate, metal, ports, lumped elements and exterior boundary, but not the target's
+# bridges or wave ports.
 
 using DeviceLayout,
     .SchematicDrivenLayout,
