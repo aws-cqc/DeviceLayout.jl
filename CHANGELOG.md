@@ -6,6 +6,14 @@ The format of this changelog is based on
 
 ## Unreleased
 
+### Changed
+
+  - Polygon clipping and offsetting use
+    [Clipper2 3.0.0](https://github.com/PolyClipping/Clipper2/wiki/Changes#version-300),
+    through Clipper.jl 0.8, instead of 2.0.1. The DemoQPU17 example renders identically.
+    Some rare Clipper2 edge-caase bugs (see 1.24.0) are fixed or much rarer, and again
+    most clipping operations are faster.
+
 ### Fixed
 
   - `render!` and `render_conformal!` render `Paths.BSpline` curves exactly. These include

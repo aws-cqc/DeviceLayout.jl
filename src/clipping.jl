@@ -607,8 +607,8 @@ function _offset(
 ) where {T <: Union{Int64, Unitful.Quantity{Int64}}}
     d = Float64(ustrip(delta))
     # Clipper1 compat: open and joined paths give nothing for `d < 0.5`, where Clipper1 gave
-    # nothing or a sliver under a grid unit. Clipper2 offsets them by `abs(d)`, and returns
-    # them unchanged when `abs(d) < 0.5`.
+    # nothing or a sliver under a grid unit. Clipper2 offsets them by `abs(d)`, and gives
+    # nothing when `abs(d) < 0.5`.
     e != Clipper.EndTypeClosedPolygon && d < 0.5 && return Polygon{T}[]
     # Clipper1 compat: the tolerance is capped at `abs(d) / 4`, as the docstring states.
     # Clipper2 caps it at `abs(d)`, which makes round joins coarser for small `d`, and picks
@@ -619,19 +619,12 @@ function _offset(
     # Clipper1 compat: all paths together take their orientation from the lowest one, so a
     # hole passed as its own polygon is offset as a hole. One batch is one Clipper2 group,
     # which does that; added one by one, each path would be its own group.
-    # Clipper1 compat: closed paths of zero area give nothing. Clipper2 grows them by
-    # `abs(d)` whatever the sign of `d`, so they are left out.
+    # Clipper1 compat: closed paths of zero area give nothing. Clipper2 grows them when
+    # `d > 0`, and some, such as a symmetric bowtie, when `d < 0` too, so they are left out.
     paths = [s0.p for s0 in s if e != Clipper.EndTypeClosedPolygon || !_zero_area(s0)]
     Clipper.add_paths!(c, paths, j, e)
     result = Clipper.execute(c, d)
-    # Clipper1 compat: outer contours come back counterclockwise, which the rest of this
-    # function and its callers rely on. Clipper2 2.0.1 orients its output like the group's
-    # lowest path, and later versions orient outer contours counterclockwise. The contour
-    # of largest area is an outer contour, so its orientation says which of the two this is.
-    if e == Clipper.EndTypeClosedPolygon && !isempty(result)
-        outer = argmax(p -> abs(Clipper.area(p)), result)
-        Clipper.is_positive(outer) || foreach(reverse!, result)
-    end
+
     polys = [Polygon(reinterpret(Point{T}, p)) for p in result]
     # Fast path: single or zero contours cannot contain holes
     if length(polys) <= 1
