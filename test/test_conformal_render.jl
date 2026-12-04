@@ -1862,6 +1862,28 @@ end
         end
     end
 
+    @testset "extrudes primitives in other coordinates than the schematic's" begin
+        # The path's segments promote its μm and nm to m, and the schematic is in nm
+        cs = CoordinateSystem("path_extrusion", nm)
+        trace = Path(0nm, 0nm)
+        straight!(trace, 100μm, Paths.SimpleTrace(10μm))
+        place!(cs, trace, :trace)
+        target = SolidModelTarget(
+            ProcessTechnology((;), (; thickness=(; trace=2μm)));
+            prerender_ops=[("trace_up", SolidModels.extrude_z!, ("trace", 1μm))],
+            retained_physical_groups=[("trace_extrusion", 3), ("trace_up", 3)]
+        )
+        sm = SolidModel("slabs_path_extrusion"; overwrite=true)
+        SolidModels.set_gmsh_option("General.Verbosity", 0)
+        try
+            render_conformal!(sm, schematic_of(cs), target)
+            @test mass(sm, "trace_extrusion", 3) ≈ 100 * 10 * 2 rtol = 1e-9
+            @test mass(sm, "trace_up", 3) ≈ 100 * 10 * 1 rtol = 1e-9
+        finally
+            gmsh.finalize()
+        end
+    end
+
     @testset "matches render!" begin
         stock_ops = [
             (
@@ -2065,17 +2087,21 @@ end
                 gmsh.finalize()
             end
         end
-        # A missing group is logged, and gives an empty 3D group
+        # A missing group is logged, and gives an empty 3D group, along which no mesh sizes
+        # are repeated
         groups = Dict{Tuple{String, Int}, Any}()
+        extrusions = Tuple{String, Any}[]
         @test_logs (:info, r"\(x, 2\) is not a group") SchematicDrivenLayout._run_prerender_ops!(
             groups,
             [("x_extrusion", SolidModels.extrude_z!, ("x", 2μm))];
             zs_by_group=Dict{String, Vector{typeof(1.0μm)}}(),
             by_plane=Dict{String, Dict{typeof(1.0μm), Vector{Any}}}(),
             extruded=Dict{String, Prisms{typeof(1.0μm)}}(),
-            op_outputs=Set{Tuple{String, Int}}()
+            op_outputs=Set{Tuple{String, Int}}(),
+            extrusions
         )
         @test isempty(groups[("x_extrusion", 3)])
+        @test isempty(extrusions)
     end
 
     @testset "gives each hole of a sheet to the region that contains it" begin
@@ -2142,6 +2168,90 @@ end
             # Every shell is outward the first time it is sewn
             @test stats.orientation_retries == 0
             test_conformal()
+        finally
+            gmsh.finalize()
+        end
+    end
+
+    @testset "builds walls whose tops are off vertical" begin
+        # A bump between the chips of a flipchip, whose circle the metal's edge crosses on
+        # each chip. Where vertical noding splits the circle in one plane next to a crossing
+        # of the metal's clipped outline in the other, a wall between two lines has its top
+        # up to the vertex merge tolerance off vertical, so it isn't planar.
+        flipchip = ProcessTechnology(
+            (;),
+            (;
+                chip_thicknesses=[100μm, 100μm],
+                flipchip_gaps=[80μm],
+                height=(; simulated_area=-200μm),
+                thickness=(; simulated_area=480μm, chip_area=[100μm, 100μm], bump=80μm)
+            )
+        )
+        cs = CoordinateSystem("bump")
+        place!(cs, centered(Rectangle(300μm, 300μm)), :simulated_area)
+        for level = 1:2
+            place!(cs, centered(Rectangle(200μm, 200μm)), SemanticMeta(:chip_area; level))
+        end
+        place!(cs, centered(Rectangle(156μm, 156μm)), SemanticMeta(:metal; level=1))
+        place!(cs, centered(Rectangle(164μm, 164μm)), SemanticMeta(:metal; level=2))
+        place!(cs, Circle(Point(-75.0μm, -40.0μm), 15μm), SemanticMeta(:bump; level=1))
+        ops = [
+            (
+                "substrate",
+                combine_groups,
+                (["chip_area_L1_extrusion", "chip_area_L2_extrusion"], 3)
+            ),
+            (
+                "vacuum",
+                SolidModels.exclude_groups,
+                ("simulated_area_extrusion", ["substrate", "bump_extrusion"], 3)
+            )
+        ]
+        target = SolidModelTarget(
+            flipchip;
+            bounding_layers=[:simulated_area],
+            substrate_layers=[:chip_area],
+            levelwise_layers=[:chip_area, :metal],
+            prerender_ops=ops,
+            retained_physical_groups=[
+                ("vacuum", 3),
+                ("substrate", 3),
+                ("metal_L1", 2),
+                ("metal_L2", 2)
+            ]
+        )
+        sm = SolidModel("slabs_off_vertical"; overwrite=true)
+        SolidModels.set_gmsh_option("General.Verbosity", 0)
+        try
+            render_conformal!(sm, schematic_of(cs), target)
+            @test any(surfaces()) do t
+                return gmsh.model.getType(2, t) == "BSpline surface" && all(
+                    ((_, c),) -> gmsh.model.getType(1, abs(c)) == "Line",
+                    gmsh.model.getBoundary([(2, t)], false, false, false)
+                )
+            end
+            @test mass(sm, "substrate", 3) ≈ 2 * 200^2 * 100 rtol = 1e-9
+            # The bump's wall is in part over a polyline, where the metal crosses it
+            @test mass(sm, "vacuum", 3) ≈ 300^2 * 480 - 2 * 200^2 * 100 - π * 15^2 * 80 rtol =
+                1e-6
+            test_conformal()
+        finally
+            gmsh.finalize()
+        end
+    end
+
+    @testset "adds to the groups the model has" begin
+        # As `render!` adds to them
+        block = Prisms(0.0μm, 10.0μm, [square(20μm)])
+        sheets = Dict("top" => (10.0μm, [square(10μm)]))
+        sm = SolidModel("slabs_twice"; overwrite=true)
+        SolidModels.set_gmsh_option("General.Verbosity", 0)
+        try
+            for _ = 1:2
+                render_slabs!(sm, sheets, Dict("block" => block), block)
+            end
+            @test length(entitytags(sm["block", 3])) == 2
+            @test length(entitytags(sm["top", 2])) == 2
         finally
             gmsh.finalize()
         end
@@ -2455,6 +2565,12 @@ end
                 sm,
                 schematic_of(cs),
                 slab_target(volume_ops[1:1])
+            )
+            # also where only 2D groups are emitted, which they would clip
+            @test_throws r"bounding layers" render_conformal!(
+                sm,
+                schematic_of(cs),
+                slab_target([]; retained_physical_groups=[("chip_area", 2)])
             )
             # A part of the domain in no group and no other extrusion isn't a void: here no
             # operation forms the vacuum

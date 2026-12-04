@@ -116,20 +116,24 @@
         place!(cs, centered(Rectangle(10μm, 10μm)), :a)
         g = SchematicGraph("deprecations_conformal")
         add_node!(g, SchematicDrivenLayout.BasicComponent(cs))
-        sch = SchematicDrivenLayout.plan(g; log_dir=nothing)
-        SchematicDrivenLayout.check!(sch)
         target = SchematicDrivenLayout.SolidModelTarget(
             SchematicDrivenLayout.ProcessTechnology((;), (;))
         )
         sm = SolidModel("deprecations_conformal"; overwrite=true)
         order = SolidModels.mesh_order()
         try
-            @test_deprecated SolidModels.render_conformal!(
-                sm,
-                sch,
-                target;
-                meshing_parameters=SolidModels.MeshingParameters(mesh_order=2)
-            )
+            # The schematic is made inside `@test_deprecated`, since its logger forwards to the
+            # logger current when it is made
+            @test_deprecated begin
+                sch = SchematicDrivenLayout.plan(g; log_dir=nothing)
+                SchematicDrivenLayout.check!(sch)
+                SolidModels.render_conformal!(
+                    sm,
+                    sch,
+                    target;
+                    meshing_parameters=SolidModels.MeshingParameters(mesh_order=2)
+                )
+            end
             @test SolidModels.mesh_order() == 2
         finally
             SolidModels.mesh_order(order)
