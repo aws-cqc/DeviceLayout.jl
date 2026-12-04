@@ -294,13 +294,15 @@ function _place_merges!(sm, filename, proto, file_groups, transforms, zs, place_
     return placed, push!(last.(merges), file_groups)
 end
 
-# Re-register groups stripped by a `.xao` merge through `setindex!`, which allocates fresh
-# tags. The dict's stale entries are removed first so `setindex!` does not try to delete a tag
-# that no longer exists.
+# Re-register groups stripped by a `.xao` merge as `setindex!` would, which allocates fresh
+# tags. The dict's stale entries are removed first so it does not try to delete a tag that no
+# longer exists. One synchronize covers all of them.
 function _restore_groups!(sm::SolidModel, groups)
+    gmsh.model.set_current(name(sm))
+    _synchronize!(sm)
     for (d, nm, tags) in groups
         delete!(dimgroupdict(sm, d), nm)
-        sm[nm] = [(d, t) for t in tags]
+        _set_group!(sm, [(d, t) for t in tags], nm)
     end
 end
 
@@ -315,7 +317,7 @@ _per_copy(x, n, kw) = fill(x, n)
 
 # Register `name => dimtags` entries, merging entries with the same name into one group.
 # Names may be `Symbol`s, as for `sm[name] = ...`. They are registered in order of first
-# appearance so group tags are deterministic.
+# appearance so group tags are deterministic. One synchronize covers all of them.
 function _register_merged!(sm::SolidModel, entries)
     merged = Dict{String, Vector{Tuple{Int32, Int32}}}()
     order = String[]
@@ -324,8 +326,10 @@ function _register_merged!(sm::SolidModel, entries)
         haskey(merged, key) || (push!(order, key); merged[key] = Tuple{Int32, Int32}[])
         append!(merged[key], dts)
     end
+    gmsh.model.set_current(name(sm))
+    _synchronize!(sm)
     for nm in order
-        sm[nm] = merged[nm]
+        _set_group!(sm, merged[nm], nm)
     end
 end
 

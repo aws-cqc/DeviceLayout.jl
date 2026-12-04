@@ -999,9 +999,17 @@ end
         fuse!(g, sp1 => :p1_east, conn => :west).id,
         fuse!(g, sp2 => :p1_east, conn => :west).id
     ]
+    # A trace at z = 0 running under all three cubes, so the cubes have a neighbour to be
+    # made conformal with.
+    trace = Path(; metadata=SemanticMeta(:metal))
+    straight!(trace, 200μm, Paths.Trace(4μm))
+    fuse!(g, sp1 => :p0_west, trace => :p0)
     sch = plan(g; log_dir=nothing)
     check!(sch)
-    tech = ProcessTechnology((; conn=GDSMeta()), (; height=(; conn=0μm)))
+    tech = ProcessTechnology(
+        (; conn=GDSMeta(), metal=GDSMeta(1)),
+        (; height=(; conn=0μm, metal=0μm))
+    )
     sm = SolidModel("smcn"; overwrite=true)
     render!(sm, sch, SolidModelTarget(tech))
 
@@ -1077,8 +1085,22 @@ end
     @test length(near.post_fragment) == 2      # one batched import, one fragment_near!
     @test last(near.post_fragment)[3] == (ids,)
     smnear = SolidModel("smcn_near"; overwrite=true)
-    render!(smnear, sch, SolidModelTarget(tech); component_fragment=:near)
+    # The trace overlaps each cube's bottom face, so `fragment_near!` has work to do and
+    # does not warn that the region is empty.
+    @test_logs min_level = Logging.Warn render!(
+        smnear,
+        sch,
+        SolidModelTarget(tech);
+        component_fragment=:near
+    )
     @test all(id -> hasgroup(smnear, id, 3) && hasgroup(smnear, "$(id)_pin", 2), ids)
+    # Each cube now shares a face with the trace: the fragment split the trace at the cube
+    # footprints and reused those pieces as the cubes' bottom faces.
+    metal = Set(t for (_, t) in dimtags(smnear["metal", 2]))
+    for id in ids
+        faces = gmsh.model.getBoundary(dimtags(smnear[id, 3]), false, false, false)
+        @test any(abs(t) in metal for (_, t) in faces)
+    end
 end
 
 @testitem "SolidModelComponent placement: rotation and layer z" setup =
