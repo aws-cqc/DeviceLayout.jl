@@ -18,6 +18,10 @@ The format of this changelog is based on
     ([#393](https://github.com/aws-cqc/DeviceLayout.jl/issues/393)). The flip is a half-turn
     about the x axis, so analytic surfaces and volumes are kept, and a `.xao` file's physical
     groups are assigned after it. The multi-placement form takes one value per copy.
+  - `SolidModels.fragment_near!` takes `dim`, the dimension of its object groups (3 by
+    default). With `dim=2` or `dim=1`, it imprints surfaces or curves, such as a port face,
+    into a model that is already conformal, and every group keeps its entities
+    ([#390](https://github.com/aws-cqc/DeviceLayout.jl/issues/390)).
 
 ### Changed
 
