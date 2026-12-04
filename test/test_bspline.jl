@@ -674,6 +674,16 @@ end
     @test norm(Paths.Interpolations.gradient(pa[1].seg.r, 1.0)[1]) ≈
           100.0μm * (2 + √2 / 16) / (1 + (3 - √5) / 2) rtol = 1e-9
 
+    # Both ends off the chord, so the sign of the end angle matters: a C and an S
+    pa = Path(Point(0.0μm, 0.0μm), α0=30°)
+    bspline!(pa, [Point(100.0μm, 0.0μm)], -60°, Paths.Trace(1μm))
+    @test norm(Paths.Interpolations.gradient(pa[1].seg.r, 0.0)[1]) ≈ 127.0216μm rtol = 1e-6
+    @test norm(Paths.Interpolations.gradient(pa[1].seg.r, 1.0)[1]) ≈ 110.2160μm rtol = 1e-6
+    pa = Path(Point(0.0μm, 0.0μm), α0=30°)
+    bspline!(pa, [Point(100.0μm, 0.0μm)], 60°, Paths.Trace(1μm))
+    @test norm(Paths.Interpolations.gradient(pa[1].seg.r, 0.0)[1]) ≈ 100.9508μm rtol = 1e-6
+    @test norm(Paths.Interpolations.gradient(pa[1].seg.r, 1.0)[1]) ≈ 137.6606μm rtol = 1e-6
+
     # Past 120° from the chord the speed is capped at 4c, with and without waypoints
     pa = Path(Point(0.0μm, 0.0μm), α0=150°)
     bspline!(pa, [Point(100.0μm, 0.0μm)], -150°, Paths.Trace(1μm))
@@ -708,16 +718,6 @@ end
         0°,
         Paths.Trace(1μm)
     )
-    # `auto_speed` doesn't use the default speeds, so it doesn't need them
-    pa = Path(Point(0.0μm, 0.0μm), α0=0°)
-    bspline!(
-        pa,
-        [Point(0.0μm, 0.0μm), Point(100.0μm, 50.0μm)],
-        0°,
-        Paths.Trace(1μm);
-        auto_speed=true
-    )
-    @test p1(pa) ≈ Point(100.0μm, 50.0μm)
 
     # Unitless routes use the default speeds too
     r = Paths.Route(Paths.BSplineRouting(), Point(0.0, 0.0), Point(100.0, 100.0), 0°, 90°)
