@@ -373,6 +373,14 @@ with the new groups. (No entities are deleted, just the group entries.)
 function Base.setindex!(sm::SolidModel, dimtags, groupname::String)
     gmsh.model.set_current(name(sm))
     _synchronize!(sm) # Need to synchronize to add elements to physical group
+    return _set_group!(sm, dimtags, groupname)
+end
+Base.setindex!(sm::SolidModel, dimtags, name::Symbol) = setindex!(sm, dimtags, string(name))
+
+# `setindex!` without the synchronize, for registering many groups after one synchronize.
+# Physical groups live in the gmsh model rather than the OCC kernel, so adding them does not
+# make the model stale again. The caller must synchronize first and keep `sm` current.
+function _set_group!(sm::SolidModel, dimtags, groupname::String)
     # Set the group for each dimension
     for dim in unique(first.(dimtags))
         tags = last.(dimtags[first.(dimtags) .== dim])
@@ -394,7 +402,6 @@ function Base.setindex!(sm::SolidModel, dimtags, groupname::String)
         end
     end
 end
-Base.setindex!(sm::SolidModel, dimtags, name::Symbol) = setindex!(sm, dimtags, string(name))
 
 """
     get(sm::SolidModel, name, dim, default::AbstractPhysicalGroup)
