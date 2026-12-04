@@ -498,7 +498,7 @@ end
 
 """
     bspline!(p::Path{T}, nextpoints, α_end, sty::Style=nextstyle(p);
-        endpoints_speed=2500.0 * DeviceLayout.onemicron(T),
+        endpoints_speed=nothing,
         endpoints_curvature=nothing,
         auto_speed=false,
         auto_curvature=false,
@@ -510,6 +510,23 @@ The interpolation reaches `nextpoints[end]` making the angle `α_end` with the p
 The `endpoints_speed` is "how fast" the interpolation leaves and enters its endpoints. Higher
 speed means that the start and end angles are approximately `α1(p)` and `α_end` over a longer
 distance.
+
+By default (`endpoints_speed=nothing`), each endpoint's speed is set from the span next to it,
+so the shape doesn't depend on the curve's scale:
+
+  - Without waypoints, the speeds are those of Hobby's method, from the length `c` of the chord
+    and the angles that the start and end directions make with it. When both directions make
+    the same angle `θ` with the chord, the speed at each end is `2c/(1 + cos θ)`. If the curve
+    is also symmetric about the chord's perpendicular bisector, it is the cubic approximation
+    of the circular arc through both endpoints.
+  - With waypoints, the speed at each end is `m * 2c/(1 + cos α)` for a spline of `m` spans,
+    where `c` is the length of the end's span and `α` is the angle between the endpoint
+    direction and that span. The factor `m` is there because speeds are per unit of the spline
+    parameter, which runs over all spans.
+  - The speeds are at most `4c` (`m * 4c` with waypoints).
+  - The default applies to both ends. To set the speed at only one end, give both.
+  - A first or last span of zero length has no direction to estimate from, so the default
+    throws. Remove the repeated point.
 
 If `auto_speed` is `true`, then `endpoints_speed` is ignored. Instead, the
 endpoint speeds are optimized to make curvature changes gradual as possible
@@ -532,7 +549,7 @@ function bspline!(
     nextpoints,
     α_end,
     sty::Style=nextstyle(p);
-    endpoints_speed=2500.0 * DeviceLayout.onemicron(T),
+    endpoints_speed=nothing,
     endpoints_curvature=nothing,
     auto_speed=false,
     auto_curvature=false,
@@ -544,7 +561,14 @@ function bspline!(
     ps = [p1(p)]
     append!(ps, nextpoints)
     tangent_scale = 1 / (length(ps) - 1) # From scaling interpolation from i=1:length(ps) => t=0..1
-    t0, t1 = _bspline_tangents(tangent_scale, α1(p), α_end, endpoints_speed)
+    speeds = if auto_speed
+        oneunit(T) # Only sets the directions; the optimization starts from the chord lengths
+    elseif isnothing(endpoints_speed)
+        _angle_corrected_speeds(ps, α1(p), α_end)
+    else
+        endpoints_speed
+    end
+    t0, t1 = _bspline_tangents(tangent_scale, α1(p), α_end, speeds)
     seg = BSpline(ps, t0, t1)
     auto_curvature && (endpoints_curvature = _last_curvature(p))
     if auto_speed
@@ -567,6 +591,42 @@ function _bspline_tangents(scale, dir0, dir1, speed0::Coordinate, speed1=speed0)
     t0 = scale * speed0 * Point(cos(dir0), sin(dir0))
     t1 = scale * speed1 * Point(cos(dir1), sin(dir1))
     return t0, t1
+end
+
+function _angle_corrected_speeds(ps, dir0, dir1)
+    (iszero(ps[2] - ps[1]) || iszero(ps[end] - ps[end - 1])) && error(
+        "A BSpline's first or last span has zero length, so the default `endpoints_speed` has no direction to estimate from; remove the repeated point."
+    )
+    c0, θ = _length_and_angle(ps[2] - ps[1], dir0)
+    c1, (cφ, sφ) = _length_and_angle(ps[end] - ps[end - 1], dir1)
+    φ = (cφ, -sφ) # Hobby measures the end angle from the end direction to the chord
+    length(ps) == 2 && return (c0 * _hobby_velocity(θ, φ), c1 * _hobby_velocity(φ, θ))
+    # With waypoints, each end span's other direction is unknown, so take the end as part of a
+    # circular arc. Speeds are per unit of the spline parameter `t`, which covers all
+    # `length(ps) - 1` spans, so a span of length `c` contributes `(length(ps) - 1) * c`.
+    m = length(ps) - 1
+    return (m * c0 * _hobby_velocity(θ, θ), m * c1 * _hobby_velocity(φ, φ))
+end
+
+# The length of `chord` and `(cos α, sin α)` for the angle `α` from `chord` to direction `dir`
+function _length_and_angle(chord, dir)
+    c = norm(chord)
+    u = chord / c
+    d = Point(cos(dir), sin(dir))
+    return c, (u.x * d.x + u.y * d.y, u.x * d.y - u.y * d.x)
+end
+
+# Hobby's velocity (J. D. Hobby, "Smooth, easy to compute interpolating splines", Discrete Comput.
+# Geom. 1, 1986), as in METAFONT: the Hermite speed, in chord lengths, at the end with angle `θ`
+# to the chord when the other end has `φ`, each given as `(cos, sin)`. With `θ = φ` it is
+# `2/(1 + cos θ)`, the speed of the cubic approximation of a circular arc. The cap of 4 is the
+# one-angle formula's value at 120°, as with waypoints. It is tighter than METAFONT's, which caps
+# the control-point offset (a third of this speed) at 4: on U-turns, speeds up to 12c mostly made
+# the curvature-change objective of `auto_speed` worse or infinite.
+function _hobby_velocity((cθ, sθ), (cφ, sφ))
+    num = 2 + √2 * (sθ - sφ / 16) * (sφ - sθ / 16) * (cθ - cφ)
+    den = 1 + (√5 - 1) / 2 * cθ + (3 - √5) / 2 * cφ
+    return num >= 4den ? 4.0 : num / den
 end
 
 """

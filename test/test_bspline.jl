@@ -350,14 +350,22 @@ end
 end
 
 @testitem "BSpline approximation" setup = [CommonTestSetup] begin
+    # Endpoint speeds are pinned because the curvature-radius tolerances below were tuned to this shape
     pa = Path(Point(0.0, 0.0)nm, α0=90°)
     bspline!(
         pa,
         [Point(1000.0μm, 1000.0μm), Point(2500.0μm, 2500.0μm)],
         -90°,
-        Paths.SimpleCPW(20μm, 10μm)
+        Paths.SimpleCPW(20μm, 10μm);
+        endpoints_speed=2500.0μm
     )
-    bspline!(pa, [Point(100.0μm, 100.0μm)], 270°, Paths.TaperCPW(20μm, 10μm, 2μm, 1μm))
+    bspline!(
+        pa,
+        [Point(100.0μm, 100.0μm)],
+        270°,
+        Paths.TaperCPW(20μm, 10μm, 2μm, 1μm);
+        endpoints_speed=2500.0μm
+    )
     turn!(pa, 90°, 100μm, Paths.TaperCPW(2μm, 1μm, 20μm, 10μm))
     turn!(pa, -90°, 100μm, Paths.CPW(20μm, 10μm))
     curv = vcat(pathtopolys(pa)...)
@@ -629,4 +637,92 @@ end
         Paths.Trace(1μm),
         auto_speed=true
     )
+end
+
+@testitem "BSpline default endpoint speed (#265)" setup = [CommonTestSetup] begin
+    # Tangent along the chord: the speed is the chord length
+    pa = Path(Point(0.0μm, 0.0μm), α0=0°)
+    bspline!(pa, [Point(100.0μm, 0.0μm)], 0°, Paths.Trace(1μm))
+    @test Paths.Interpolations.gradient(pa[1].seg.r, 0.0)[1] ≈ Point(100.0μm, 0.0μm) rtol =
+        1e-9
+    @test Paths.Interpolations.gradient(pa[1].seg.r, 1.0)[1] ≈ Point(100.0μm, 0.0μm) rtol =
+        1e-9
+
+    # 90° circular arc of radius R: the exact cubic speed is 4R tan(θ/4)
+    R = 100.0μm
+    pa = Path(Point(0.0μm, 0.0μm), α0=0°)
+    bspline!(pa, [Point(R, R)], 90°, Paths.Trace(1μm))
+    @test Paths.Interpolations.gradient(pa[1].seg.r, 0.0)[1] ≈ Point(4R * tan(π / 8), 0.0μm) rtol =
+        1e-9
+    @test Paths.Interpolations.gradient(pa[1].seg.r, 1.0)[1] ≈ Point(0.0μm, 4R * tan(π / 8)) rtol =
+        1e-9
+
+    # Waypoints: each span contributes its own length, over the parameter range of all spans
+    pa = Path(Point(0.0μm, 0.0μm), α0=0°)
+    bspline!(pa, [Point(100.0μm, 0.0μm), Point(200.0μm, 0.0μm)], 0°, Paths.Trace(1μm))
+    @test Paths.Interpolations.gradient(pa[1].seg.r, 0.0)[1] ≈ Point(200.0μm, 0.0μm) rtol =
+        1e-9
+    @test Paths.Interpolations.gradient(pa[1].seg.r, 1.0)[1] ≈ Point(200.0μm, 0.0μm) rtol =
+        1e-9
+
+    # Ends at different angles to the chord: Hobby's speeds, along the chord at the start and
+    # perpendicular to it at the end
+    pa = Path(Point(0.0μm, 0.0μm), α0=0°)
+    bspline!(pa, [Point(100.0μm, 0.0μm)], 90°, Paths.Trace(1μm))
+    @test norm(Paths.Interpolations.gradient(pa[1].seg.r, 0.0)[1]) ≈
+          100.0μm * (2 - √2 / 16) / (1 + (√5 - 1) / 2) rtol = 1e-9
+    @test norm(Paths.Interpolations.gradient(pa[1].seg.r, 1.0)[1]) ≈
+          100.0μm * (2 + √2 / 16) / (1 + (3 - √5) / 2) rtol = 1e-9
+
+    # Both ends off the chord, so the sign of the end angle matters: a C and an S
+    pa = Path(Point(0.0μm, 0.0μm), α0=30°)
+    bspline!(pa, [Point(100.0μm, 0.0μm)], -60°, Paths.Trace(1μm))
+    @test norm(Paths.Interpolations.gradient(pa[1].seg.r, 0.0)[1]) ≈ 127.0216μm rtol = 1e-6
+    @test norm(Paths.Interpolations.gradient(pa[1].seg.r, 1.0)[1]) ≈ 110.2160μm rtol = 1e-6
+    pa = Path(Point(0.0μm, 0.0μm), α0=30°)
+    bspline!(pa, [Point(100.0μm, 0.0μm)], 60°, Paths.Trace(1μm))
+    @test norm(Paths.Interpolations.gradient(pa[1].seg.r, 0.0)[1]) ≈ 100.9508μm rtol = 1e-6
+    @test norm(Paths.Interpolations.gradient(pa[1].seg.r, 1.0)[1]) ≈ 137.6606μm rtol = 1e-6
+
+    # Past 120° from the chord the speed is capped at 4c, with and without waypoints
+    pa = Path(Point(0.0μm, 0.0μm), α0=150°)
+    bspline!(pa, [Point(100.0μm, 0.0μm)], -150°, Paths.Trace(1μm))
+    @test norm(Paths.Interpolations.gradient(pa[1].seg.r, 0.0)[1]) ≈ 400.0μm rtol = 1e-9
+    @test norm(Paths.Interpolations.gradient(pa[1].seg.r, 1.0)[1]) ≈ 400.0μm rtol = 1e-9
+    pa = Path(Point(0.0μm, 0.0μm), α0=150°)
+    bspline!(pa, [Point(100.0μm, 0.0μm), Point(200.0μm, 0.0μm)], 0°, Paths.Trace(1μm))
+    @test norm(Paths.Interpolations.gradient(pa[1].seg.r, 0.0)[1]) ≈ 800.0μm rtol = 1e-9
+
+    # Routes keep their shape at any scale: length near the chord, endpoint bend radius a fixed
+    # fraction of the chord
+    for s in (10.0μm, 500.0μm, 50.0mm)
+        local pa = Path(Point(0.0μm, 0.0μm), α0=0°)
+        bspline!(pa, [Point(s, s / 5)], 0°, Paths.Trace(1μm))
+        chord = norm(Point(s, s / 5))
+        @test uconvert(NoUnits, pathlength(pa) / chord) < 1.01
+        @test abs(Paths.curvatureradius(pa[1].seg, zero(chord))) > 0.5chord
+    end
+
+    # A zero-length first or last span has no direction to estimate from
+    pa = Path(Point(0.0μm, 0.0μm), α0=0°)
+    @test_throws "zero length" bspline!(
+        pa,
+        [Point(0.0μm, 0.0μm), Point(100.0μm, 0.0μm)],
+        0°,
+        Paths.Trace(1μm)
+    )
+    pa = Path(Point(0.0μm, 0.0μm), α0=0°)
+    @test_throws "zero length" bspline!(
+        pa,
+        [Point(100.0μm, 0.0μm), Point(100.0μm, 0.0μm)],
+        0°,
+        Paths.Trace(1μm)
+    )
+
+    # Unitless routes use the default speeds too
+    r = Paths.Route(Paths.BSplineRouting(), Point(0.0, 0.0), Point(100.0, 100.0), 0°, 90°)
+    pu = Path(r, Paths.Trace(1.0))
+    @test p1(pu) ≈ Point(100.0, 100.0)
+    @test Paths.Interpolations.gradient(pu[1].seg.r, 0.0)[1] ≈
+          Point(4 * 100 * tan(π / 8), 0.0) rtol = 1e-9
 end
