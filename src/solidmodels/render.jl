@@ -1145,8 +1145,16 @@ Keywords:
     sizing.
   - remaining keywords are forwarded to `sizeandgrading` and `primitives_of`.
 """
-function populate_size_fields!(
-    cs::AbstractCoordinateSystem;
+populate_size_fields!(cs::AbstractCoordinateSystem; kwargs...) =
+    populate_extruded_size_fields!(cs, (); kwargs...)
+
+# `populate_size_fields!`, with the control points of each group `name` also repeated along
+# its extrusion by `dz`, for each `(name, dz)` of `extrusions`, as `render!` repeats them for
+# its `extrude_z!` operations. `group_of` maps an element's metadata to its group's name.
+function populate_extruded_size_fields!(
+    cs::AbstractCoordinateSystem,
+    extrusions;
+    group_of=nothing,
     primitives_of=_default_size_primitives,
     zmap=(_) -> 0.0,
     curvature_sizing=true,
@@ -1154,7 +1162,9 @@ function populate_size_fields!(
 )
     DeviceLayout.warn_unknown_render_kwargs(kwargs, :populate_size_fields!)
     return populate_size_fields_unchecked!(
-        cs;
+        cs,
+        extrusions;
+        group_of,
         primitives_of,
         zmap,
         curvature_sizing,
@@ -1164,7 +1174,9 @@ end
 
 # For functions that do their own check separately (`render_conformal!`)
 function populate_size_fields_unchecked!(
-    cs::AbstractCoordinateSystem;
+    cs::AbstractCoordinateSystem,
+    extrusions=();
+    group_of=nothing,
     primitives_of,
     zmap,
     curvature_sizing=true,
@@ -1173,17 +1185,25 @@ function populate_size_fields_unchecked!(
     flat = flatten(cs)
     clear_mesh_control_points!()
     mesh_seen = Set{_MeshControlPointRecord}()
+    owners = _MeshControlPointOwners()
     for (el, meta) in zip(elements(flat), element_metadata(flat))
         h, α = sizeandgrading(el; kwargs...)
         h > 0 || curvature_sizing || continue
+        mesh_points =
+            isempty(extrusions) ? nothing :
+            get!(owners, (string(group_of(meta)), 2), Set{_MeshControlPointRecord}())
         _collect_mesh_control_points!(
             primitives_of(el; kwargs...),
             h,
             α,
             _stp_float(zmap(meta));
             curvature_sizing,
-            mesh_seen
+            mesh_seen,
+            mesh_points
         )
+    end
+    for (name, dz) in extrusions
+        _compose_meshsize!(owners, extrude_z!, (name, dz, 2), (), mesh_seen)
     end
     finalize_size_fields!()
     return mesh_control_points()
@@ -1415,6 +1435,26 @@ _rect(b) = SpatialIndexing.Rect((b[1], b[2], b[3]), (b[4], b[5], b[6]))
 _boxes_touch(a, b) = SpatialIndexing.intersects(_rect(a), _rect(b))
 _in_region(region, b) = any(r -> _boxes_touch(r, b), region)
 
+# Set `gmsh_options`, after applying the deprecated `meshing_parameters` to them and to the
+# global mesh controls
+function _set_meshing_options!(gmsh_options, meshing_parameters)
+    if !isnothing(meshing_parameters)
+        msg = "The `meshing_parameters` keyword is deprecated. Use the individual mesh control functions `SolidModels.mesh_scale`, `SolidModels.mesh_order`, and `SolidModels.mesh_grading_default`, along with `gmsh_options`, instead"
+        if meshing_parameters.apply_size_to_surfaces
+            msg *= "; `apply_size_to_surfaces` has no effect and should be removed"
+        end
+        Base.depwarn(msg, :render!)
+        mesh_scale(meshing_parameters.mesh_scale)
+        mesh_order(meshing_parameters.mesh_order, meshing_parameters.high_order_optimize)
+        mesh_grading_default(meshing_parameters.α_default)
+        gmsh_options["Mesh.Algorithm"] = meshing_parameters.surface_mesh_algorithm
+        gmsh_options["Mesh.Algorithm3D"] = meshing_parameters.volume_mesh_algorithm
+        merge!(gmsh_options, meshing_parameters.options)
+    end
+
+    return set_gmsh_option(gmsh_options)
+end
+
 # Shared orchestrator body called by both `render!` and `render_conformal!`.
 # The two entry points differ only in:
 #   - `emit!(els, meta, k; zmap, points_cache, kwargs...)`: how OCC entities are
@@ -1454,21 +1494,7 @@ function _render_orchestrator!(
     reporter = _step_reporter(verbose)
     gmsh.model.set_current(name(sm))
 
-    if !isnothing(meshing_parameters)
-        msg = "The `meshing_parameters` keyword is deprecated. Use the individual mesh control functions `SolidModels.mesh_scale`, `SolidModels.mesh_order`, and `SolidModels.mesh_grading_default`, along with `gmsh_options`, instead"
-        if meshing_parameters.apply_size_to_surfaces
-            msg *= "; `apply_size_to_surfaces` has no effect and should be removed"
-        end
-        Base.depwarn(msg, :render!)
-        mesh_scale(meshing_parameters.mesh_scale)
-        mesh_order(meshing_parameters.mesh_order, meshing_parameters.high_order_optimize)
-        mesh_grading_default(meshing_parameters.α_default)
-        gmsh_options["Mesh.Algorithm"] = meshing_parameters.surface_mesh_algorithm
-        gmsh_options["Mesh.Algorithm3D"] = meshing_parameters.volume_mesh_algorithm
-        merge!(gmsh_options, meshing_parameters.options)
-    end
-
-    set_gmsh_option(gmsh_options)
+    _set_meshing_options!(gmsh_options, meshing_parameters)
 
     flat = preflattened ? cs : flatten(cs)
 

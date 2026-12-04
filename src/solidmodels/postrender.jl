@@ -33,7 +33,9 @@ end
 #
 # `phase` is `:groups`, `:auto_union`, `:postrender`, `:fragment`, `:post_fragment`, or
 # `:render` for the call as a whole. `render!(...; verbose=true)` uses `LogStepReporter`, which
-# writes `@info` messages.
+# writes `@info` messages. `render_conformal!(sm, sch, target; verbose=true)` reports the
+# phases `:prerender` for its prerender operations, `:slabs` for the steps of
+# `render_slabs!`, and `:render`.
 # Tooling can pass an object implementing these two methods as `verbose` instead, to receive
 # the same information as data rather than by parsing the log (the benchmarks in
 # `benchmark/solidmodel/` do this).
