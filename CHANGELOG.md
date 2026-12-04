@@ -45,7 +45,8 @@ The format of this changelog is based on
     whose bounds meet it are added to the model, while the mesh-size control points come
     from all elements, so that the mesh sizes near it are those of a render of the whole.
     Operations whose groups such a partial render lacks report it as debug messages instead
-    of errors. `render!(sm, sch, target; neighborhood=true)` renders the neighborhood of a
+    of errors, summarized in one informational message.
+    `render!(sm, sch, target; neighborhood=true)` renders the neighborhood of a
     redesigned substructuring region.
 
 ### Changed

@@ -2546,6 +2546,16 @@ end
     # An operation whose group the neighborhood lacks reports it as a debug message.
     ops = [("b", SolidModels.intersect_geom!, ("missing", "a", 2, 2))]
     near = centered(Rectangle(20μm, 20μm))
+    # The operations it skips are summarized in one message.
+    @test_logs (
+        :info,
+        r"1 operation\(s\) of the render of a neighborhood did nothing(.|\n)*\(missing, 2\)"
+    ) match_mode = :any render!(
+        SolidModel("near_summary"; overwrite=true),
+        cs;
+        neighborhood=near,
+        postrender_ops=ops
+    )
     sm = SolidModel("near"; overwrite=true)
     @test_logs min_level = Logging.Error render!(
         sm,

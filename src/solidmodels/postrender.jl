@@ -1,9 +1,12 @@
 ######## Postrendering
 # An operation reports a group it needs but the model lacks as an error, except in a render of
 # part of a model (`render!` with `neighborhood`), which leaves some of a target's operations
-# without their groups, as expected there.
+# without their groups, as expected there: it then adds the message to the render's list
+# (task-local), which the render summarizes.
 function _absent_group_error(message)
-    if get(task_local_storage(), :_partial_render, false)
+    skipped = get(task_local_storage(), :_partial_render, nothing)
+    if skipped isa Vector{String}
+        push!(skipped, message)
         @debug message
     else
         @error message

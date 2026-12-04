@@ -1305,7 +1305,8 @@ Render `cs` to `sm`.
     to the model, while the mesh-size control points come from all elements, so that the
     mesh sizes near the rectangle are those of a render of the whole. Operations whose groups
     are absent from such a partial render, as expected there, report it as debug messages
-    rather than errors. Default is `nothing`, which renders all elements.
+    rather than errors, which the render summarizes in one informational message. Default is
+    `nothing`, which renders all elements.
   - `curvature_sizing`: If `true`, add radius-sized mesh control points at the centers of exact
     circular primitives preserved by the rendering backend. For `extrude_z!` postrender
     operations, generated perimeter and curvature controls are repeated at requested extrusion
@@ -1410,6 +1411,20 @@ function _in_neighborhood(el, r::DeviceLayout.Rectangle)
            _stp_float(b.ur.x) >= _stp_float(r.ll.x) &&
            _stp_float(b.ll.y) <= _stp_float(r.ur.y) &&
            _stp_float(b.ur.y) >= _stp_float(r.ll.y)
+end
+
+# The message summarizing the operations of a render of a neighborhood that found none of
+# their groups there, from their messages (see `_absent_group_error`): an operation that the
+# region needs should not be among them, as nothing else reports it.
+function _skipped_summary(skipped)
+    messages = unique(skipped)
+    shown = first(messages, 5)
+    more = length(messages) > 5 ? "\n  ... and $(length(messages) - 5) more" : ""
+    return "render!: $(length(skipped)) operation(s) of the render of a neighborhood did " *
+           "nothing, their groups absent from it (as for operations far from the " *
+           "neighborhood; check that the region needs none of them):\n  " *
+           join(shown, "\n  ") *
+           more
 end
 
 # The dimension of the entities that a primitive (or a vector of them) adds to a model.
@@ -1644,7 +1659,10 @@ function _render_orchestrator!(
         _synchronize!(sm)
     end
     _note(reporter, "render!: running $(length(postrender_ops)) postrendering operations")
-    meshsize_composed = task_local_storage(:_partial_render, !isnothing(neighborhood)) do
+    # In a render of a neighborhood, the operations whose groups are absent do nothing quietly,
+    # and are summarized after them.
+    skipped = isnothing(neighborhood) ? nothing : String[]
+    meshsize_composed = task_local_storage(:_partial_render, skipped) do
         return _postrender!(sm, postrender_ops; mesh_points_by_group, mesh_seen, reporter)
     end
     _synchronize!(sm)
@@ -1658,11 +1676,12 @@ function _render_orchestrator!(
             reporter,
             "render!: running $(length(post_fragment_ops)) post-fragment operations"
         )
-        task_local_storage(:_partial_render, !isnothing(neighborhood)) do
+        task_local_storage(:_partial_render, skipped) do
             return _postrender!(sm, post_fragment_ops; reporter, phase=:post_fragment)
         end
         _synchronize!(sm)
     end
+    isnothing(skipped) || isempty(skipped) || @info _skipped_summary(skipped)
 
     # Rebuild KDTrees to include mesh-size controls composed with extrusions.
     meshsize_composed && finalize_size_fields!()
