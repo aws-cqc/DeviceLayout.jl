@@ -253,9 +253,13 @@ end
             "lumped_element"
         ])
         smc = SolidModel("test_conformal", overwrite=true)
-        # The target's bridges are left out, so nothing is logged. The schematic keeps the
-        # errors `render!` logged for them, so `strict=:no`.
-        @test_logs render_conformal!(smc, floorplan, target; strict=:no)
+        # The target's bridges are left out, so nothing is logged. The schematic is made
+        # inside `@test_logs`, since its logger forwards to the logger current when it is made.
+        @test_logs render_conformal!(
+            smc,
+            first(single_transmon_schematic(; log_dir=nothing)),
+            target
+        )
         @test length(SolidModels.dimtags(smc["exterior_boundary", 2])) == 14
         @test length(SolidModels.dimtags(smc["vacuum", 3])) == 2
         @test length(SolidModels.dimtags(smc["substrate", 3])) == 1

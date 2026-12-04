@@ -848,8 +848,8 @@ end
 # Run `ops` over `groups`, storing each op's result at its destination: a 3D group at
 # `(dest, 3)`, and any other result at `(dest, 2)`. An `_Extrusion` is extruded from each plane
 # of its 2D group to the `Prisms` `extruded[dest]`, and its 3D group is the expression
-# naming them; its `(group, dz)` goes in `extrusions`, for the mesh sizes.
-# `op_outputs` collects the keys of the groups the ops produced. `zs_by_group`
+# naming them; if it extrudes anything, its `(group, dz)` goes in `extrusions`, for the mesh
+# sizes. `op_outputs` collects the keys of the groups the ops produced. `zs_by_group`
 # holds the heights of each 2D group's elements, and `by_plane` the primitives of the
 # elements at each height; a 2D destination gets the heights of its inputs,
 # which must agree, since each 2D group is rendered in one plane. Each op is reported to
@@ -874,8 +874,9 @@ function _run_prerender_ops!(
         t_op = time_ns()
         geom = op_fn(groups, args...; op_kwargs...)
         if geom isa _Extrusion
-            push!(extrusions, (geom.name, geom.dz))
+            extrusion = (geom.name, geom.dz)
             geom = _extrude!(extruded, dest, geom; zs_by_group, by_plane, op_outputs)
+            isempty(geom) || push!(extrusions, extrusion)
         end
         dim = geom isa _Group3D ? 3 : 2
         SolidModels._step(
@@ -1070,19 +1071,15 @@ function SolidModels.render_conformal!(
     return check_render_strict(sch, strict, :render_solidmodel)
 end
 
-# The keyword arguments that `render!(sm, cs)` declares, rather than passing to the entities
-const _SOLIDMODEL_RENDER_OPTIONS = (
-    :map_meta,
-    :postrender_ops,
-    :post_fragment_ops,
+# The keyword arguments of `render!(sm, cs)` that this method takes too, and the two it
+# documents as having no effect. The target's rendering options carry its
+# `retained_physical_groups`. Other options are passed to the entities.
+const _CONFORMAL_RENDER_OPTIONS = (
     :retained_physical_groups,
-    :zmap,
     :gmsh_options,
     :meshing_parameters,
-    :skip_postrender,
     :auto_union,
     :skip_unused_layers,
-    :preflattened,
     :curvature_sizing,
     :verbose
 )
@@ -1096,7 +1093,7 @@ function _render_conformal!(sm, sch, target; context, kwargs...)
     # Options are passed on to the entities, as `render!` passes those it doesn't declare, so
     # check those as `render!` does
     DeviceLayout.warn_unknown_render_kwargs(
-        (; (k => v for (k, v) in pairs(ropts) if !(k in _SOLIDMODEL_RENDER_OPTIONS))...),
+        (; (k => v for (k, v) in pairs(ropts) if !(k in _CONFORMAL_RENDER_OPTIONS))...),
         :render_conformal!
     )
     reporter = SolidModels._step_reporter(get(ropts, :verbose, false))
@@ -1196,13 +1193,14 @@ function _render_conformal!(sm, sch, target; context, kwargs...)
         reporter
     )
     emit_all || SolidModels.reindex_physical_groups!(sm)
+    # The options first, so that they don't replace the target's heights
     SolidModels.populate_size_fields_unchecked!(
         mapped,
         extrusions;
+        ropts...,
         group_of=mapf,
         primitives_of=(el; kw...) -> SolidModels.to_primitives(sm, el; kw...),
-        zmap,
-        ropts...
+        zmap
     )
     SolidModels.set_mesh_size_callback!()
     SolidModels._step(
@@ -1248,7 +1246,8 @@ end
 function _extrude_planes(planes::Dict{T, Vector{Any}}, dz) where {T}
     prisms = Prisms{T}[]
     for z in sort!(collect(keys(planes)))
-        regions = union2d_curved(planes[z])
+        # In the coordinates of the schematic, which the primitives needn't share
+        regions = CurvilinearRegion{T}[r for r in union2d_curved(planes[z])]
         isempty(regions) && continue
         push!(prisms, Prisms(z, z + _coordinate(T, dz), regions))
     end
@@ -1278,7 +1277,7 @@ function _render_slabs!(
         [string(ly, "_extrusion") for ly in bounding_layers(target)]
     )
     bounded = !isempty(bounding)
-    if !bounded && !isempty(bounding_layers(target)) && !isempty(solids)
+    if !bounded && !isempty(bounding_layers(target))
         throw(
             ArgumentError(
                 "render_conformal!: the target's bounding layers " *
@@ -1309,7 +1308,8 @@ function _render_slabs!(
     SolidModels.gmsh.model.set_current(SolidModels.name(sm))
     SolidModels._set_meshing_options!(
         get(ropts, :gmsh_options, Dict{String, Any}()),
-        get(ropts, :meshing_parameters, nothing)
+        get(ropts, :meshing_parameters, nothing),
+        :render_conformal!
     )
     exterior = bounded && isretained("exterior_boundary", 2) ? "exterior_boundary" : nothing
     SolidModels._note(

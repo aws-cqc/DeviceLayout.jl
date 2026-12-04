@@ -1145,16 +1145,8 @@ Keywords:
     sizing.
   - remaining keywords are forwarded to `sizeandgrading` and `primitives_of`.
 """
-populate_size_fields!(cs::AbstractCoordinateSystem; kwargs...) =
-    populate_extruded_size_fields!(cs, (); kwargs...)
-
-# `populate_size_fields!`, with the control points of each group `name` also repeated along
-# its extrusion by `dz`, for each `(name, dz)` of `extrusions`, as `render!` repeats them for
-# its `extrude_z!` operations. `group_of` maps an element's metadata to its group's name.
-function populate_extruded_size_fields!(
-    cs::AbstractCoordinateSystem,
-    extrusions;
-    group_of=nothing,
+function populate_size_fields!(
+    cs::AbstractCoordinateSystem;
     primitives_of=_default_size_primitives,
     zmap=(_) -> 0.0,
     curvature_sizing=true,
@@ -1162,9 +1154,7 @@ function populate_extruded_size_fields!(
 )
     DeviceLayout.warn_unknown_render_kwargs(kwargs, :populate_size_fields!)
     return populate_size_fields_unchecked!(
-        cs,
-        extrusions;
-        group_of,
+        cs;
         primitives_of,
         zmap,
         curvature_sizing,
@@ -1172,7 +1162,10 @@ function populate_extruded_size_fields!(
     )
 end
 
-# For functions that do their own check separately (`render_conformal!`)
+# For functions that do their own check separately (`render_conformal!`). The control points
+# of each group `name` are also repeated along its extrusion by `dz`, for each `(name, dz)` of
+# `extrusions`, as `render!` repeats them for its `extrude_z!` operations; `group_of` maps an
+# element's metadata to its group's name.
 function populate_size_fields_unchecked!(
     cs::AbstractCoordinateSystem,
     extrusions=();
@@ -1436,14 +1429,14 @@ _boxes_touch(a, b) = SpatialIndexing.intersects(_rect(a), _rect(b))
 _in_region(region, b) = any(r -> _boxes_touch(r, b), region)
 
 # Set `gmsh_options`, after applying the deprecated `meshing_parameters` to them and to the
-# global mesh controls
-function _set_meshing_options!(gmsh_options, meshing_parameters)
+# global mesh controls. `caller` is the entry point, which the deprecation warning names.
+function _set_meshing_options!(gmsh_options, meshing_parameters, caller)
     if !isnothing(meshing_parameters)
         msg = "The `meshing_parameters` keyword is deprecated. Use the individual mesh control functions `SolidModels.mesh_scale`, `SolidModels.mesh_order`, and `SolidModels.mesh_grading_default`, along with `gmsh_options`, instead"
         if meshing_parameters.apply_size_to_surfaces
             msg *= "; `apply_size_to_surfaces` has no effect and should be removed"
         end
-        Base.depwarn(msg, :render!)
+        Base.depwarn(msg, caller)
         mesh_scale(meshing_parameters.mesh_scale)
         mesh_order(meshing_parameters.mesh_order, meshing_parameters.high_order_optimize)
         mesh_grading_default(meshing_parameters.α_default)
@@ -1494,7 +1487,7 @@ function _render_orchestrator!(
     reporter = _step_reporter(verbose)
     gmsh.model.set_current(name(sm))
 
-    _set_meshing_options!(gmsh_options, meshing_parameters)
+    _set_meshing_options!(gmsh_options, meshing_parameters, :render!)
 
     flat = preflattened ? cs : flatten(cs)
 
