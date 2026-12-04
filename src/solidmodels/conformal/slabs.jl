@@ -814,7 +814,17 @@ function _build_walls!(
             "to $(context.point_coords[p2][1:2] .* STP_UNIT) in the slab from z = " *
             "$(z[s]) to $(z[s + 1]) has no edge at its top"
         )
-        wall = _wall!(k, context, curve, (p1, p2), (q1, q2), candidates)
+        wall = try
+            _wall!(k, context, curve, (p1, p2), (q1, q2), candidates)
+        catch e
+            e isa ErrorException || rethrow()
+            error(
+                "render_slabs!: OpenCASCADE could not build the wall from " *
+                "$(context.point_coords[p1][1:2] .* STP_UNIT) to " *
+                "$(context.point_coords[p2][1:2] .* STP_UNIT) in the slab from z = " *
+                "$(z[s]) to $(z[s + 1]): $(e.msg)"
+            )
+        end
         nwalls += 1
         for j in (a, b)
             isbuilt(j) && push!(shells[j][1], wall)
@@ -826,9 +836,13 @@ end
 
 # The wall over the curve `bottom` of the bottom plane, from its ends `p1` and `p2` up to the
 # points `q1` and `q2` above them, closed by the curve of `candidates` at the top that lies
-# over `bottom`. A wall between two lines is a plane. Otherwise it is the BSpline filling of
-# its four curves, which is the ruled surface over `bottom`, since its sides are lines
-# joining `bottom` to its translate.
+# over `bottom`. A wall between two lines is a plane if `q1` and `q2` are exactly above `p1`
+# and `p2`. Otherwise it is the BSpline filling of its four curves, which over a curve is the
+# ruled surface over `bottom`, since its sides are lines joining `bottom` to its translate.
+# Vertical noding splits an exact curve of one plane at the point on it nearest a vertex of
+# the other plane. Where that vertex is off the curve, as where a clipped outline cut the
+# curve as a polyline, the two are up to `vertex_merge_atol` apart, so the top of a wall
+# between two lines can be off vertical, and its corners needn't be coplanar.
 function _wall!(k, context, bottom, (p1, p2), (q1, q2), candidates)
     # Curves with the same end points are told apart by their midpoints
     top = argmin(curve -> _midpoint_distance(bottom, curve), candidates)
@@ -836,8 +850,12 @@ function _wall!(k, context, bottom, (p1, p2), (q1, q2), candidates)
     side1 = _cached_add_line!(k, context, p1, q1)
     side2 = _cached_add_line!(k, context, p2, q2)
     loop = k.add_curve_loop(Int32[bottom, side2, top_start == q2 ? top : -top, -side1])
+    vertical(p, q) = context.point_coords[p][1:2] == context.point_coords[q][1:2]
     straight =
-        gmsh.model.getType(1, bottom) == "Line" && gmsh.model.getType(1, top) == "Line"
+        gmsh.model.getType(1, bottom) == "Line" &&
+        gmsh.model.getType(1, top) == "Line" &&
+        vertical(p1, q1) &&
+        vertical(p2, q2)
     return straight ? k.add_plane_surface([loop]) :
            k.add_bspline_filling(loop, -1, "Curved")
 end
@@ -874,8 +892,9 @@ function _remove_unused_faces!(sm, face_tags, faces, bounds_volume)
 end
 
 # The physical groups of the 3D groups' volumes, the sheets' faces and, if
-# `exterior_boundary` is a name, the faces in `exterior`. They are set after one
-# synchronization, which takes as long as the model is large, rather than one per group.
+# `exterior_boundary` is a name, the faces in `exterior`, each added to a group of the same
+# name and dimension that the model already has, as `render!` adds to one. They are set after
+# one synchronization, which takes as long as the model is large, rather than one per group.
 function _set_slab_groups!(
     sm,
     arrangement::_Arrangement,
@@ -888,22 +907,29 @@ function _set_slab_groups!(
 )
     (; pieces, faces) = arrangement
     SolidModels._synchronize!(sm)
+    function add_group!(tags, name)
+        isempty(tags) && return
+        dim = first(first(tags))
+        SolidModels.hasgroup(sm, name, dim) &&
+            append!(tags, SolidModels.dimtags(sm[name, dim]))
+        return SolidModels.set_group!(sm, tags, name)
+    end
     for name in names3d
         tags = [
             (Int32(3), volumes[s][j]) for s in eachindex(pieces) for
             (j, piece) in enumerate(pieces[s]) if name in piece.label
         ]
-        isempty(tags) || SolidModels.set_group!(sm, tags, name)
+        add_group!(tags, name)
     end
     for name in names2d
         tags = [
             (Int32(2), tag) for i in eachindex(faces) for
             (tag, face) in zip(face_tags[i], faces[i]) if name in face.label.sheets
         ]
-        isempty(tags) || SolidModels.set_group!(sm, tags, name)
+        add_group!(tags, name)
     end
-    if !isnothing(exterior_boundary) && !isempty(exterior)
-        SolidModels.set_group!(sm, [(Int32(2), t) for t in exterior], exterior_boundary)
+    if !isnothing(exterior_boundary)
+        add_group!([(Int32(2), t) for t in exterior], exterior_boundary)
     end
     return nothing
 end
