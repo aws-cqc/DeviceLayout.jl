@@ -6,6 +6,58 @@ The format of this changelog is based on
 
 ## Unreleased
 
+### Added
+
+  - `render!(sm::SolidModel, ...)` accepts `group_tags`, a `Dict` from `(name, dimension)` to
+    the tag a physical group keeps, and `SolidModels.physical_group_tags(sm)` returns that
+    table for a rendered model. Pinned groups keep their tags and the others are numbered
+    above them, so that a configuration written for an earlier render, such as Palace's
+    attribute numbers, still applies after groups are added. Without it, a render with
+    `retained_physical_groups` numbers groups by dimension and then by name, so that a new
+    group can renumber the others.
+  - Experimental substructuring: `SolidModels.SubstructuringRegion`, a box split off a solid
+    model so that a solver (such as Palace) condenses the rest of the model, the
+    environment, onto the interface Γ between them once and then solves redesigns of the
+    region alone. `SchematicDrivenLayout.with_region(target, region)` adds the operations of
+    `SolidModels.substructuring_ops(region)` to a `SolidModelTarget`: rendered with it, the
+    parts inside the box of the groups of dimension 2 and 3 are the groups
+    `"region/<name>"` (`SolidModels.region_group`), retained where the target retains
+    `<name>`, and the box itself is not retained, so retained groups don't overlap.
+    `SolidModels.interface_faces` gives Γ's faces, `SolidModels.substructuring_cost` the
+    size of Γ's mesh, of a condensed model on it and of the dense matrices of a run on the
+    region alone, and `SchematicDrivenLayout.write_design_record` and `DesignRecord` the
+    record of an offline render that redesigns of the region are checked against: one JSON
+    file holding the region, the groups' tags, the mesh settings, the layer stack, the
+    target's operations and the layout (a GDS file, embedded with its SHA-256).
+    `SolidModels.substructuring_attributes` gives the tags of each group on both sides of Γ,
+    and those of the region's and the environment's volumes, so that one function writes a
+    solver's configuration for the offline model and for its redesigns.
+  - Experimental redesigns of a substructuring region, meshed against Γ as the solver
+    discretized it: `SchematicDrivenLayout.check_design!(sch, record, target)` compares a
+    redesign with the offline design before rendering it (the layout outside the region and
+    where features cross Γ, by an XOR with the offline layout, each difference told by layer
+    and position; the layer stack; the target's operations, which the layout does not show,
+    with a warning); `with_region(target, record)` renders the redesign restricted to the
+    region, its groups keeping the offline render's tags, after checking it with
+    `check_design!` (unless `render!` is given `check_design=false`); and
+    `SolidModels.mesh_against_interface!(sm, record, path)` meshes it against Γ from the
+    solver's interface file (Palace's `environment_interface.msh`), at the file's geometric
+    order, so that Γ's triangles and second-order nodes are the file's, with Γ's faces in
+    the group `SolidModels.interface_group(region)` of the file's tag, and the groups the
+    offline model lacks numbered above it, clear of the boundary attributes Palace
+    generates. Γ's faces may be quadrilaterals, where Γ runs along the sides of a structured
+    extrusion (`extrude_z!` with `num_elements` and `recombine`), which the box may not cut
+    through. A model that has a mesh already is rejected, as Γ's is imposed first, and
+    `render_conformal!` rejects a target from `with_region`, as it runs no postrendering
+    operations to split the region off.
+  - `render!(sm::SolidModel, ...)` accepts `neighborhood`, a `Rectangle`: only the elements
+    whose bounds meet it are added to the model, while the mesh-size control points come
+    from all elements, so that the mesh sizes near it are those of a render of the whole.
+    Operations whose groups such a partial render lacks report it as debug messages instead
+    of errors, summarized in one informational message.
+    `render!(sm, sch, target; neighborhood=true)` renders the neighborhood of a
+    redesigned substructuring region.
+
 ### Changed
 
   - Polygon clipping and offsetting use
@@ -29,6 +81,15 @@ The format of this changelog is based on
     BSpline on the same end vertices, however far apart they were, so a face bounded by both
     could have zero area. They now merge only if their midpoints are within
     `vertex_merge_atol`.
+  - `SolidModels.restrict_to_volume!` no longer fails with `Unknown OpenCASCADE entity` when
+    the model keeps entities that OpenCASCADE no longer has, as the global fragmentation of
+    `render!` can leave behind, for example when it runs in `post_fragment_ops`. It
+    restricts the entities OpenCASCADE has, and drops the others from their groups.
+  - `SolidModels.restrict_to_volume!` keeps in their groups the entities that OpenCASCADE's
+    intersection reports deleted while its result has identical ones, as it does for surfaces
+    embedded in the volume such as a bridge's deck and legs, which used to drop out of their
+    groups (and so out of a saved mesh). They are recovered by bounding box, as the global
+    fragmentation recovers them.
 
 ### Deprecated
 

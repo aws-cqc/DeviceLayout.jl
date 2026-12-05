@@ -1277,6 +1277,12 @@ Render `cs` to `sm`.
     fragmenting around it with [`fragment_near!`](@ref). Entities these operations add are
     not fragmented against the rest of the model unless an operation does so itself.
   - `retained_physical_groups`: Vector of `(name, dimension)` tuples specifying which physical groups to keep after rendering. All other groups are removed.
+  - `group_tags`: `Dict` from `(name, dimension)` to the tag a physical group keeps, such as
+    the [`SolidModels.physical_group_tags`](@ref) of an earlier render, so that a configuration
+    written for that render applies unchanged. The other groups are numbered from above the
+    largest of these tags, so that no group takes a tag another group had. Without it, a
+    render with `retained_physical_groups` numbers the groups by dimension and then by name,
+    so that adding a group can renumber others.
   - `zmap`: Function (m::SemanticMeta) -> `z` coordinate of corresponding elements. Default:
     Map all metadata to zero.
   - `gmsh_options`: Dictionary of gmsh option name-value pairs to set before meshing.
@@ -1295,6 +1301,12 @@ Render `cs` to `sm`.
     when their base layer is referenced. Default is `false`.
   - `preflattened`: If `true`, treat `cs` as already flat and skip flattening it. Default is
     `false`.
+  - `neighborhood`: A `Rectangle`. If given, only the elements whose bounds meet it are added
+    to the model, while the mesh-size control points come from all elements, so that the
+    mesh sizes near the rectangle are those of a render of the whole. Operations whose groups
+    are absent from such a partial render, as expected there, report it as debug messages
+    rather than errors, which the render summarizes in one informational message. Default is
+    `nothing`, which renders all elements.
   - `curvature_sizing`: If `true`, add radius-sized mesh control points at the centers of exact
     circular primitives preserved by the rendering backend. For `extrude_z!` postrender
     operations, generated perimeter and curvature controls are repeated at requested extrusion
@@ -1324,6 +1336,7 @@ function render!(
     postrender_ops=[],
     post_fragment_ops=[],
     retained_physical_groups=[],
+    group_tags=Dict{Tuple{String, Int}, Int}(),
     zmap=(_) -> zero(T),
     gmsh_options=Dict{String, Union{String, Int, Float64}}(),
     meshing_parameters::Union{Nothing, MeshingParameters}=nothing,
@@ -1351,6 +1364,7 @@ function render!(
         postrender_ops=postrender_ops,
         post_fragment_ops=post_fragment_ops,
         retained_physical_groups=retained_physical_groups,
+        group_tags=group_tags,
         zmap=zmap,
         gmsh_options=gmsh_options,
         meshing_parameters=meshing_parameters,
@@ -1387,6 +1401,36 @@ function _fragment_three_pass!(sm::SolidModel; region=nothing, reporter=nothing)
     end
     return sm
 end
+
+# Whether an element of a render of a neighborhood (a `Rectangle`, or `nothing` for the whole
+# model) is added to the model: whether its bounds meet the neighborhood.
+_in_neighborhood(_, ::Nothing) = true
+function _in_neighborhood(el, r::DeviceLayout.Rectangle)
+    b = DeviceLayout.bounds(el)
+    return _stp_float(b.ll.x) <= _stp_float(r.ur.x) &&
+           _stp_float(b.ur.x) >= _stp_float(r.ll.x) &&
+           _stp_float(b.ll.y) <= _stp_float(r.ur.y) &&
+           _stp_float(b.ur.y) >= _stp_float(r.ll.y)
+end
+
+# The message summarizing the operations of a render of a neighborhood that found none of
+# their groups there, from their messages (see `_absent_group_error`): an operation that the
+# region needs should not be among them, as nothing else reports it.
+function _skipped_summary(skipped)
+    messages = unique(skipped)
+    shown = first(messages, 5)
+    more = length(messages) > 5 ? "\n  ... and $(length(messages) - 5) more" : ""
+    return "render!: $(length(skipped)) operation(s) of the render of a neighborhood did " *
+           "nothing, their groups absent from it (as for operations far from the " *
+           "neighborhood; check that the region needs none of them):\n  " *
+           join(shown, "\n  ") *
+           more
+end
+
+# The dimension of the entities that a primitive (or a vector of them) adds to a model.
+_primitive_dim(p::AbstractVector) = isempty(p) ? 2 : _primitive_dim(first(p))
+_primitive_dim(::LineSegment) = 1
+_primitive_dim(_) = 2
 
 _entities_in_region(::SolidModel, dims, ::Nothing) = nothing   # all entities of `dims`
 function _entities_in_region(sm::SolidModel, dims, region)
@@ -1438,6 +1482,7 @@ function _render_orchestrator!(
     postrender_ops=[],
     post_fragment_ops=[],
     retained_physical_groups=[],
+    group_tags=Dict{Tuple{String, Int}, Int}(),
     zmap=(_) -> zero(T),
     gmsh_options=Dict{String, Union{String, Int, Float64}}(),
     meshing_parameters::Union{Nothing, MeshingParameters}=nothing,
@@ -1445,11 +1490,17 @@ function _render_orchestrator!(
     auto_union=false,
     skip_unused_layers=false,
     preflattened=false,
+    neighborhood=nothing,
     curvature_sizing=true,
     verbose=false,
     kwargs...
 ) where {T}
     DeviceLayout.warn_unknown_render_kwargs(kwargs)
+    neighborhood isa Union{Nothing, DeviceLayout.Rectangle} || throw(
+        ArgumentError(
+            "`neighborhood` must be a `Rectangle` or `nothing`, not $neighborhood"
+        )
+    )
     t_render = time_ns()
     reporter = _step_reporter(verbose)
     gmsh.model.set_current(name(sm))
@@ -1519,12 +1570,26 @@ function _render_orchestrator!(
         els =
             get(() -> to_primitives.(sm, elements(flat)[idx]; kwargs...), primitives, meta)
         meshsizes = sizeandgrading.(elements(flat)[idx]; kwargs...)
+        # In a render of a neighborhood, the elements outside it add no entities, but their
+        # control points, recorded as those of the entities they would add.
+        emitted = _in_neighborhood.(elements(flat)[idx], Ref(neighborhood))
 
         # Add to model using kernel via the strategy-specific emit function.
-        group_dimtags_unflattened =
-            emit!(els, meta, kernel(sm); zmap=zmap, points_cache=points_cache, kwargs...)
+        group_dimtags_unflattened = Vector{Any}(undef, length(els))
+        group_dimtags_unflattened[emitted] = emit!(
+            els[emitted],
+            meta,
+            kernel(sm);
+            zmap=zmap,
+            points_cache=points_cache,
+            kwargs...
+        )
+        for i in findall(!, emitted)
+            group_dimtags_unflattened[i] = [(_primitive_dim(els[i]), Int32(0))]
+        end
 
-        group_dimtags = reduce(vcat, group_dimtags_unflattened, init=Tuple{Int32, Int32}[])
+        group_dimtags =
+            reduce(vcat, group_dimtags_unflattened[emitted], init=Tuple{Int32, Int32}[])
         # If group already exists, add to it
         for dim in unique(first.(group_dimtags))
             if hasgroup(sm, mapped_name, dim)
@@ -1594,8 +1659,12 @@ function _render_orchestrator!(
         _synchronize!(sm)
     end
     _note(reporter, "render!: running $(length(postrender_ops)) postrendering operations")
-    meshsize_composed =
-        _postrender!(sm, postrender_ops; mesh_points_by_group, mesh_seen, reporter)
+    # In a render of a neighborhood, the operations whose groups are absent do nothing quietly,
+    # and are summarized after them.
+    skipped = isnothing(neighborhood) ? nothing : String[]
+    meshsize_composed = task_local_storage(:_partial_render, skipped) do
+        return _postrender!(sm, postrender_ops; mesh_points_by_group, mesh_seen, reporter)
+    end
     _synchronize!(sm)
     # Get rid of redundant entities and update groups accordingly.
     fragment!(sm; reporter)
@@ -1607,9 +1676,12 @@ function _render_orchestrator!(
             reporter,
             "render!: running $(length(post_fragment_ops)) post-fragment operations"
         )
-        _postrender!(sm, post_fragment_ops; reporter, phase=:post_fragment)
+        task_local_storage(:_partial_render, skipped) do
+            return _postrender!(sm, post_fragment_ops; reporter, phase=:post_fragment)
+        end
         _synchronize!(sm)
     end
+    isnothing(skipped) || isempty(skipped) || @info _skipped_summary(skipped)
 
     # Rebuild KDTrees to include mesh-size controls composed with extrusions.
     meshsize_composed && finalize_size_fields!()
@@ -1627,9 +1699,11 @@ function _render_orchestrator!(
                 remove_group!(sm[k, d], remove_entities=false)
             end
         end
-
-        # Reindex the physical groups to improve human readability
-        reindex_physical_groups!(sm)
+    end
+    # Reindex the physical groups to improve human readability, keeping the pinned tags.
+    # Without either, every intermediate group is kept with the tag gmsh gave it.
+    if !isempty(retained_physical_groups) || !isempty(group_tags)
+        reindex_physical_groups!(sm; group_tags)
     end
 
     _step(reporter, :render, "render!: done", _seconds_since(t_render), nothing)
@@ -1777,9 +1851,10 @@ function _fragment_and_map!(
     return _synchronize!(sm)
 end
 """
-    _remap_orphans!(entmap, allents, boxes_before, ents_before, frag_dims)
+    _remap_orphans!(entmap, allents, boxes_before, ents_before, frag_dims; operation="fragment")
 
-Fill in empty fragment-map entries by bounding box.
+Fill in empty map entries of a Boolean operation (`operation`, named in the messages) by
+bounding box.
 
 OpenCASCADE's boolean history can report an operand as deleted with no successor while the
 result contains a geometrically identical entity under a new tag. Left alone, such entities
@@ -1787,7 +1862,14 @@ drop out of their physical groups. Each operand with an empty map entry is match
 dimension, against entities that are new and referenced by no map entry. A unique match is
 recorded; an ambiguous one is left unmapped with a warning.
 """
-function _remap_orphans!(entmap, allents, boxes_before, ents_before, frag_dims)
+function _remap_orphans!(
+    entmap,
+    allents,
+    boxes_before,
+    ents_before,
+    frag_dims;
+    operation="fragment"
+)
     lost = [i for i in eachindex(entmap) if isempty(entmap[i])]
     isempty(lost) && return entmap
     mapped = Set{Tuple{Int32, Int32}}(vcat(entmap...))
@@ -1811,11 +1893,11 @@ function _remap_orphans!(entmap, allents, boxes_before, ents_before, frag_dims)
             entmap[i] = cands
             n_fixed += 1
         elseif length(cands) > 1
-            @warn "fragment: $(dt) vanished and $(length(cands)) new entities share its bounding box; leaving it unmapped"
+            @warn "$operation: $(dt) vanished and $(length(cands)) new entities share its bounding box; leaving it unmapped"
         end
     end
     n_fixed > 0 &&
-        @info "fragment: recovered $n_fixed of $(length(lost)) entities reported deleted"
+        @info "$operation: recovered $n_fixed of $(length(lost)) entities reported deleted"
     return entmap
 end
 
