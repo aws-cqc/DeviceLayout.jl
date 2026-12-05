@@ -56,8 +56,10 @@
 
     # Γ as Palace writes it: the offline mesh's faces of Γ (triangles or quadrilaterals, of the
     # mesh's order), with `attribute`, the one Palace gives Γ, above those it generates at
-    # material interfaces.
-    function write_interface(path, sm, region; attribute=42)
+    # material interfaces. With `scramble`, as another partition of the offline run could:
+    # the nodes numbered otherwise, the faces in another order, from another corner, and
+    # every other face reversed.
+    function write_interface(path, sm, region; attribute=42, scramble=false)
         nodes = Dict{Int, Vector{Float64}}()
         elements = Tuple{Int, Vector{Int}}[]
         for f in interface_faces(sm, region)
@@ -70,6 +72,21 @@
                         nodes[n] = gmsh.model.mesh.getNode(n)[1]
                     end
                 end
+            end
+        end
+        if scramble
+            number = Dict(n => 10^6 - n for n in keys(nodes))
+            nodes = Dict(number[n] => x for (n, x) in nodes)
+            elements = map(enumerate(reverse(elements))) do (i, (type, e))
+                e, nc = [number[n] for n in e], type in (2, 9) ? 3 : 4
+                mids, rest = e[(nc + 1):min(end, 2nc)], e[(2nc + 1):end]
+                corners = [e[2:nc]; e[1]]  # from the second corner
+                isempty(mids) || (mids = [mids[2:nc]; mids[1]])
+                if iseven(i)  # reversed
+                    corners = [corners[1]; reverse(corners[2:nc])]
+                    isempty(mids) || (mids = [mids[nc]; reverse(mids[1:(nc - 1)])])
+                end
+                return (type, [corners; mids; rest])
             end
         end
         order = first(elements)[1] in (2, 3) ? 1 : 2
@@ -92,7 +109,9 @@
         end
         return elements, nodes
     end
-    # The elements on the given faces, by their corners, with their other nodes (rounded).
+    # The elements on the given faces, by their corners, with their other nodes (rounded),
+    # in no order: the corner an element starts from, and its orientation, are not the
+    # file's.
     function elements_of(faces)
         key(x) = Tuple(round.(Int, x .* 1e6))
         els = Dict{Any, Vector{Any}}()
@@ -102,7 +121,7 @@
                 npe, nv = gmsh.model.mesh.getElementProperties(type)[[4, 6]]
                 for i = 1:npe:length(c)
                     xs = [key(gmsh.model.mesh.getNode(n)[1]) for n in c[i:(i + npe - 1)]]
-                    els[Tuple(sort(xs[1:nv]))] = xs[(nv + 1):end]
+                    els[Tuple(sort(xs[1:nv]))] = sort(xs[(nv + 1):end])
                 end
             end
         end
@@ -368,6 +387,8 @@ end
             @test conforming(dimtags(offline["region/deck", 2]))
             interface_path = joinpath(tdir, "environment_interface_$order.msh")
             elements, _ = write_interface(interface_path, offline, region)
+            scrambled_path = joinpath(tdir, "environment_interface_scrambled_$order.msh")
+            write_interface(scrambled_path, offline, region; scramble=true)
             frozen = elements_of(interface_faces(offline, region))
 
             redesign(neighborhood) = begin
@@ -429,6 +450,20 @@ end
             @test attrs.groups["pad"] == [tags[("region/pad", 2)]]
             @test !haskey(offline_attrs.groups, "pad")
             @test !haskey(attrs.groups, "interface")
+
+            # The mesh is Γ's whatever the file's numbering, order and orientations.
+            meshed(path) = begin
+                sm = redesign(true)
+                mesh_against_interface!(sm, record, path)
+                nodes, xyz, _ = gmsh.model.mesh.getNodes()
+                return (
+                    nodes,
+                    xyz,
+                    gmsh.model.mesh.getElements(),
+                    SolidModels.physical_group_tags(sm)
+                )
+            end
+            @test meshed(scrambled_path) == meshed(interface_path)
         end
     end
 

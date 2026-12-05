@@ -8,6 +8,7 @@ export gmsh, populate_size_fields!
 import StaticArrays: SVector
 import NearestNeighbors: KDTree
 import Distances: Euclidean
+import LinearAlgebra: cross, dot
 const MESHSIZE_PARAMS = Dict{
     Symbol,
     Union{

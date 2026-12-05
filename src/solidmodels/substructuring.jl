@@ -389,6 +389,20 @@ function _read_interface(path::AbstractString)
         error("the interface file $path has no \$PalaceInterface section, as Palace writes")
     length(attributes) == 1 ||
         error("the faces of the interface file $path are not of one physical tag")
+    # Γ in an order of its own, so that the mesh against it is Γ's whatever the file's
+    # numbering of nodes, order of faces and their first corners (a file may follow how the
+    # offline run was partitioned): the nodes numbered by their coordinates, each face from
+    # its least corner, the faces by their corners. `mesh_against_interface!` orients them.
+    numbers = sort!(collect(keys(nodes)); by=t -> nodes[t])
+    renumbered = Dict(t => i for (i, t) in enumerate(numbers))
+    canonical = map(elements) do (type, conn)
+        n = get(_FACE_CORNERS, type, length(conn))
+        return (type, _from_least_corner([renumbered[t] for t in conn], n))
+    end
+    sort!(
+        canonical;
+        by=((type, conn),) -> (sort(conn[1:get(_FACE_CORNERS, type, 1)]), type)
+    )
     return (;
         version=parse(Int, header["version"]),
         model=get(header, "model", ""),
@@ -396,9 +410,29 @@ function _read_interface(path::AbstractString)
         order=parse(Int, header["order"]),
         length_unit=parse(Float64, header["length_unit"]),
         attribute=only(attributes),
-        nodes,
-        elements
+        nodes=[nodes[t] for t in numbers],
+        elements=canonical
     )
+end
+
+# The corners of Gmsh's triangles and quadrilaterals, of geometric order 1 and 2
+const _FACE_CORNERS = Dict(2 => 3, 3 => 4, 9 => 3, 10 => 4)
+
+# The nodes of a face of `n` corners (Gmsh's order: corners, then the second-order nodes of
+# the edges from each corner, then a quadrilateral's center) from its least corner on.
+function _from_least_corner(nodes, n)
+    k = argmin(nodes[1:n])
+    at(j) = mod1(k + j - 1, n)
+    length(nodes) == n && return [nodes[at(j)] for j = 1:n]
+    return [[nodes[at(j)] for j = 1:n]; [nodes[n + at(j)] for j = 1:n]; nodes[(2n + 1):end]]
+end
+
+# The nodes of a face of `n` corners, oriented the other way from the same first corner.
+function _reversed(nodes, n)
+    corners = [nodes[1]; reverse(nodes[2:n])]
+    length(nodes) == n && return corners
+    mids = nodes[(n + 1):(2n)]  # of the edges (1, 2), (2, 3), ..., (n, 1)
+    return [corners; mids[n]; reverse(mids[1:(n - 1)]); nodes[(2n + 1):end]]
 end
 
 # The tolerance (in μm) within which a node of the interface file is on an entity of the model,
@@ -451,14 +485,16 @@ of these attributes. So write the solver's configuration of a redesign after mes
 against Γ, from [`SolidModels.substructuring_attributes`](@ref)`(sm, record)`, which also
 gives the tags of the groups outside the region.
 
-Γ's CAD faces are the faces of the model's boundary that the file's faces lie on. Γ's points,
-curves and faces get the file's nodes, each curve the edges of the file's faces along it, and
-the model is meshed against them, at the geometric order of the file, so that Γ comes out as
-in the file, its second-order nodes included. The order is the file's whatever
-`SolidModels.mesh_order()`, which is left unchanged, with a message if it differs: the online
-run needs the file's. Γ's mesh comes first, so a model that has a mesh already is rejected.
-Γ's faces are triangles or quadrilaterals (the sides of a structured extrusion, along which Γ
-may run), against which the volume mesh has pyramids.
+Γ's CAD faces are the faces of the model's boundary that the file's faces lie on. Γ's
+points, curves and faces get the file's nodes, each curve the edges of the file's faces
+along it, and the model is meshed against them, at the geometric order of the file, so that
+Γ comes out as in the file, its second-order nodes included. The mesh is Γ's: the file's
+numbering of nodes, order of faces and their orientations, which may follow how the offline
+run was partitioned, do not change it, and Γ's faces are oriented as their CAD faces. The
+order is the file's whatever `SolidModels.mesh_order()`, which is left unchanged, with a
+message if it differs: the online run needs the file's. Γ's mesh comes first, so a model
+that has a mesh already is rejected. Γ's faces are triangles or quadrilaterals (the sides of
+a structured extrusion, along which Γ may run), against which the volume mesh has pyramids.
 
 Returns `(; model, faces, triangles, quadrilaterals)`: the ID of the condensed model the file
 names, Γ's CAD faces, and its numbers of triangles and quadrilaterals.
@@ -534,6 +570,14 @@ function mesh_against_interface!(
             "the region's geometry at Γ differs from that of the offline run"
         )
         return boundary[k]
+    end
+    # Each face oriented as its CAD face, along its normal.
+    for i in eachindex(elements)
+        a, b, c = (collect(coords(t)) for t in elements[i][1:3])
+        uv = gmsh.model.getParametrization(face_of[i]..., (a .+ b .+ c) ./ 3)
+        normal = gmsh.model.getNormal(face_of[i][2], uv)
+        dot(cross(b .- a, c .- a), normal) < 0 &&
+            (elements[i] = _reversed(elements[i], ncorners[i]))
     end
     faces = unique(face_of)
     # The file's faces mesh Γ's faces against their boundary curves only.
