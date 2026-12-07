@@ -1474,9 +1474,10 @@ function round_to_curvilinearpolygon(
             end
         end
     end
-    _skip_unfit_fillets!(fillets, pol, curve_index_at_vertex, min_angle)
+    dropped = _skip_unfit_fillets!(fillets, pol, curve_index_at_vertex, min_angle)
 
     for i in eachindex(poly)
+        dropped[i] && continue
         f = fillets[i]
         if isnothing(f)
             push!(new_points, poly[i])
@@ -1499,7 +1500,8 @@ function round_to_curvilinearpolygon(
     # Need to shift start indices for all old curves if new points were introduced
     # behind them by the additional curves. Need to do this iteratively, in case the
     # shifted point overtakes added in points.
-    old_curve_start_idx = deepcopy(pol.curve_start_idx)
+    # A dropped vertex lies between straight sides, so no curve starts there
+    old_curve_start_idx = map(c -> c - count(view(dropped, 1:(c - 1))), pol.curve_start_idx)
     for nci ∈ new_curve_start_idx
         old_curve_start_idx[old_curve_start_idx .>= nci] .+= 1
     end
@@ -1548,19 +1550,19 @@ struct _CornerFillet{V}
     trim_out::Union{Nothing, Point{V}}
 end
 
-# Leave out the fillets that don't fit on their sides, by the rule `_round_poly` uses
+# Leave out the fillets that don't fit on their sides, by the rule `_round_poly` uses, and
+# return the vertices to leave out because a fillet runs past them (see `sharp_corners`)
 function _skip_unfit_fillets!(
     fillets::Vector{Union{Nothing, _CornerFillet{V}}},
     pol::CurvilinearPolygon,
     curve_index_at_vertex::Dict{Int, Int},
-    min_angle::Real
+    min_angle
 ) where {V}
     poly = pol.p
     len = length(poly)
     taken_in = zeros(V, len)
     taken_out = zeros(V, len)
     side_len = zeros(V, len)
-    through = falses(len)
     for i in eachindex(poly)
         j = mod1(i + 1, len)
         a, b = fillets[i], fillets[j]
@@ -1569,11 +1571,6 @@ function _skip_unfit_fillets!(
             side_len[i] = norm(poly[j] - poly[i])
             !isnothing(a) && (taken_out[i] = norm(Paths.p1(a.fillet) - poly[i]))
             !isnothing(b) && (taken_in[j] = norm(Paths.p0(b.fillet) - poly[j]))
-            h = mod1(i - 1, len)
-            through[i] =
-                isnothing(a) &&
-                !haskey(curve_index_at_vertex, h) &&
-                Polygons._collinear(poly[h], poly[i], poly[j], min_angle)
         else
             # Only arcs are trimmed. A fillet on a curved side that doesn't trim it (a
             # non-arc curve, or a corner rounded as line-line) has no length to measure and
@@ -1589,7 +1586,19 @@ function _skip_unfit_fillets!(
             end
         end
     end
-    sharp = Polygons.sharp_corners(
+    through = map(eachindex(poly)) do i
+        isnothing(fillets[i]) || return false
+        neighbors = Polygons.distinct_neighbors(poly, i)
+        isnothing(neighbors) && return false
+        h, j = neighbors
+        # Every side from `h` to `j` is straight
+        any(
+            m -> haskey(curve_index_at_vertex, mod1(m, len)),
+            h:(h + mod(j - h, len) - 1)
+        ) && return false
+        return Polygons.collinear_corner(poly[h], poly[i], poly[j], min_angle)
+    end
+    (; sharp, dropped) = Polygons.sharp_corners(
         taken_in,
         taken_out,
         side_len,
@@ -1597,7 +1606,7 @@ function _skip_unfit_fillets!(
         Polygons._round_atol(V, V)
     )
     fillets[sharp] .= nothing
-    return fillets
+    return dropped
 end
 
 # Straight-straight corner fillet, returning a symbolic `Paths.Turn` (or `p1` if the corner

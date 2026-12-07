@@ -705,7 +705,7 @@ end
         isapprox(abs(signed_area(q)), sum(area.(to_polygons(union2d(q)))); rtol=1e-8)
 
     # Region of a circle cut by a rectangle. On the 1.97 μm bottom side, the line-line
-    # fillet at (1, 0.4) μm takes 1 μm and the line-arc fillet at the circle 1.55 μm.
+    # fillet at (1, 0.4) μm takes 1 μm and the line-arc fillet at the circle 1.54 μm.
     t = Paths.Turn(
         (atand(sqrt(8)) - asind(0.4 / 3))°,
         3.0μm;
@@ -816,13 +816,48 @@ end
     @test isempty(styled_loop(rect0, Rounded(2.0)).curves)
 
     # A side runs across a vertex left unrounded as collinear: the 60° corner at the origin
-    # keeps its 1.73 μm fillet, though a collinear vertex lies 1.2 μm along its side
+    # keeps its 1.73 μm fillet, though a collinear vertex lies 1.2 μm along its side. The
+    # fillet replaces the vertex, so the outline doesn't run out to it and back. The same goes
+    # for a repeated collinear vertex.
     A, B, C = Point(0.0, 0.0)μm, Point(10.0, 0.0)μm, Point(5.0, 5sqrt(3))μm
     equi = Polygon([A, B, C])
-    equi_mid = Polygon([A, B, C, A + 0.12 * (C - A)])
-    @test abs(signed_area(to_polygons(Rounded(1.0μm)(equi_mid)))) ≈
-          abs(signed_area(to_polygons(Rounded(1.0μm)(equi))))
-    @test length(styled_loop(equi_mid, Rounded(1.0μm)).curves) == 3
+    mid, D = A + 0.12 * (C - A), Point(1.2, 0.0)μm
+    for (p, v) in ((Polygon([A, B, C, mid]), mid), (Polygon([A, D, D, B, C]), D))
+        q = to_polygons(Rounded(1.0μm)(p))
+        @test abs(signed_area(q)) ≈ abs(signed_area(to_polygons(Rounded(1.0μm)(equi))))
+        @test !(v in points(q))
+        c = styled_loop(p, Rounded(1.0μm))
+        @test length(c.curves) == 3
+        @test !(v in c.p)
+    end
+    # The same next to an arc, with the vertex before or after the arc in the list
+    sty = Rounded(0.5μm; min_side_len=0.0μm)
+    cut_mid =
+        CurvilinearPolygon([cut.p[1], Point(1.0μm, 0.7μm), cut.p[2], cut.p[3]], [t], [4])
+    cut_mid2 =
+        CurvilinearPolygon([cut.p[2], cut.p[3], cut.p[1], Point(1.0μm, 0.7μm)], [t], [2])
+    for c in (cut_mid, cut_mid2)
+        rc = styled_loop(c, sty)
+        @test length(rc.curves) == 4
+        @test !(Point(1.0μm, 0.7μm) in rc.p)
+        @test abs(signed_area(to_polygons(rc))) ≈
+              abs(signed_area(to_polygons(styled_loop(cut, sty))))
+    end
+
+    # `min_angle` can be an angle with units when calling `round_to_curvilinearpolygon` on
+    # line-arc corners
+    half_disk = CurvilinearPolygon(
+        [Point(5.0, 0.0)μm, Point(-5.0, 0.0)μm],
+        [Paths.Turn(180°, 5.0μm; p0=Point(5.0, 0.0)μm, α0=90°)],
+        [1]
+    )
+    @test length(
+        DeviceLayout.Curvilinear.round_to_curvilinearpolygon(
+            half_disk,
+            1.0μm;
+            min_angle=1°
+        ).curves
+    ) == 3
 
     # `rounded_corner` gives the points of one fillet
     arc = rounded_corner(Point(10.0, 0.0)μm, Point(0.0, 0.0)μm, Point(0.0, 10.0)μm, 1.0μm)

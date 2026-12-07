@@ -717,10 +717,14 @@ A corner stays sharp where its fillet doesn't fit on its sides:
 In deciding which corners stay sharp:
 
   - Fits are checked to within 1 nm (0.001 without units).
-  - A side runs across vertices that aren't rounded because they're collinear within
-    `min_angle`.
-  - Each side is judged as if every selected corner were rounded, so a corner can stay sharp
-    because of a neighbor that itself stays sharp.
+  - Sides given as curves other than circular arcs aren't checked.
+  - For a corner between two straight sides, a side runs across vertices that aren't rounded
+    because they're collinear within `min_angle`, repeated vertices included, and a fillet
+    that runs past such a vertex replaces it. `min_side_len` is still compared with the
+    distance to the adjacent vertex.
+  - Fillets too long for one of their sides are left out first. The rest are judged as if
+    every selected corner were rounded, so a corner can stay sharp because of a neighbor that
+    itself stays sharp.
   - The result doesn't depend on the polygon's start vertex or orientation.
 
 Only a fillet's own two sides are checked. A fillet that fits on them can still cross another
@@ -1008,18 +1012,17 @@ function _round_poly(
     side_len = map(i -> norm(poly[mod1(i + 1, len)] - poly[i]), 1:len)
     through = map(1:len) do i
         isnothing(geoms[i]) || return false
-        return _collinear(
-            poly[mod1(i - 1, len)],
-            poly[i],
-            poly[mod1(i + 1, len)],
-            min_angle
-        )
+        neighbors = distinct_neighbors(poly, i)
+        isnothing(neighbors) && return false
+        h, j = neighbors
+        return collinear_corner(poly[h], poly[i], poly[j], min_angle)
     end
     # The fit tolerance is the default rounding tolerance, not the discretization `atol`, as
     # in `round_to_curvilinearpolygon`
-    sharp = sharp_corners(taken, taken, side_len, through, _round_atol(T, T))
+    (; sharp, dropped) = sharp_corners(taken, taken, side_len, through, _round_atol(T, T))
     new_polygon = Point{V}[]
     for i in eachindex(poly)
+        dropped[i] && continue
         geom = geoms[i]
         if isnothing(geom) || sharp[i]
             push!(new_polygon, poly[i])
@@ -1048,6 +1051,10 @@ end
 # depends on the order the sides are visited, so the result doesn't depend on the start vertex
 # or the direction of the list. A tie leaves both corners sharp: keeping either one wouldn't
 # survive a reflection.
+#
+# Returns `sharp`, the corners that stay sharp, and `dropped`, the `through` vertices that a
+# fillet still placed runs past. Those are left out, or the outline would double back over
+# them.
 function sharp_corners(
     taken_in::AbstractVector{T},
     taken_out::AbstractVector{T},
@@ -1057,14 +1064,14 @@ function sharp_corners(
 ) where {T}
     len = length(side_len)
     sharp = falses(len)
+    dropped = falses(len)
     corners = findall(!, through)
     n = length(corners)
-    n == 0 && return sharp
-    # Length of the run of sides from `corners[k]` to the next corner
+    n == 0 && return (; sharp, dropped)
+    # Number of sides, and their length, in the run from `corners[k]` to the next corner
+    run_sides = map(k -> mod(corners[mod1(k + 1, n)] - corners[k] - 1, len) + 1, 1:n)
     run_len = map(1:n) do k
-        i = corners[k]
-        sides = mod(corners[mod1(k + 1, n)] - i - 1, len) + 1
-        return sum(m -> side_len[mod1(i + m, len)], 0:(sides - 1))
+        return sum(m -> side_len[mod1(corners[k] + m, len)], 0:(run_sides[k] - 1))
     end
     # A fillet longer than one of its sides overruns it whatever its neighbors do
     too_long = map(1:n) do k
@@ -1082,12 +1089,38 @@ function sharp_corners(
         overlapping[l] |= b > a - atol
     end
     sharp[corners] .= too_long .| overlapping
-    return sharp
+    for k = 1:n
+        i, l = corners[k], corners[mod1(k + 1, n)]
+        dist = zero(T) # from corner `i` along the run
+        for m = 1:(run_sides[k] - 1)
+            dist += side_len[mod1(i + m - 1, len)]
+            dropped[mod1(i + m, len)] =
+                (!sharp[i] && dist < taken_out[i]) ||
+                (!sharp[l] && run_len[k] - dist < taken_in[l])
+        end
+    end
+    return (; sharp, dropped)
+end
+
+# The nearest vertices before and after vertex `i` of `poly` that aren't repeats of it, or
+# `nothing` if every vertex is
+function distinct_neighbors(poly::AbstractVector{<:Point}, i::Integer)
+    len = length(poly)
+    h = mod1(i - 1, len)
+    while poly[h] == poly[i]
+        h == i && return nothing
+        h = mod1(h - 1, len)
+    end
+    j = mod1(i + 1, len)
+    while poly[j] == poly[i]
+        j = mod1(j + 1, len)
+    end
+    return h, j
 end
 
 # Whether `Rounded` leaves the corner at `p1` unrounded because its sides are collinear within
-# `min_angle`, by the test in `_rounded_corner_geometry`
-function _collinear(p0::Point, p1::Point, p2::Point, min_angle::Real)
+# `min_angle`
+function collinear_corner(p0::Point, p1::Point, p2::Point, min_angle)
     v1 = (p1 - p0) / norm(p1 - p0)
     v2 = (p2 - p1) / norm(p2 - p1)
     return isapprox(
@@ -1138,7 +1171,7 @@ function _rounded_corner_geometry(
     if (l1 > zero(l1) && !isapprox(l1, zero(l1), atol=atol)) ||
        (l2 > zero(l2) && !isapprox(l2, zero(l2), atol=atol))
         return nothing
-    elseif isapprox(rem2pi(α1 - α2, RoundNearest), 0, atol=min_angle)
+    elseif collinear_corner(p0, p1, p2, min_angle)
         return nothing
     end
 
