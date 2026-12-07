@@ -7,17 +7,20 @@
 # ops in `postrender.jl` (`fragment_geom!`, `fragment_near!`, ...), which require both
 # operands to belong to the same model.
 #
-# The placement is decomposed into three pieces (see `_place_imported!`):
+# The placement is decomposed into four pieces (see `_place_imported!`):
 #   * a uniform 3D scale, for deliberate resizing or raw-coordinate unit conversion;
+#   * an optional flip upside down (a half-turn about the x axis), for a part mounted face
+#     down or authored with the opposite z orientation;
 #   * an in-plane `ScaledIsometry` — rotation, optional x-reflection, in-plane magnification,
 #     and (x, y) translation — reusing the exact transform that the schematic layer computes
 #     when it mates two `Hook`s; and
 #   * an out-of-plane z-shift, typically the height of the target layer in the process stack.
-# Together these cover placement on a planar chip surface without an arbitrary 3D tilt.
+# Together these cover placement on either side of a planar surface without an arbitrary 3D
+# tilt.
 
 """
     import_solid!(sm::SolidModel, filename;
-                  transform=ScaledIsometry(), z=0.0 * STP_UNIT, scale=1.0,
+                  transform=ScaledIsometry(), z=0.0 * STP_UNIT, scale=1.0, flip=false,
                   groupname="imported", format="", group_map=identity)
 
 Import an external CAD solid from `filename` into `sm` and position it with an affine
@@ -37,9 +40,18 @@ imported entities are positioned by:
  1. scaling the raw geometry uniformly by `scale`, for deliberate resizing or conversion of
     raw coordinates without usable unit metadata. Unit-aware files such as STEP are already
     converted to μm by the `SolidModel`'s OpenCASCADE target-unit setting;
- 2. applying the in-plane `transform::ScaledIsometry` (rotation / reflection / in-plane
+ 2. if `flip` is `true`, turning the part upside down by a half-turn about the x axis
+    through the origin of the file's coordinates, `(x, y, z) -> (x, -y, -z)`, for a part
+    mounted face down or authored with z pointing the other way;
+ 3. applying the in-plane `transform::ScaledIsometry` (rotation / reflection / in-plane
     magnification / (x, y) translation) — the same transform produced by mating two `Hook`s;
- 3. lifting by `z` in the out-of-plane direction (typically the target layer's top surface).
+ 4. lifting by `z` in the out-of-plane direction (typically the target layer's top surface).
+
+The steps apply in this order, so `transform` and `z` place the flipped part exactly as they
+would place an unflipped one: the file's z = 0 plane lands at `z`, with the part's former top
+now facing down, and a point `(x, y)` of that plane, after scaling, goes to
+`transform(Point(x, -y))`. To flip about the y axis instead, `(x, y, z) -> (-x, y, -z)`,
+combine `flip=true` with a 180° rotation in `transform`.
 
 The result is registered as a physical group named `groupname` (pass `groupname=nothing` to
 skip group creation). Returns the imported entities as a vector of `(dim, tag)` `Tuple`s.
@@ -62,12 +74,14 @@ group rather than creating a second group inside `import_solid!`:
 Only the highest-dimensional entities (the solid volumes) are returned and registered,
 discarding stray construction curves. `format` is forwarded to `occ.importShapes`.
 
-Rotation and translation keep analytic surfaces (planes, cylinders, ...). So does `scale`
-for STEP and BREP files, which is applied while reading. Scaling a `.xao`, reflecting, and
-an in-plane `mag(transform) != 1` convert the affected surfaces to BSplines, so prefer
-`.xao` files authored in μm.
+Rotation, translation, and `flip` keep analytic surfaces (planes, cylinders, ...): the flip
+is a rotation, not a mirror image. So does `scale` for STEP and BREP files, which is applied
+while reading. Scaling a `.xao`, reflecting, and an in-plane `mag(transform) != 1` convert the
+affected surfaces to BSplines, so prefer `.xao` files authored in μm.
 
-A `.xao` file also carries physical groups. These are registered in `sm` under
+A `.xao` file also carries physical groups. They are registered after the placement, `flip`
+included, so they hold the placed entities. (A rotation of the entities after the import, by
+contrast, makes gmsh drop those groups.) The groups are registered in `sm` under
 `group_map(name)`, so a mapping such as `n -> n * "_pkg"` keeps them apart from groups already
 in the model; with the default `identity`, an imported group with the same name and dimension
 as an existing one replaces it. Pass `group_map=nothing` to discard the file's groups. Existing
@@ -93,8 +107,8 @@ end
 
 """
     import_solid!(sm::SolidModel, filename, transforms::AbstractVector{<:ScaledIsometry};
-                  z=0.0 * STP_UNIT, scale=1.0, groupname="imported", format="",
-                  group_map=identity)
+                  z=0.0 * STP_UNIT, scale=1.0, flip=false, groupname="imported",
+                  format="", group_map=identity)
 
 Import `filename` once and place a copy at each of `transforms`. Returns one vector of
 `(dim, tag)` `Tuple`s per transform, in the order of `transforms`.
@@ -106,8 +120,9 @@ single placement. A `.xao` with a free-standing entity that shares a sub-shape w
 of a different dimension, such as a sheet with an edge on a solid, is read once per copy
 instead, since copying would detach them; the groups are still registered once.
 
-`z`, `groupname`, and `group_map` each take one value used for every copy, or a vector with
-one value per copy. Copies that share a name share a group: by default every copy goes in
+`z`, `flip`, `groupname`, and `group_map` each take one value used for every copy, or a
+vector with one value per copy, e.g. `flip=[false, true]` for one part mounted face up and one
+face down. Copies that share a name share a group: by default every copy goes in
 `"imported"`, and each `.xao` group collects its entities from every copy. Per-copy names keep
 them apart, e.g. `groupname=["bond_\$i" for i in eachindex(transforms)]` with
 `group_map=[n -> "bond_\$(i)_\$n" for i in eachindex(transforms)]`.
@@ -121,6 +136,7 @@ function import_solid!(
     transforms::AbstractVector{<:DeviceLayout.ScaledIsometry};
     z=0.0 * STP_UNIT,
     scale=1.0,
+    flip=false,
     groupname="imported",
     format="",
     group_map=identity
@@ -134,6 +150,10 @@ function import_solid!(
     isempty(transforms) && throw(ArgumentError("import_solid!: no transforms given"))
     n = length(transforms)
     zs = _per_copy(z, n, :z)
+    flips = _per_copy(flip, n, :flip)
+    # Checked up front so a bad value fails before anything is read into the model.
+    all(f -> f isa Bool, flips) ||
+        throw(ArgumentError("import_solid!: `flip` must be a Bool or a vector of Bools"))
     groupnames = _per_copy(groupname, n, :groupname)
     group_maps = _per_copy(group_map, n, :group_map)
 
@@ -161,6 +181,7 @@ function import_solid!(
             file_groups,
             transforms,
             zs,
+            flips,
             is_xao ? scale : 1.0;
             needs_map=!isempty(file_groups) && any(!isnothing, group_maps[1:(n - 1)])
         )
@@ -187,7 +208,8 @@ function import_solid!(
 end
 
 """
-    _place_copies!(sm, filename, proto, file_groups, transforms, zs, place_scale; needs_map)
+    _place_copies!(sm, filename, proto, file_groups, transforms, zs, flips, place_scale;
+                   needs_map)
         -> (placed, placement_groups)
 
 Make one placement of the freshly imported entities `proto` per transform, place them, and
@@ -208,6 +230,7 @@ function _place_copies!(
     file_groups,
     transforms,
     zs,
+    flips,
     place_scale;
     needs_map
 )
@@ -230,7 +253,16 @@ function _place_copies!(
         # Reading once per copy costs n reads, so say so for anyone profiling a slow import.
         @debug "import_solid!: $(repr(filename)) has free-standing entities that share " *
                "sub-shapes with others, so it is read once per copy ($n reads)"
-        return _place_merges!(sm, filename, proto, file_groups, transforms, zs, place_scale)
+        return _place_merges!(
+            sm,
+            filename,
+            proto,
+            file_groups,
+            transforms,
+            zs,
+            flips,
+            place_scale
+        )
     end
     copies = Vector{Tuple{Int32, Int32}}[_copy_by_dim(roots) for _ = 1:(n - 1)]
     closures = needs_map ? _copy_closures(sm, roots, copies) : nothing
@@ -245,9 +277,9 @@ function _place_copies!(
     # STEP/BREP are scaled while reading, which the copies inherit; only `.xao` scales here.
     for i = 1:(n - 1)
         dts = needs_map ? sort(last(closures[i]); by=first) : copies[i]
-        _place_imported!(dts, transforms[i], zs[i]; scale=place_scale)
+        _place_imported!(dts, transforms[i], zs[i]; scale=place_scale, flip=flips[i])
     end
-    _place_imported!(proto, transforms[n], zs[n]; scale=place_scale)
+    _place_imported!(proto, transforms[n], zs[n]; scale=place_scale, flip=flips[n])
     _synchronize!(sm)
 
     placed = [filter(dt -> dt[1] == top, cp) for cp in copies]
@@ -264,7 +296,7 @@ function _place_copies!(
 end
 
 """
-    _place_merges!(sm, filename, proto, file_groups, transforms, zs, place_scale)
+    _place_merges!(sm, filename, proto, file_groups, transforms, zs, flips, place_scale)
         -> (placed, placement_groups)
 
 The fallback of `_place_copies!` for a `.xao` that `occ.copy` cannot reproduce: merge the file
@@ -272,7 +304,16 @@ once more for each placement but the last, which is the already merged `proto`, 
 merge as a whole, as a separate import would. The model's groups are already stripped, so
 each merge only has to strip its own groups.
 """
-function _place_merges!(sm, filename, proto, file_groups, transforms, zs, place_scale)
+function _place_merges!(
+    sm,
+    filename,
+    proto,
+    file_groups,
+    transforms,
+    zs,
+    flips,
+    place_scale
+)
     n = length(transforms)
     top = maximum(first, proto)
     merges = map(1:(n - 1)) do _
@@ -285,9 +326,9 @@ function _place_merges!(sm, filename, proto, file_groups, transforms, zs, place_
     # Merges happen before anything moves, so a merge never lands on a placed copy. Each
     # merge's entities are listed lowest dimension first, as for the prototype.
     for (i, (dts, _)) in enumerate(merges)
-        _place_imported!(dts, transforms[i], zs[i]; scale=place_scale)
+        _place_imported!(dts, transforms[i], zs[i]; scale=place_scale, flip=flips[i])
     end
-    _place_imported!(proto, transforms[n], zs[n]; scale=place_scale)
+    _place_imported!(proto, transforms[n], zs[n]; scale=place_scale, flip=flips[n])
     _synchronize!(sm)
     placed = [filter(dt -> dt[1] == top, dts) for (dts, _) in merges]
     push!(placed, filter(dt -> dt[1] == top, proto))
@@ -471,28 +512,46 @@ function _strip_physical_groups!()
 end
 
 """
-    _place_imported!(dimtags, transform::ScaledIsometry, z; scale=1.0)
+    _place_imported!(dimtags, transform::ScaledIsometry, z; scale=1.0, flip=false)
 
 Move freshly imported entities to their placement, mapping a point `p` to
 
-    R(φ) · diag(m, m·sgn, scale) · p + (tx, ty, z)    with  m = mag(transform)·scale,
-                                                             sgn = xrefl(transform) ? -1 : 1
+    R(φ) · diag(m, m·sgn, scale) · F · p + (tx, ty, z)    with
+        m = mag(transform)·scale,  sgn = xrefl(transform) ? -1 : 1,
+        F = flip ? diag(1, -1, -1) : I
 
 where `R(φ)` rotates by `rotation(transform)` about the z axis and `(tx, ty)` is
-`origin(transform)`. The reflection sign convention matches `linearmap` in `transform.jl`,
-so a reflected hook mate produces a consistently reflected solid. `scale` multiplies z as
-well, while `mag(transform)` follows 2D `ScaledIsometry` semantics and affects x and y only.
+`origin(transform)`, and `F` is the half-turn about the x axis that turns the part upside
+down. The reflection sign convention matches `linearmap` in `transform.jl`, so a reflected
+hook mate produces a consistently reflected solid. `scale` multiplies z as well, while
+`mag(transform)` follows 2D `ScaledIsometry` semantics and affects x and y only.
 
 The map is applied as separate OCC operations, each skipped when it is the identity, because
 OCC's general affine transform converts every surface to a BSpline. Rotation and translation
 keep analytic surfaces; reflection and scaling do not.
+
+`F` has determinant +1, so it is applied as `occ.rotate` by π about the x axis. Written as
+`occ.affineTransform` with diag(1, -1, -1), or as two `occ.mirror` calls, the same map goes
+through OCC's general transform, which turns cylinders and planes into BSplines and perturbs
+the volume (by about 1% for a cylinder).
 """
-function _place_imported!(dimtags, transform::DeviceLayout.ScaledIsometry, z; scale=1.0)
+function _place_imported!(
+    dimtags,
+    transform::DeviceLayout.ScaledIsometry,
+    z;
+    scale=1.0,
+    flip=false
+)
     occ = gmsh.model.occ
-    # Diagonal part first (reflection and scale commute with each other).
+    # Diagonal part first (reflection, scale, and the flip are all diagonal, so they commute
+    # with each other; only their order relative to `R(φ)` matters).
     DeviceLayout.xrefl(transform) && occ.mirror(dimtags, 0, 1, 0, 0)   # y -> -y
     m = DeviceLayout.mag(transform) * scale
     (m != 1 || scale != 1) && occ.dilate(dimtags, 0, 0, 0, m, m, scale)
+    # Upside down: (x, y, z) -> (x, -y, -z), a proper rotation, so OCC keeps the surfaces'
+    # analytic types. It acts in the part's own frame, before the in-plane rotation, so that
+    # `transform` places a flipped part the same way as an unflipped one.
+    flip && occ.rotate(dimtags, 0, 0, 0, 1, 0, 0, π)
     φ = ustrip(°, DeviceLayout.rotation(transform))
     iszero(mod(φ, 360)) || occ.rotate(dimtags, 0, 0, 0, 0, 0, 1, deg2rad(φ))
     # Translation in model units (μm). `origin` may be `nothing`, meaning no translation.

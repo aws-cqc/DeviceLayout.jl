@@ -13,6 +13,11 @@ The format of this changelog is based on
     every placement. Physical groups from a `.xao` file are assigned to each copy, under one
     shared name or per-copy names. `SolidModelComponent` instances that share a file and
     `scale` are imported this way automatically.
+  - `SolidModels.import_solid!` takes `flip=true` to import a part upside down, for parts
+    mounted face down or authored with z reversed
+    ([#393](https://github.com/aws-cqc/DeviceLayout.jl/issues/393)). The flip is a half-turn
+    about the x axis, so analytic surfaces and volumes are kept, and a `.xao` file's physical
+    groups are assigned after it. The multi-placement form takes one value per copy.
 
 ### Changed
 
