@@ -302,7 +302,7 @@ function _restore_groups!(sm::SolidModel, groups)
     _synchronize!(sm)
     for (d, nm, tags) in groups
         delete!(dimgroupdict(sm, d), nm)
-        _set_group!(sm, [(d, t) for t in tags], nm)
+        set_group!(sm, [(d, t) for t in tags], nm)
     end
 end
 
@@ -329,7 +329,7 @@ function _register_merged!(sm::SolidModel, entries)
     gmsh.model.set_current(name(sm))
     _synchronize!(sm)
     for nm in order
-        _set_group!(sm, merged[nm], nm)
+        set_group!(sm, merged[nm], nm)
     end
 end
 
