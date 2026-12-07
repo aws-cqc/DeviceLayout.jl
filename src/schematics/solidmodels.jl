@@ -678,8 +678,10 @@ end
 Prerender operation: the union of the 2D groups `object` and `tool`, or of `object` with
 itself, each a group name or a vector of names. Returns the merged
 `Vector{CurvilinearRegion}` from [`union2d_curved`](@ref), which keeps the curves, and the
-pieces of those it cuts. The dimensions must be 2; for 3D groups, use
-`combine_groups`. See `prerender_ops` in [`SolidModelTarget`](@ref).
+pieces of those it cuts. As in `SolidModels.union_geom!`, missing groups are logged and the
+others are used, `remove_object` / `remove_tool` remove the inputs, and the form with a
+single dimension `d` is a self-union that removes `object`. The dimensions must be 2; for 3D
+groups, use `combine_groups`. See `prerender_ops` in [`SolidModelTarget`](@ref).
 
 !!! warning "Experimental API"
 
@@ -706,8 +708,8 @@ union_geom2d!(groups::AbstractDict, object, d::Integer; remove_object=true, kwar
     difference_geom2d!(groups, object, tool, d1=2, d2=2;
         remove_object=false, remove_tool=false)
 
-Prerender operation: the difference of the groups `object` and `tool`, each a group name or
-a vector of names. Returns the resulting `Vector{CurvilinearRegion}` from
+Prerender operation: the difference of the 2D groups `object` and `tool`, each a group name
+or a vector of names. Returns the resulting `Vector{CurvilinearRegion}` from
 [`difference2d_curved`](@ref), which keeps the curves, and the pieces of those it cuts. As in
 `SolidModels.difference_geom!`, a missing `object` is an error, other missing groups are
 logged and the rest are used, and `remove_object` / `remove_tool` remove the inputs. The
@@ -980,8 +982,6 @@ fragment pass.
         of the shapes it was cut by, each can place the cut vertex differently, up to about
         one discretization chord apart (see [`recover_curves`](@ref)), which leaves a short
         edge between them.
-      - The emitted groups must not overlap, as
-        [`SolidModels.render_conformal!`](@ref)`(sm, cs)` requires.
 
 The target's layers, levels, indices, technology, `rendering_options` and physical-group
 names are used as in `render!`. Each element is converted with `to_primitives` and the

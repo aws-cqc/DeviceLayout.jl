@@ -1330,6 +1330,9 @@ end
         empty_hole =
             CurvilinearRegion(big.exterior, [hole, CurvilinearPolygon(empty(points(hole)))])
         @test only(only(DeviceLayout.renest_holes([empty_hole])).holes) === hole
+        # So can a region without points, whose holes go to the region containing them
+        empty_region = CurvilinearRegion(CurvilinearPolygon(empty(points(hole))), [hole])
+        @test only(DeviceLayout.renest_holes([big, empty_region])).holes == [hole]
     end
 end
 

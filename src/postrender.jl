@@ -1025,6 +1025,9 @@ function renest_holes(
         append!(orphans, holes[.!inside])
         out[i] = CurvilinearRegion{T}(r.exterior, nonempty[inside])
     end
+    # Curve recovery can leave an exterior without points too, which contains no hole, so
+    # the holes of its region are orphans
+    filter!(r -> !isempty(points(r.exterior)), out)
     isempty(orphans) || _adopt_orphans!(out, orphans, atol_nm; caller=nothing)
     return out
 end
