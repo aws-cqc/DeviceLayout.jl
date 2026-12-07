@@ -706,11 +706,15 @@ end
     end
 
 Rounded polygon style defined by either radius absolute radius `abs_r` or relative radius
-`rel_r`. Only one of `abs_r` or `rel_r` can be non-zero at once. Can't handle shapes
-with angles too sharp relative to segment length.
+`rel_r`. Only one of `abs_r` or `rel_r` can be non-zero at once.
 
-Where the fillets at the two ends of a side would overlap, the one that would take more of
-the side is left out, and its corner stays sharp.
+A corner stays sharp where its fillet doesn't fit:
+
+  - where the fillet would take more than the whole of one of its sides;
+  - where the fillets at the two ends of a side would overlap: the one that would take more
+    of the side, or both if they would take the same.
+
+Which corners stay sharp doesn't depend on the polygon's start vertex or orientation.
 
 Prefer to round last: apply `Rounded` after clipping operations (`union2d`, `difference2d`, etc.)
 or `offset`, since these materialize the exact circular fillets specified by `Rounded` as large
@@ -989,26 +993,15 @@ function _round_poly(
             min_angle=min_angle
         )
     end
-    # Where the fillets at both ends of a side take more than the side, they would cross or
-    # the boundary would double back; the one that takes more is skipped. A fillet takes
-    # the same length of both its sides.
-    skipped = falses(len)
-    tol = _round_atol(T, T) # as for `CurvilinearPolygon`s, whatever the discretization `atol`
-    for i in eachindex(poly)
-        j = mod1(i + 1, len)
-        (isnothing(geoms[i]) || isnothing(geoms[j]) || skipped[i] || skipped[j]) && continue
-        taken_a = norm(poly[i] - geoms[i].start)
-        taken_b = norm(poly[j] - geoms[j].start)
-        side = norm(poly[j] - poly[i])
-        (taken_a + taken_b <= side || isapprox(taken_a + taken_b, side; atol=tol)) &&
-            continue
-        # Ties within tolerance skip `i`, so both rounding paths skip the same corner
-        skipped[(taken_a > taken_b || isapprox(taken_a, taken_b; atol=tol)) ? i : j] = true
-    end
+    # A fillet takes the same length of both its sides
+    taken = map(i -> isnothing(geoms[i]) ? zero(V) : norm(poly[i] - geoms[i].start), 1:len)
+    side_len = map(i -> norm(poly[mod1(i + 1, len)] - poly[i]), 1:len)
+    # As for `CurvilinearPolygon`s, whatever the discretization `atol`
+    sharp = sharp_corners(taken, taken, side_len, _round_atol(T, T))
     new_polygon = Point{V}[]
     for i in eachindex(poly)
         geom = geoms[i]
-        if isnothing(geom) || skipped[i]
+        if isnothing(geom) || sharp[i]
             push!(new_polygon, poly[i])
         else
             # Includes endpoints -- may duplicate points
@@ -1024,6 +1017,37 @@ function _round_poly(
         end
     end
     return Polygon(new_polygon)
+end
+
+# Which corners of a polygon stay sharp because their fillets don't fit, for `_round_poly` and
+# `Curvilinear.round_to_curvilinearpolygon`, so that a plain polygon keeps the same fillets in
+# both. `taken_in[i]` and `taken_out[i]` are the lengths the fillet at vertex `i` takes of the
+# sides before and after it (zero for no fillet); `side_len[i]` is the length of the side from
+# vertex `i` to the next. No decision depends on the order the sides are visited, so the
+# result doesn't depend on the start vertex or the direction of the list. A tie leaves both
+# corners sharp: keeping either one wouldn't survive a reflection.
+function sharp_corners(
+    taken_in::AbstractVector{T},
+    taken_out::AbstractVector{T},
+    side_len::AbstractVector{T},
+    atol::Coordinate
+) where {T}
+    len = length(side_len)
+    # A fillet longer than one of its sides overruns it whatever its neighbors do
+    sharp = map(1:len) do i
+        return taken_in[i] > side_len[mod1(i - 1, len)] + atol ||
+               taken_out[i] > side_len[i] + atol
+    end
+    overlapping = falses(len)
+    for i = 1:len
+        j = mod1(i + 1, len)
+        (sharp[i] || sharp[j]) && continue
+        a, b = taken_out[i], taken_in[j]
+        a + b > side_len[i] + atol || continue
+        overlapping[i] |= a > b - atol
+        overlapping[j] |= b > a - atol
+    end
+    return sharp .| overlapping
 end
 
 # Perform rounding by creating Polygons of each contour, dispatching

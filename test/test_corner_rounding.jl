@@ -736,8 +736,9 @@ end
     # Fillets that fit: all four corners round
     @test length(styled_loop(lens, Rounded(0.6μm)).curves) == 6
     @test is_simple(to_polygons(lens, Rounded(0.6μm)))
-    # Each corner's fillet takes more than half of its side: one per side is skipped
-    @test length(styled_loop(lens, Rounded(1.0μm)).curves) == 4
+    # Each corner's fillet takes more than half of its side, and the two on each side take the
+    # same: all four corners stay sharp
+    @test length(styled_loop(lens, Rounded(1.0μm)).curves) == 2
     @test is_simple(to_polygons(lens, Rounded(1.0μm)))
 
     # A 0.59 μm cut arc between two line-arc corners: fillets that fit trim both of its ends;
@@ -753,16 +754,58 @@ end
     @test length(styled_loop(cap, Rounded(0.85μm)).curves) == 5
     @test is_simple(to_polygons(cap, Rounded(0.85μm)))
 
-    # Plain polygon: on each 3 μm side, two 2 μm fillets. One per short side is skipped,
-    # the same one for GDS (`_round_poly`) and SolidModel (`styled_loop`) rendering.
+    # Two arc-arc corners on each 0.39 μm arc: the fillet at (3.25, ±3.80) μm fits by itself,
+    # and the one at (2.875, ±3.90) μm, which takes more of the arc, is left out. The
+    # vertices at y = 0, where two arcs of one circle meet, are smooth and never rounded.
+    lens2 = only(
+        intersect2d_curved(
+            Circle(zero(Point{typeof(1.0μm)}), 5.0μm),
+            Circle(Point(6.0, 0.0)μm, 5.0μm)
+        )
+    )
+    tri = only(intersect2d_curved(lens2, Circle(Point(2.0, 0.0)μm, 4.0μm))).exterior
+    @test is_simple(to_polygons(tri, Rounded(0.6μm)))
+    kept = styled_loop(tri, Rounded(0.6μm)).p
+    @test all(p -> (p in kept) == (p.x ≈ 2.875μm || abs(p.y) < 1e-9μm), tri.p)
+
+    # Plain polygons, through GDS (`_round_poly`) and SolidModel (`styled_loop`) rendering.
+    # On the 3 μm left side, two equal 1.6 μm fillets: both corners stay sharp. On the slanted
+    # side, the fillet at (12, 3) μm takes more and is left out. The same corners stay sharp
+    # whatever the start vertex or orientation of the list.
+    trap = Polygon([
+        Point(0.0, 0.0)μm,
+        Point(10.0, 0.0)μm,
+        Point(12.0, 3.0)μm,
+        Point(0.0, 3.0)μm
+    ])
+    sharp = Set([Point(0.0, 0.0)μm, Point(12.0, 3.0)μm, Point(0.0, 3.0)μm])
+    @test is_simple(to_polygons(Rounded(1.6μm)(trap)))
+    for t in (trap, Polygon(circshift(points(trap), 1)), Polygon(reverse(points(trap))))
+        @test Set(filter(in(points(to_polygons(Rounded(1.6μm)(t)))), points(t))) == sharp
+        @test Set(filter(in(styled_loop(t, Rounded(1.6μm)).p), points(t))) == sharp
+    end
+    # Two 2 μm fillets on each 3 μm side: the rectangle stays a rectangle
     rect = Polygon(points(Rectangle(3.0μm, 10.0μm)))
-    gds = to_polygons(Rounded(2.0μm)(rect))
-    sm = styled_loop(rect, Rounded(2.0μm))
-    @test is_simple(gds)
-    @test length(sm.curves) == 2
-    sharp = [Point(0.0μm, 0.0μm), Point(3.0μm, 10.0μm)]
-    @test filter(in(points(gds)), points(rect)) == sharp
-    @test filter(in(sm.p), points(rect)) == sharp
+    @test points(to_polygons(Rounded(2.0μm)(rect))) == points(rect)
+    @test isempty(styled_loop(rect, Rounded(2.0μm)).curves)
+
+    # A fillet that takes more than its 1.1 μm side by itself is left out, whatever its
+    # neighbors do
+    kite = Polygon([
+        Point(0.0, 0.0)μm,
+        Point(2.0, 0.0)μm,
+        Point(2 + 1.1cosd(130), 1.1sind(130))μm,
+        Point(1.1cosd(40), 1.1sind(40))μm
+    ])
+    @test points(to_polygons(Rounded(1.0μm)(kite))) == points(kite)
+    @test isempty(styled_loop(kite, Rounded(1.0μm)).curves)
+
+    # Fillets that exactly fit keep their corners rounded, though the sum of their lengths
+    # exceeds the side in floating point
+    rr = Rotation(37°)(Polygon(points(Rectangle(2.0μm, 5.0μm))))
+    sty = Rounded(1.0μm; min_side_len=0.0μm)
+    @test !any(in(points(to_polygons(sty(rr)))), points(rr))
+    @test length(styled_loop(rr, sty).curves) == 4
 end
 
 @testitem "Un-roundable corner in line-line rounding producer" setup = [CommonTestSetup] begin

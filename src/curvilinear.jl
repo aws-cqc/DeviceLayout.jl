@@ -1397,8 +1397,8 @@ function round_to_curvilinearpolygon(
         curve_index_at_vertex[v] = k
     end
 
-    # Every corner's fillet is computed before any is placed, so that fillets overlapping on a
-    # side can be found and one of them skipped.
+    # Every corner's fillet is computed before any is placed, so that fillets that don't fit
+    # can be found and left out.
     fillets = Vector{Union{Nothing, _CornerFillet{V}}}(nothing, len)
     for i in eachindex(poly)
         edge = edge_type_at_vertex(pol, i)
@@ -1474,12 +1474,7 @@ function round_to_curvilinearpolygon(
             end
         end
     end
-    _skip_overlapping_fillets!(
-        fillets,
-        pol,
-        curve_index_at_vertex,
-        Polygons._round_atol(T, T)
-    )
+    _skip_unfit_fillets!(fillets, pol, curve_index_at_vertex)
 
     for i in eachindex(poly)
         f = fillets[i]
@@ -1520,7 +1515,7 @@ function round_to_curvilinearpolygon(
                 zero(total_len)
             t_e = has_end ? Paths.pathlength_nearest(original, trim_end_pts[k]) : total_len
             # Keep the arc only if a positive-length segment remains between the trim
-            # points. `_skip_overlapping_fillets!` leaves t_e <= t_s only where the two
+            # points. `_skip_unfit_fillets!` leaves t_e <= t_s only where the two
             # fillets meet within tolerance; the original arc is then dropped and the fillets
             # meet directly (building a Turn here would give a zero- or negative-length arc).
             if t_e > t_s
@@ -1547,39 +1542,49 @@ end
 # where it meets the incoming and outgoing arcs, which are trimmed there (`nothing` for a
 # straight edge).
 struct _CornerFillet{V}
-    fillet::Paths.Segment{V}
+    fillet::Paths.Turn{V}
     trim_in::Union{Nothing, Point{V}}
     trim_out::Union{Nothing, Point{V}}
 end
 
-# Skip one of the two fillets at the ends of a side when together they take more than the
-# side, where they would cross or the boundary would double back: the one that takes more of
-# the side, as `Polygons._round_poly` does. Skipping only frees sides, so one pass leaves no
-# overlap.
-function _skip_overlapping_fillets!(fillets, pol, curve_index_at_vertex, atol)
+# Leave out the fillets that don't fit on their sides, by the rule `_round_poly` uses
+function _skip_unfit_fillets!(
+    fillets::Vector{Union{Nothing, _CornerFillet{V}}},
+    pol::CurvilinearPolygon,
+    curve_index_at_vertex::Dict{Int, Int}
+) where {V}
     poly = pol.p
     len = length(poly)
+    taken_in = zeros(V, len)
+    taken_out = zeros(V, len)
+    side_len = zeros(V, len)
     for i in eachindex(poly)
         j = mod1(i + 1, len)
         a, b = fillets[i], fillets[j]
-        (isnothing(a) || isnothing(b)) && continue
         k = get(curve_index_at_vertex, i, nothing)
         if isnothing(k)
-            taken_a = norm(Paths.p1(a.fillet) - poly[i])
-            taken_b = norm(Paths.p0(b.fillet) - poly[j])
-            side = norm(poly[j] - poly[i])
+            side_len[i] = norm(poly[j] - poly[i])
+            !isnothing(a) && (taken_out[i] = norm(Paths.p1(a.fillet) - poly[i]))
+            !isnothing(b) && (taken_in[j] = norm(Paths.p0(b.fillet) - poly[j]))
         else
-            # Only arcs are trimmed by fillets, at both ends here
-            (isnothing(a.trim_out) || isnothing(b.trim_in)) && continue
+            # Only arcs are trimmed. A fillet on a curved side that doesn't trim it (a
+            # non-arc curve, or a corner rounded as line-line) has no length to measure and
+            # is counted as taking none.
+            trim_a = isnothing(a) ? nothing : a.trim_out
+            trim_b = isnothing(b) ? nothing : b.trim_in
+            (isnothing(trim_a) && isnothing(trim_b)) && continue
             arc = pol.curves[k]
-            side = Paths.pathlength(arc)
-            taken_a = Paths.pathlength_nearest(arc, a.trim_out)
-            taken_b = side - Paths.pathlength_nearest(arc, b.trim_in)
+            side_len[i] = Paths.pathlength(arc)
+            !isnothing(trim_a) && (taken_out[i] = Paths.pathlength_nearest(arc, trim_a))
+            if !isnothing(trim_b)
+                taken_in[j] = side_len[i] - Paths.pathlength_nearest(arc, trim_b)
+            end
         end
-        (taken_a + taken_b <= side || isapprox(taken_a + taken_b, side; atol)) && continue
-        # Ties within tolerance skip `i`, so both rounding paths skip the same corner
-        fillets[(taken_a > taken_b || isapprox(taken_a, taken_b; atol)) ? i : j] = nothing
     end
+    sharp =
+        Polygons.sharp_corners(taken_in, taken_out, side_len, Polygons._round_atol(V, V))
+    fillets[sharp] .= nothing
+    return fillets
 end
 
 # Straight-straight corner fillet, returning a symbolic `Paths.Turn` (or `p1` if the corner

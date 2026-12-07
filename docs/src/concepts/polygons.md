@@ -139,8 +139,8 @@ curve-preserving Boolean recovers the pieces of the two arcs, which meet at the 
 clipped to polylines and the corner becomes line-arc or polygonal.
 
 Corner selection uses the `p0` keyword to target specific vertices by their coordinates.
-When `p0` is empty (the default), all eligible corners are rounded. The
-`inverse_selection` flag inverts the selection.
+When `p0` is empty (the default), all eligible corners are rounded, except those whose
+fillets don't fit on their sides. The `inverse_selection` flag inverts the selection.
 
 #### Per-corner fillet radii (nested rounding)
 
