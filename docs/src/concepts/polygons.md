@@ -93,10 +93,23 @@ with exactly equal radii, e.g. from `Circle`) is represented exactly as
 four 90° arcs, so circles participate in curve recovery too (an ellipse with unequal radii
 is not representable as arcs and still discretizes).
 
-**Current limitations:** A curve is recovered only if its entire discretized run survives
-the boolean operation with exact integer equality. If the operation cuts through a curve
-(e.g., a straight edge crossing an arc's interior), that curve falls back to a polyline.
-Partial-curve recovery is not supported.
+**Partial recovery:** If the operation cuts through a curve (e.g., a straight edge crossing
+an arc's interior), the pieces of the cut curve are recovered as trimmed curves that end
+where the operation cut them:
+
+```julia
+# The arcs cut by `b` are recovered as shorter arcs ending on `b`'s edges:
+regions = difference2d_curved(a, b)
+
+# Overlapping circles: the pieces of neighboring circles meet exactly at their crossings,
+# so the cusps there are arc-arc corners that `Rounded` can fillet.
+merged = union2d_curved(circles)
+```
+
+A piece with fewer than two surviving discretization points stays polyline. With
+`partial=false`, a curve is recovered only if its entire discretized run survives the
+operation with exact integer equality, and a cut curve falls back to a polyline. See
+[`recover_curves`](@ref) for the details.
 
 An input entity with no curve-recovery method (for example an `Ellipse` with unequal
 radii, or a style combination not listed above) is discretized via `to_polygons` with no
@@ -120,10 +133,10 @@ polygon. It handles three kinds of corners:
     only. The fillet is the arc of radius `r` tangent to both adjacent arcs.
 
 Arc-arc corners arise, for example, where the recovered arcs of two curved features meet, or
-in curve-bearing shapes built directly from arcs. Note that a curve-preserving Boolean only
-keeps an arc-arc corner if *neither* of its two arcs was cut by the operation; where two
-curved boundaries cross, the arcs are clipped to polylines (see
-[Recovering curves through clipping](@ref)) and the corner becomes line-arc or polygonal.
+in curve-bearing shapes built directly from arcs. Where two curved boundaries cross, a
+curve-preserving Boolean recovers the pieces of the two arcs, which meet at the crossing
+(see [Recovering curves through clipping](@ref)). With `partial=false`, the cut arcs are
+clipped to polylines and the corner becomes line-arc or polygonal.
 
 Corner selection uses the `p0` keyword to target specific vertices by their coordinates.
 When `p0` is empty (the default), all eligible corners are rounded. The

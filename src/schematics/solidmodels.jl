@@ -623,11 +623,11 @@ end
 
 Prerender operation: the union of the groups `object` and `tool`, or of `object` with
 itself, each a group name or a vector of names. Returns the merged
-`Vector{CurvilinearRegion}` from [`union2d_curved`](@ref), which keeps the curves it doesn't
-cut. As in `SolidModels.union_geom!`, missing groups are logged and the others are used,
-`remove_object` / `remove_tool` remove the inputs, and the form with a single dimension `d`
-is a self-union that removes `object`. The dimensions must be 2. See `prerender_ops` in
-[`SolidModelTarget`](@ref).
+`Vector{CurvilinearRegion}` from [`union2d_curved`](@ref), which keeps the curves, and the
+pieces of those it cuts. As in `SolidModels.union_geom!`, missing groups are logged and the
+others are used, `remove_object` / `remove_tool` remove the inputs, and the form with a
+single dimension `d` is a self-union that removes `object`. The dimensions must be 2. See
+`prerender_ops` in [`SolidModelTarget`](@ref).
 
 !!! warning "Experimental API"
 
@@ -655,7 +655,7 @@ union_geom2d!(groups::AbstractDict, object, d::Integer; remove_object=true, kwar
 
 Prerender operation: the difference of the groups `object` and `tool`, each a group name or
 a vector of names. Returns the resulting `Vector{CurvilinearRegion}` from
-[`difference2d_curved`](@ref), which keeps the curves it doesn't cut. As in
+[`difference2d_curved`](@ref), which keeps the curves, and the pieces of those it cuts. As in
 `SolidModels.difference_geom!`, a missing `object` is an error, other missing groups are
 logged and the rest are used, and `remove_object` / `remove_tool` remove the inputs. The
 dimensions `d1` and `d2` must be 2. See `prerender_ops` in [`SolidModelTarget`](@ref).
@@ -738,8 +738,13 @@ edge cache rather than a fragment pass.
       - 1D elements such as wave ports are skipped.
       - `SolidModelComponent` parts are not imported; a warning says so.
       - A curve that a prerender operation cuts, or that an overlapping element of its group
-        crosses, comes out as a polyline, where `render!` keeps it a curve (see
-        [`recover_curves`](@ref)).
+        crosses, comes out in pieces, each ending where it was cut. A piece that
+        [`recover_curves`](@ref) can't recover, such as one with fewer than two surviving
+        discretization points, comes out as a polyline, where `render!` keeps it a curve.
+        Where two groups share a cut, such as a ground formed by a difference and the union
+        of the shapes it was cut by, each can place the cut vertex differently, up to about
+        one discretization chord apart (see [`recover_curves`](@ref)), which leaves a short
+        edge between them.
       - The emitted groups must not overlap, as
         [`SolidModels.render_conformal!`](@ref)`(sm, cs)` requires.
 

@@ -16,39 +16,46 @@ function discretize_curve(s::Paths.Segment, tolerance; rtol=nothing)
     return s.(discretization_grid(s, tolerance; rtol=rtol) * pathlength(s))
 end
 
+# A curve and its reverse are the same curve, held by the two regions it separates. The
+# marching grid starts at a spline's start, so the two would get different points. Both take
+# their points from `Paths.forward_spline`, and the one that runs opposite to it reverses them.
 function discretize_curve(s::Paths.BSpline, tolerance; rtol=nothing)
-    return s.r.(discretization_grid(s, tolerance; rtol=rtol))
+    c, flipped = Paths.forward_spline(s)
+    ps = c.r.(discretization_grid(c, tolerance; rtol=rtol))
+    return flipped ? reverse!(ps) : ps
 end
 
+# The offset of the reverse is a function of reversed arclength, so a reversed copy of a
+# `GeneralOffset` gets its points to rounding error of the offset, not exactly.
 function discretize_curve(
-    s::Paths.ConstantOffset{T, <:Paths.BSpline{T}},
+    s::Paths.OffsetSegment{T, <:Paths.BSpline{T}},
     tolerance;
     rtol=nothing
 ) where {T}
-    return _offset_bspline_point.(Ref(s), discretization_grid(s, tolerance; rtol=rtol))
-end
-
-function discretize_curve(
-    s::Paths.GeneralOffset{T, <:Paths.BSpline{T}},
-    tolerance;
-    rtol=nothing
-) where {T}
-    return _offset_bspline_point.(Ref(s), discretization_grid(s, tolerance; rtol=rtol))
+    c, flipped = Paths.forward_spline(s)
+    ps = _offset_bspline_point.(Ref(c), discretization_grid(c, tolerance; rtol=rtol))
+    return flipped ? reverse!(ps) : ps
 end
 
 function discretize_curve(s::Paths.Turn, tolerance; rtol=nothing)
+    # A turn and its reverse are the same curve, held by the two regions it separates, so
+    # both take their points from the one turn that they settle into.
+    c, flipped = Paths.settled_left_turn(s)
     if !isnothing(rtol)
-        tolerance = max(tolerance, rtol * abs(s.r))
+        tolerance = max(tolerance, rtol * abs(c.r))
     end
-    θ_0 = s.α0 - sign(s.r) * sign(s.α) * 90.0°
+    # Headings whole turns apart are the same direction, but as radians their sines and
+    # cosines differ in the last bits, so reduce the heading first.
+    θ_0 = mod(c.α0, 360.0°) - sign(c.r) * sign(c.α) * 90.0°
     ps = circular_arc(
-        θ_0 + sign(s.r) * s.α,
-        abs(s.r),
+        θ_0 + sign(c.r) * c.α,
+        abs(c.r),
         tolerance;
         θ_0=θ_0,
-        center=Paths.curvaturecenter(s)
+        center=Paths.curvaturecenter(c)
     )
     length(ps) < 2 && return [p0(s), p1(s)]
+    flipped && reverse!(ps)
     # Avoid floating point disagreement about endpoints compared to evaluating s(x)
     ps[1] = p0(s)
     ps[end] = p1(s)

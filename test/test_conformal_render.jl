@@ -828,6 +828,42 @@ end
         end
     end
 
+    @testset "forms metal group with prerender_ops, keeping the pieces of a cut arc" begin
+        # The circle overhangs the ground's edge x = 100 μm, so the difference cuts it there
+        cs = CoordinateSystem("test")
+        place!(cs, centered(Rectangle(200μm, 200μm)), :writeable_area)
+        place!(cs, Circle(Point(110.0μm, 0.0μm), 40μm), :metal_negative)
+        target = SolidModelTarget(
+            tech;
+            simulation=true,
+            prerender_ops=[(
+                "metal",
+                difference_geom2d!,
+                ("writeable_area", "metal_negative")
+            )],
+            retained_physical_groups=[("metal", 2)]
+        )
+        sm = SolidModel("conformal_cut_arc"; overwrite=true)
+        SolidModels.set_gmsh_option("General.Verbosity", 0)
+        try
+            @test_nowarn render_conformal!(sm, schematic_of(cs), target)
+            # The notch is two native arcs, split at the circle's leftmost point, that end
+            # exactly on the edge
+            curves = gmsh.model.getEntities(1)
+            @test count(((d, t),) -> gmsh.model.getType(d, t) == "Circle", curves) == 2
+            y_cut = sqrt(40^2 - 10^2)
+            vertices = [
+                gmsh.model.getValue(0, t, Float64[]) for (_, t) in gmsh.model.getEntities(0)
+            ]
+            @test any(v -> isapprox(v, [100, y_cut, 0]; atol=1e-9), vertices)
+            @test any(v -> isapprox(v, [100, -y_cut, 0]; atol=1e-9), vertices)
+            notch_area = 40^2 * acos(10 / 40) - 10 * y_cut
+            @test occ_area(sm, "metal") ≈ 200^2 - notch_area rtol = 1e-9
+        finally
+            gmsh.finalize()
+        end
+    end
+
     @testset "renders into its own model when another is current" begin
         sch, target = conformal_target_schematic()
         sm = SolidModel("conformal_own"; overwrite=true)

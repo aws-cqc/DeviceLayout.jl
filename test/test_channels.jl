@@ -769,3 +769,169 @@ end
         max_refinement_passes=-1
     )
 end
+
+@testitem "Turn reversal — a turn and its reverse have the same points" setup =
+    [CommonTestSetup] begin
+    using Random
+    same_fields(a, b) = (a.α, a.r, a.p0, a.α0) === (b.α, b.r, b.p0, b.α0)
+    interior(samples) = samples[2:(end - 1)]
+    discretize(c) = DeviceLayout.discretize_curve(c, 1.0nm)
+
+    # Reversing a right turn takes back the half turn that reversing a left turn adds, so
+    # headings don't grow with the number of reversals.
+    quarter = Paths.Turn(90.0°, 87.0μm; p0=Point(-292.0μm, 31.0μm), α0=810.0°)
+    @test reverse(quarter).α0 === 1080.0°
+    @test reverse(reverse(quarter)).α0 === 810.0°
+    @test isapprox(reverse(quarter).p0, Paths.p1(quarter); atol=1e-6nm)
+
+    rng = MersenneTwister(1)
+    for _ = 1:500
+        t = Paths.Turn(
+            (20 + 250rand(rng)) * rand(rng, (-1, 1)) * °,
+            (50 + 150rand(rng)) * 1.0μm;
+            p0=Point((rand(rng) - 0.5) * 10_000.0μm, (rand(rng) - 0.5) * 10_000.0μm),
+            α0=(720rand(rng) - 360) * °
+        )
+        # Two reversals need not give `t` back, but give a turn that two more do.
+        settled = reverse(reverse(t))
+        @test same_fields(reverse(reverse(settled)), settled)
+        left, flipped = Paths.settled_left_turn(t)
+        @test left.α > 0° && flipped == (t.α < 0°)
+        @test same_fields(Paths.settled_left_turn(reverse(t))[1], left)
+        @test isapprox(flipped ? Paths.p1(left) : Paths.p0(left), Paths.p0(t); atol=1e-6nm)
+
+        # The same points however often the turn was reversed, with `t`'s own endpoints.
+        expected = discretize(t)
+        @test expected[1] == Paths.p0(t) && expected[end] == Paths.p1(t)
+        chain = t
+        for k = 1:4
+            chain = reverse(chain)
+            again = discretize(chain)
+            @test interior(isodd(k) ? reverse(again) : again) == interior(expected)
+        end
+        # Likewise an edge of a path along the turn, and the same edge of the reversed path.
+        d = (40rand(rng) - 20) * 1.0μm
+        @test interior(reverse(discretize(Paths.offset(reverse(t), -d)))) ==
+              interior(discretize(Paths.offset(t, d)))
+        # Transforming both copies, or converting both to another unit, leaves them a turn
+        # and its reverse, and each the same curve as before to rounding error.
+        f = Translation(Point(1234.5μm, -777.7μm)) ∘ Rotation(360rand(rng) * °)
+        rand(rng, Bool) && (f = f ∘ XReflection())
+        @test interior(reverse(discretize(transform(reverse(t), f)))) ==
+              interior(discretize(transform(t, f)))
+        @test interior(reverse(discretize(transform(Paths.offset(reverse(t), -d), f)))) ==
+              interior(discretize(transform(Paths.offset(t, d), f)))
+        # Resolved to plain turns, as rounding does, the two edges are still a turn and its
+        # reverse, and have the points of the unresolved edges.
+        resolved = Paths.resolve_offset(Paths.offset(t, d))
+        resolved_rev = Paths.resolve_offset(Paths.offset(reverse(t), -d))
+        @test interior(reverse(discretize(resolved_rev))) == interior(discretize(resolved))
+        @test interior(discretize(resolved)) == interior(discretize(Paths.offset(t, d)))
+        @test isapprox(Paths.p0(resolved), Paths.p0(Paths.offset(t, d)); atol=1e-6nm)
+        nm_turn = Paths.Turn{typeof(1.0nm)}
+        @test interior(reverse(discretize(convert(nm_turn, reverse(t))))) ==
+              interior(discretize(convert(nm_turn, t)))
+        x = pathlength(t) / 3
+        @test isapprox(transform(t, f)(x), f(t(x)); atol=1e-6nm)
+        @test isapprox(
+            transform(Paths.offset(t, d), f)(x),
+            f(Paths.offset(t, d)(x));
+            atol=1e-6nm
+        )
+        @test isapprox(convert(nm_turn, t)(x), t(x); atol=1e-6nm)
+    end
+    # Converting to the same coordinate type copies the turn as it is.
+    same_type = convert(typeof(quarter), quarter)
+    @test same_type !== quarter && same_fields(same_type, quarter)
+
+    # Turns with integer coordinates transform as plain segments do, and converted to integer
+    # coordinates they keep their fields, though the settled turns' start points aren't
+    # integers.
+    for α in (45.0°, -45.0°)
+        t = Paths.Turn(α, 100μm; p0=Point(10μm, 20μm), α0=45°)
+        floating = convert(Paths.Turn{typeof(1.0μm)}, t)
+        @test isapprox(floating.p0, Point(10.0μm, 20.0μm); atol=1e-6nm)
+        @test floating.α == t.α && floating.r == 100.0μm
+        @test same_fields(
+            convert(Paths.Turn{typeof(1nm)}, t),
+            Paths.Turn(α, 100_000nm, Point(10_000nm, 20_000nm), 45°)
+        )
+        moved = transform(t, Translation(Point(1μm, 2μm)))
+        @test moved isa Paths.Turn{typeof(1μm)}
+        @test same_fields(moved, Paths.Turn(α, 100μm, Point(11μm, 22μm), 45°))
+        @test transform(Paths.offset(t, 1μm), Translation(Point(1μm, 2μm))).seg.p0 ==
+              Point(11μm, 22μm)
+    end
+
+    # A heading written whole turns larger is the same curve. Where the angles are round
+    # numbers, so that sums of them are exact, it has the same points too.
+    for α in (-180.0°, -90.0°, -45.0°, 45.0°, 90.0°, 180.0°),
+        α0 in (-90.0°, 0.0°, 45.0°, 270.0°)
+
+        t = Paths.Turn(α, 87.3μm; p0=Point(-292.4μm, 31.7μm), α0=α0)
+        wound = Paths.Turn(α, t.r, t.p0, α0 + 720.0°)
+        @test interior(discretize(wound)) == interior(discretize(t))
+        @test interior(reverse(discretize(reverse(wound)))) == interior(discretize(t))
+    end
+end
+
+@testitem "BSpline reversal — a spline and its reverse have the same points" setup =
+    [CommonTestSetup] begin
+    using Random
+    discretize(c) = DeviceLayout.discretize_curve(c, 1.0nm)
+    rng = MersenneTwister(1)
+    for _ = 1:200
+        # Gentle bends, so that the offsets below stay inside the radius of curvature.
+        x0, y0 = 1000rand(rng) - 500, 1000rand(rng) - 500
+        p = [Point(x0 + 250i, y0 + 100rand(rng)) * 1.0μm for i = 0:rand(rng, 1:5)]
+        tangent() = Point(1.0, 0.4rand(rng) - 0.2) * 250.0μm
+        b = Paths.BSpline(p, tangent(), tangent())
+        rand(rng, Bool) && (b = transform(b, Rotation(360rand(rng) * °)))
+        # Exactly one of the two is sampled, and the other takes its points reversed.
+        @test Paths.runs_forward(b) != Paths.runs_forward(reverse(b))
+        @test reverse(discretize(reverse(b))) == discretize(b)
+        # Likewise for the edges of a trace along it.
+        d = 0.5μm + 2rand(rng) * μm
+        @test reverse(discretize(Paths.offset(reverse(b), -d))) ==
+              discretize(Paths.offset(b, d))
+        # A varying offset of the reverse is a function of reversed arclength, so it has the
+        # same points to rounding error.
+        g = Paths.offset(b, x -> d + 1e-3 * x)
+        ps, rs = discretize(g), reverse(discretize(reverse(g)))
+        @test length(ps) == length(rs) && all(isapprox.(ps, rs; atol=1e-6nm))
+    end
+    # Pieces, as `split` and curve recovery make them, have a parameter range other than
+    # [0, 1], and have the same points as their reverses too.
+    for _ = 1:100
+        x0, y0 = 1000rand(rng) - 500, 1000rand(rng) - 500
+        p = [Point(x0 + 250i, y0 + 100rand(rng)) * 1.0μm for i = 0:rand(rng, 1:5)]
+        b = Paths.BSpline(p, Point(1.0, 0.1) * 250.0μm, Point(1.0, -0.1) * 250.0μm)
+        piece = if rand(rng, Bool)
+            Paths.split(b, (0.1 + 0.8rand(rng)) * pathlength(b))[rand(rng, 1:2)]
+        else
+            DeviceLayout.Curvilinear._trim_bspline(
+                b,
+                0.4rand(rng),
+                0.6 + 0.4rand(rng),
+                true,
+                true
+            )
+        end
+        @test reverse(discretize(reverse(piece))) == discretize(piece)
+        d = 0.5μm + 2rand(rng) * μm
+        @test reverse(discretize(Paths.offset(reverse(piece), -d))) ==
+              discretize(Paths.offset(piece, d))
+    end
+    # A spline through the same points both ways is told from its reverse by its tangents,
+    # including tangents with a zero component.
+    for (t0, t1) in (
+        (Point(1.0, 0.0), Point(0.0, 1.0)),
+        (Point(0.0, -1.0), Point(0.0, -1.0)),
+        (Point(1.0, 0.0), Point(-1.0, 0.0))
+    )
+        b = Paths.BSpline(Point{Float64}[(0, 0), (1, 1), (0, 0)], t0, t1)
+        @test Paths.runs_forward(b) != Paths.runs_forward(reverse(b))
+        @test reverse(DeviceLayout.discretize_curve(reverse(b), 1e-3)) ==
+              DeviceLayout.discretize_curve(b, 1e-3)
+    end
+end

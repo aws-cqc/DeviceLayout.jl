@@ -16,13 +16,53 @@ The format of this changelog is based on
 
 ### Changed
 
+  - The curve-preserving Booleans (`difference2d_curved` and so on) and `recover_curves` also
+    recover the pieces of curves that the operation cuts, each trimmed where it was cut,
+    instead of discretizing those curves
+    ([#405](https://github.com/aws-cqc/DeviceLayout.jl/issues/405)). Pass `partial=false` to
+    them for the previous behavior. `round_layer`, `Rounded` on paths and styled entities,
+    and the prerender operations of `render_conformal!` use them, so they recover the
+    pieces too.
+
+      + Where an edge cuts a curve, the vertex there moves along the edge onto the curve: by
+        about the discretization tolerance, or by up to about one discretization chord where
+        the edge meets the curve at a shallow angle.
+      + A result and another shape with the same curve, such as
+        `difference2d_curved(ground, circle)` and `circle`, meet along a cut curve within the
+        discretization tolerance, where they met vertex for vertex.
+      + A corner at a cut, where a piece meets the cutting edge or another piece, keeps its
+        curved sides, so `Rounded` fillets it as a line-arc or arc-arc corner where those
+        sides are arcs.
+      + Pieces are reported as `:partial`.
+
+  - Curve recovery is much faster on results with many curves, for example `union2d_curved` of
+    thousands of rounded rectangles.
+
   - Polygon clipping and offsetting use
     [Clipper2 3.0.0](https://github.com/PolyClipping/Clipper2/wiki/Changes#version-300),
     through Clipper.jl 0.8, instead of 2.0.1. The DemoQPU17 example renders identically.
-    Some rare Clipper2 edge-caase bugs (see 1.24.0) are fixed or much rarer, and again
+    Some rare Clipper2 edge-case bugs (see 1.24.0) are fixed or much rarer, and again
     most clipping operations are faster.
 
 ### Fixed
+
+  - A curve-preserving Boolean of two regions that share a curve, such as a region and the
+    hole it fills, could return the curve as a polyline in one of them. One region holds the
+    curve and the other its `reverse`, and the two were discretized at different points: a
+    `Paths.BSpline` or an offset of one at different places along the curve, and a
+    `Paths.Turn` or a constant offset of one at points that differ in the last bits. They are
+    now discretized at the same points, or for a varying offset of a `BSpline`, such as a
+    taper's edge, at points within rounding error of each other. This holds for pieces of
+    `BSpline`s too, and for copies moved together before one of them was reversed. A
+    `BSpline` and its reverse that are transformed separately can still get different points.
+
+      + One long edge of every polygon of a B-spline trace, and about half of all other
+        `BSpline`s and their offsets, are now discretized starting from their other end, so
+        their polygons have different points along the curve.
+      + Other results with turns change in the last bits: the points of a discretized
+        `Turn`, and the results of `reverse`, `transform` and `convert` of a `Turn`, whose
+        start points move by up to about 1e-8 nm at coordinates of 10 mm. The heading of the
+        `reverse` of a right turn is 360° lower than before.
 
   - `render!` and `render_conformal!` render `Paths.BSpline` curves exactly. These include
     every segment of a `bspline_approximation`, so every offset curve, taper and other non-arc
