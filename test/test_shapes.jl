@@ -657,8 +657,9 @@ end
     bsl1 = CurvilinearPolygon([bs1.p0, bs1.p1], [bs1], [1])
     @test Polygons.signed_area(bsl1) ≈ dense_area(bs1) rtol = 1e-9
     @test Polygons.signed_area(Curvilinear._reverse(bsl)) ≈ -Polygons.signed_area(bsl)
-    @test Polygons.orientation(bsl) == 1
-    @test Polygons.orientation(Curvilinear._reverse(bsl)) == -1
+    # The arc bulges above the chord, so traversing it from p0 to p1 is clockwise
+    @test Polygons.orientation(bsl) == -1
+    @test Polygons.orientation(Curvilinear._reverse(bsl)) == 1
 
     # A constant offset of an arc is an arc: a disk of radius 8μm made of an offset half-turn
     # and a plain half-turn, with the offset to either side of the turn's center
