@@ -708,13 +708,23 @@ end
 Rounded polygon style defined by either radius absolute radius `abs_r` or relative radius
 `rel_r`. Only one of `abs_r` or `rel_r` can be non-zero at once.
 
-A corner stays sharp where its fillet doesn't fit:
+A corner stays sharp where its fillet doesn't fit on its sides:
 
   - where the fillet would take more than the whole of one of its sides;
-  - where the fillets at the two ends of a side would overlap: the one that would take more
-    of the side, or both if they would take the same.
+  - where the fillets at the two ends of a side would overlap: the corner whose fillet would
+    take more of the side, or both corners if their fillets would take the same.
 
-Which corners stay sharp doesn't depend on the polygon's start vertex or orientation.
+In deciding which corners stay sharp:
+
+  - Fits are checked to within 1 nm (0.001 without units).
+  - A side runs across vertices that aren't rounded because they're collinear within
+    `min_angle`.
+  - Each side is judged as if every selected corner were rounded, so a corner can stay sharp
+    because of a neighbor that itself stays sharp.
+  - The result doesn't depend on the polygon's start vertex or orientation.
+
+Only a fillet's own two sides are checked. A fillet that fits on them can still cross another
+part of the polygon, as on a shape thinner than the radius.
 
 Prefer to round last: apply `Rounded` after clipping operations (`union2d`, `difference2d`, etc.)
 or `offset`, since these materialize the exact circular fillets specified by `Rounded` as large
@@ -996,8 +1006,18 @@ function _round_poly(
     # A fillet takes the same length of both its sides
     taken = map(i -> isnothing(geoms[i]) ? zero(V) : norm(poly[i] - geoms[i].start), 1:len)
     side_len = map(i -> norm(poly[mod1(i + 1, len)] - poly[i]), 1:len)
-    # As for `CurvilinearPolygon`s, whatever the discretization `atol`
-    sharp = sharp_corners(taken, taken, side_len, _round_atol(T, T))
+    through = map(1:len) do i
+        isnothing(geoms[i]) || return false
+        return _collinear(
+            poly[mod1(i - 1, len)],
+            poly[i],
+            poly[mod1(i + 1, len)],
+            min_angle
+        )
+    end
+    # The fit tolerance is the default rounding tolerance, not the discretization `atol`, as
+    # in `round_to_curvilinearpolygon`
+    sharp = sharp_corners(taken, taken, side_len, through, _round_atol(T, T))
     new_polygon = Point{V}[]
     for i in eachindex(poly)
         geom = geoms[i]
@@ -1023,31 +1043,58 @@ end
 # `Curvilinear.round_to_curvilinearpolygon`, so that a plain polygon keeps the same fillets in
 # both. `taken_in[i]` and `taken_out[i]` are the lengths the fillet at vertex `i` takes of the
 # sides before and after it (zero for no fillet); `side_len[i]` is the length of the side from
-# vertex `i` to the next. No decision depends on the order the sides are visited, so the
-# result doesn't depend on the start vertex or the direction of the list. A tie leaves both
-# corners sharp: keeping either one wouldn't survive a reflection.
+# vertex `i` to the next. A fillet can overrun a vertex marked in `through` (collinear, so not
+# rounded) and still lie on the polygon, so sides run across those vertices. No decision
+# depends on the order the sides are visited, so the result doesn't depend on the start vertex
+# or the direction of the list. A tie leaves both corners sharp: keeping either one wouldn't
+# survive a reflection.
 function sharp_corners(
     taken_in::AbstractVector{T},
     taken_out::AbstractVector{T},
     side_len::AbstractVector{T},
+    through::AbstractVector{Bool},
     atol::Coordinate
 ) where {T}
     len = length(side_len)
+    sharp = falses(len)
+    corners = findall(!, through)
+    n = length(corners)
+    n == 0 && return sharp
+    # Length of the run of sides from `corners[k]` to the next corner
+    run_len = map(1:n) do k
+        i = corners[k]
+        sides = mod(corners[mod1(k + 1, n)] - i - 1, len) + 1
+        return sum(m -> side_len[mod1(i + m, len)], 0:(sides - 1))
+    end
     # A fillet longer than one of its sides overruns it whatever its neighbors do
-    sharp = map(1:len) do i
-        return taken_in[i] > side_len[mod1(i - 1, len)] + atol ||
-               taken_out[i] > side_len[i] + atol
+    too_long = map(1:n) do k
+        i = corners[k]
+        return taken_in[i] > run_len[mod1(k - 1, n)] + atol ||
+               taken_out[i] > run_len[k] + atol
     end
-    overlapping = falses(len)
-    for i = 1:len
-        j = mod1(i + 1, len)
-        (sharp[i] || sharp[j]) && continue
-        a, b = taken_out[i], taken_in[j]
-        a + b > side_len[i] + atol || continue
-        overlapping[i] |= a > b - atol
-        overlapping[j] |= b > a - atol
+    overlapping = falses(n)
+    for k = 1:n
+        l = mod1(k + 1, n)
+        (too_long[k] || too_long[l]) && continue
+        a, b = taken_out[corners[k]], taken_in[corners[l]]
+        a + b > run_len[k] + atol || continue
+        overlapping[k] |= a > b - atol
+        overlapping[l] |= b > a - atol
     end
-    return sharp .| overlapping
+    sharp[corners] .= too_long .| overlapping
+    return sharp
+end
+
+# Whether `Rounded` leaves the corner at `p1` unrounded because its sides are collinear within
+# `min_angle`, by the test in `_rounded_corner_geometry`
+function _collinear(p0::Point, p1::Point, p2::Point, min_angle::Real)
+    v1 = (p1 - p0) / norm(p1 - p0)
+    v2 = (p2 - p1) / norm(p2 - p1)
+    return isapprox(
+        rem2pi(atan(v1.y, v1.x) - atan(v2.y, v2.x), RoundNearest),
+        0,
+        atol=min_angle
+    )
 end
 
 # Perform rounding by creating Polygons of each contour, dispatching

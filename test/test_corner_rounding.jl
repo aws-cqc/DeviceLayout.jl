@@ -806,6 +806,29 @@ end
     sty = Rounded(1.0μm; min_side_len=0.0μm)
     @test !any(in(points(to_polygons(sty(rr)))), points(rr))
     @test length(styled_loop(rr, sty).curves) == 4
+    # The same without units, where fits are checked to within 0.001
+    rr0 = Rotation(37°)(Polygon(points(Rectangle(2.0, 5.0))))
+    sty0 = Rounded(1.0; min_side_len=0.0)
+    @test !any(in(points(to_polygons(sty0(rr0)))), points(rr0))
+    @test length(styled_loop(rr0, sty0).curves) == 4
+    rect0 = Polygon(points(Rectangle(3.0, 10.0)))
+    @test points(to_polygons(Rounded(2.0)(rect0))) == points(rect0)
+    @test isempty(styled_loop(rect0, Rounded(2.0)).curves)
+
+    # A side runs across a vertex left unrounded as collinear: the 60° corner at the origin
+    # keeps its 1.73 μm fillet, though a collinear vertex lies 1.2 μm along its side
+    A, B, C = Point(0.0, 0.0)μm, Point(10.0, 0.0)μm, Point(5.0, 5sqrt(3))μm
+    equi = Polygon([A, B, C])
+    equi_mid = Polygon([A, B, C, A + 0.12 * (C - A)])
+    @test abs(signed_area(to_polygons(Rounded(1.0μm)(equi_mid)))) ≈
+          abs(signed_area(to_polygons(Rounded(1.0μm)(equi))))
+    @test length(styled_loop(equi_mid, Rounded(1.0μm)).curves) == 3
+
+    # `rounded_corner` gives the points of one fillet
+    arc = rounded_corner(Point(10.0, 0.0)μm, Point(0.0, 0.0)μm, Point(0.0, 10.0)μm, 1.0μm)
+    @test first(arc) ≈ Point(1.0, 0.0)μm
+    @test last(arc) ≈ Point(0.0, 1.0)μm
+    @test all(p -> isapprox(norm(p - Point(1.0, 1.0)μm), 1.0μm; atol=1e-6μm), arc)
 end
 
 @testitem "Un-roundable corner in line-line rounding producer" setup = [CommonTestSetup] begin
