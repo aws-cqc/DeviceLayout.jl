@@ -709,10 +709,8 @@ Rounded polygon style defined by either radius absolute radius `abs_r` or relati
 `rel_r`. Only one of `abs_r` or `rel_r` can be non-zero at once. Can't handle shapes
 with angles too sharp relative to segment length.
 
-Where a corner of a `CurvilinearPolygon` between a straight side and an arc, or between two
-arcs, has a fillet that would overlap the fillet at the other end of a side, the one of the
-two that would take more of the side is left out. Fillets at two corners between straight
-sides are limited only by `min_side_len`.
+Where the fillets at the two ends of a side would overlap, the one that would take more of
+the side is left out, and its corner stays sharp.
 
 Prefer to round last: apply `Rounded` after clipping operations (`union2d`, `difference2d`, etc.)
 or `offset`, since these materialize the exact circular fillets specified by `Rounded` as large
@@ -975,26 +973,53 @@ function _round_poly(
 
     poly = points(pol)
     len = length(poly)
+    geoms = map(eachindex(poly)) do i
+        i in corner_indices || return nothing
+        p0 = poly[mod1(i - 1, len)] # handles the cyclic boundary condition
+        p1 = poly[i]
+        p2 = poly[mod1(i + 1, len)]
+        radius_dim = relative ? radius * min(norm(p0 - p1), norm(p1 - p2)) : radius
+        return _rounded_corner_geometry(
+            p0,
+            p1,
+            p2,
+            radius_dim;
+            atol=atol,
+            min_side_len=min_side_len,
+            min_angle=min_angle
+        )
+    end
+    # Where the fillets at both ends of a side take more than the side, they would cross or
+    # the boundary would double back; the one that takes more is skipped. A fillet takes
+    # the same length of both its sides.
+    skipped = falses(len)
+    tol = _round_atol(T, T) # as for `CurvilinearPolygon`s, whatever the discretization `atol`
+    for i in eachindex(poly)
+        j = mod1(i + 1, len)
+        (isnothing(geoms[i]) || isnothing(geoms[j]) || skipped[i] || skipped[j]) && continue
+        taken_a = norm(poly[i] - geoms[i].start)
+        taken_b = norm(poly[j] - geoms[j].start)
+        side = norm(poly[j] - poly[i])
+        (taken_a + taken_b <= side || isapprox(taken_a + taken_b, side; atol=tol)) &&
+            continue
+        # Ties within tolerance skip `i`, so both rounding paths skip the same corner
+        skipped[(taken_a > taken_b || isapprox(taken_a, taken_b; atol=tol)) ? i : j] = true
+    end
     new_polygon = Point{V}[]
     for i in eachindex(poly)
-        if !(i in corner_indices)
+        geom = geoms[i]
+        if isnothing(geom) || skipped[i]
             push!(new_polygon, poly[i])
         else
-            p0 = poly[mod1(i - 1, len)] # handles the cyclic boundary condition
-            p1 = poly[i]
-            p2 = poly[mod1(i + 1, len)]
-            radius_dim = relative ? radius * min(norm(p0 - p1), norm(p1 - p2)) : radius
+            # Includes endpoints -- may duplicate points
             append!(
                 new_polygon,
-                rounded_corner(
-                    p0,
-                    p1,
-                    p2,
-                    radius_dim,
-                    atol=atol,
-                    min_side_len=min_side_len,
-                    min_angle=min_angle
-                ) # Includes endpoints -- may duplicate points
+                DeviceLayout.circular_arc(
+                    geom.arc_angles,
+                    geom.radius,
+                    atol,
+                    center=geom.center
+                )
             )
         end
     end

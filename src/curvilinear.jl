@@ -1429,9 +1429,9 @@ function round_to_curvilinearpolygon(
                 # a line→arc corner (outgoing) cuts the arc's START, an arc→line corner cuts
                 # its END.
                 fillets[i] = if arc_is_outgoing
-                    _CornerFillet{V}(result.fillet, false, nothing, result.T_arc)
+                    _CornerFillet{V}(result.fillet, nothing, result.T_arc)
                 else
-                    _CornerFillet{V}(result.fillet, false, result.T_arc, nothing)
+                    _CornerFillet{V}(result.fillet, result.T_arc, nothing)
                 end
             end
         elseif i in aa_set
@@ -1454,8 +1454,7 @@ function round_to_curvilinearpolygon(
                 min_angle=min_angle
             )
             if !isnothing(result)
-                fillets[i] =
-                    _CornerFillet{V}(result.fillet, false, result.T_in, result.T_out)
+                fillets[i] = _CornerFillet{V}(result.fillet, result.T_in, result.T_out)
             end
         elseif i in corner_set
             p0 = poly[mod1(i - 1, len)]
@@ -1471,7 +1470,7 @@ function round_to_curvilinearpolygon(
                 min_angle=min_angle
             )
             if seg_or_p1 isa Paths.Turn
-                fillets[i] = _CornerFillet{V}(seg_or_p1, true, nothing, nothing)
+                fillets[i] = _CornerFillet{V}(seg_or_p1, nothing, nothing)
             end
         end
     end
@@ -1549,15 +1548,14 @@ end
 # straight edge).
 struct _CornerFillet{V}
     fillet::Paths.Segment{V}
-    is_line_line::Bool
     trim_in::Union{Nothing, Point{V}}
     trim_out::Union{Nothing, Point{V}}
 end
 
 # Skip one of the two fillets at the ends of a side when together they take more than the
-# side, where they would cross or the boundary would double back. Two line-line fillets
-# are left to `min_side_len`, as for a plain `Polygon`; otherwise the fillet that takes more
-# of the side is skipped. Skipping only frees sides, so one pass leaves no overlap.
+# side, where they would cross or the boundary would double back: the one that takes more of
+# the side, as `Polygons._round_poly` does. Skipping only frees sides, so one pass leaves no
+# overlap.
 function _skip_overlapping_fillets!(fillets, pol, curve_index_at_vertex, atol)
     poly = pol.p
     len = length(poly)
@@ -1567,7 +1565,6 @@ function _skip_overlapping_fillets!(fillets, pol, curve_index_at_vertex, atol)
         (isnothing(a) || isnothing(b)) && continue
         k = get(curve_index_at_vertex, i, nothing)
         if isnothing(k)
-            a.is_line_line && b.is_line_line && continue
             taken_a = norm(Paths.p1(a.fillet) - poly[i])
             taken_b = norm(Paths.p0(b.fillet) - poly[j])
             side = norm(poly[j] - poly[i])
@@ -1580,7 +1577,8 @@ function _skip_overlapping_fillets!(fillets, pol, curve_index_at_vertex, atol)
             taken_b = side - Paths.pathlength_nearest(arc, b.trim_in)
         end
         (taken_a + taken_b <= side || isapprox(taken_a + taken_b, side; atol)) && continue
-        fillets[taken_a >= taken_b ? i : j] = nothing
+        # Ties within tolerance skip `i`, so both rounding paths skip the same corner
+        fillets[(taken_a > taken_b || isapprox(taken_a, taken_b; atol)) ? i : j] = nothing
     end
 end
 

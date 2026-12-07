@@ -752,6 +752,17 @@ end
     @test length(styled_loop(cap, Rounded(0.3μm)).curves) == 6
     @test length(styled_loop(cap, Rounded(0.85μm)).curves) == 5
     @test is_simple(to_polygons(cap, Rounded(0.85μm)))
+
+    # Plain polygon: on each 3 μm side, two 2 μm fillets. One per short side is skipped,
+    # the same one for GDS (`_round_poly`) and SolidModel (`styled_loop`) rendering.
+    rect = Polygon(points(Rectangle(3.0μm, 10.0μm)))
+    gds = to_polygons(Rounded(2.0μm)(rect))
+    sm = styled_loop(rect, Rounded(2.0μm))
+    @test is_simple(gds)
+    @test length(sm.curves) == 2
+    sharp = [Point(0.0μm, 0.0μm), Point(3.0μm, 10.0μm)]
+    @test filter(in(points(gds)), points(rect)) == sharp
+    @test filter(in(sm.p), points(rect)) == sharp
 end
 
 @testitem "Un-roundable corner in line-line rounding producer" setup = [CommonTestSetup] begin
