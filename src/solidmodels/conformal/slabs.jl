@@ -839,10 +839,10 @@ end
 # over `bottom`. A wall between two lines is a plane if `q1` and `q2` are exactly above `p1`
 # and `p2`. Otherwise it is the BSpline filling of its four curves, which over a curve is the
 # ruled surface over `bottom`, since its sides are lines joining `bottom` to its translate.
-# Vertical noding splits an exact curve of one plane at the point on it nearest a vertex of
-# the other plane. Where that vertex is off the curve, as where a clipped outline cut the
-# curve as a polyline, the two are up to `vertex_merge_atol` apart, so the top of a wall
-# between two lines can be off vertical, and its corners needn't be coplanar.
+# Where polylines follow an exact curve of a piece, vertical noding gives a vertex of one
+# plane's polyline to the other at the curve's nearest point, so the top of a wall between
+# two lines can be up to `vertex_merge_atol` off vertical, and its corners needn't be
+# coplanar.
 function _wall!(k, context, bottom, (p1, p2), (q1, q2), candidates)
     # Curves with the same end points are told apart by their midpoints
     top = argmin(curve -> _midpoint_distance(bottom, curve), candidates)

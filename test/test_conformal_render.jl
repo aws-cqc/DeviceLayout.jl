@@ -1176,7 +1176,8 @@ end
     end
 
     @testset "render_conformal! renders a trace that turns more tightly than half its width" begin
-        # Curve recovery leaves holes without points in the union of such a trace
+        # Curve recovery leaves holes, and a region, without points in the union of such a
+        # trace
         cs = CoordinateSystem("loop", nm)
         p = Path(0nm, 0nm)
         bspline!(p, [Point(100μm, 50μm)], 0°, Paths.Trace(3μm))
@@ -1190,13 +1191,15 @@ end
                 schematic_of(cs),
                 SolidModelTarget(tech)
             )
-            # The area of the union of the discretized trace
+            # The area of the union of the discretized trace. The render keeps the pieces of
+            # the trace's curves that the union cuts, which the discretization is within 1 nm
+            # of, so the two differ by at most 1 nm times the perimeter.
             merged =
                 @test_logs (:warn, r"offset curve runs backward") match_mode = :any union2d(
                     reduce(vcat, [to_polygons(n.seg, n.sty) for n in p.nodes])
                 )
-            @test occ_area(sm, "a") ≈ sum(um2 ∘ signed_area, to_polygons(merged)) rtol =
-                1e-6
+            @test abs(occ_area(sm, "a") - sum(um2 ∘ signed_area, to_polygons(merged))) <=
+                  ustrip(μm, perimeter(merged)) * 1e-3
         finally
             gmsh.finalize()
         end
@@ -2174,10 +2177,50 @@ end
     end
 
     @testset "builds walls whose tops are off vertical" begin
+        # Sheets drawn as polygons over a circular solid: the circle's discretization, split in
+        # two on the bottom plane and whole on the top. Vertical noding gives the top polygon
+        # each vertex where the split crosses a chord, at the circle's nearest point, so the
+        # walls between two lines on each side of it have their tops off vertical.
+        bump = Circle(Point(0.0μm, 0.0μm), 15μm)
+        # From Clipper, as the halves are, so that the planes share their other vertices
+        disc = only(to_polygons(union2d(to_polygons(CurvilinearPolygon(bump)))))
+        left = Rectangle(Point(-20μm, -20μm), Point(-3μm, 20μm))
+        halves = [
+            only(to_polygons(intersect2d(disc, left))),
+            only(to_polygons(difference2d(disc, left)))
+        ]
+        sheets = Dict(
+            "pad_left" => (0.0μm, [region(halves[1])]),
+            "pad_right" => (0.0μm, [region(halves[2])]),
+            "pad_top" => (80.0μm, [region(disc)])
+        )
+        domain = Prisms(0.0μm, 80.0μm, [square(100μm)])
+        solids = Dict("bump" => Prisms(0.0μm, 80.0μm, [region(bump)]))
+        groups = Dict("bump" => l -> "bump" in l, "vacuum" => l -> !("bump" in l))
+        sm = SolidModel("slabs_off_vertical"; overwrite=true)
+        SolidModels.set_gmsh_option("General.Verbosity", 0)
+        try
+            render_slabs!(sm, sheets, solids, domain; groups)
+            @test count(surfaces()) do t
+                return gmsh.model.getType(2, t) == "BSpline surface" && all(
+                    ((_, c),) -> gmsh.model.getType(1, abs(c)) == "Line",
+                    gmsh.model.getBoundary([(2, t)], false, false, false)
+                )
+            end == 4
+            # The bump's walls are over the polygons, which the vertices from noding move by
+            # up to the vertex merge tolerance
+            disc_area = ustrip(μm^2, DeviceLayout.Polygons.area(disc))
+            @test mass(sm, "bump", 3) ≈ disc_area * 80 rtol = 1e-6
+            @test mass(sm, "bump", 3) + mass(sm, "vacuum", 3) ≈ 100^2 * 80 rtol = 1e-9
+            test_conformal()
+        finally
+            gmsh.finalize()
+        end
+    end
+
+    @testset "builds the walls of a bump that the metal crosses on each chip" begin
         # A bump between the chips of a flipchip, whose circle the metal's edge crosses on
-        # each chip. Where vertical noding splits the circle in one plane next to a crossing
-        # of the metal's clipped outline in the other, a wall between two lines has its top
-        # up to the vertex merge tolerance off vertical, so it isn't planar.
+        # each chip. The metal cuts the circle into arcs, so the bump's walls are over arcs.
         flipchip = ProcessTechnology(
             (;),
             (;
@@ -2220,20 +2263,19 @@ end
                 ("metal_L2", 2)
             ]
         )
-        sm = SolidModel("slabs_off_vertical"; overwrite=true)
+        sm = SolidModel("slabs_bump"; overwrite=true)
         SolidModels.set_gmsh_option("General.Verbosity", 0)
         try
             render_conformal!(sm, schematic_of(cs), target)
-            @test any(surfaces()) do t
-                return gmsh.model.getType(2, t) == "BSpline surface" && all(
-                    ((_, c),) -> gmsh.model.getType(1, abs(c)) == "Line",
+            @test all(surfaces()) do t
+                return gmsh.model.getType(2, t) == "Plane" || any(
+                    ((_, c),) -> gmsh.model.getType(1, abs(c)) == "Circle",
                     gmsh.model.getBoundary([(2, t)], false, false, false)
                 )
             end
             @test mass(sm, "substrate", 3) ≈ 2 * 200^2 * 100 rtol = 1e-9
-            # The bump's wall is in part over a polyline, where the metal crosses it
             @test mass(sm, "vacuum", 3) ≈ 300^2 * 480 - 2 * 200^2 * 100 - π * 15^2 * 80 rtol =
-                1e-6
+                1e-9
             test_conformal()
         finally
             gmsh.finalize()
