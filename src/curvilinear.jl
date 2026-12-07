@@ -1397,6 +1397,9 @@ function round_to_curvilinearpolygon(
         curve_index_at_vertex[v] = k
     end
 
+    # Every corner's fillet is computed before any is placed, so that fillets overlapping on a
+    # side can be found and one of them skipped.
+    fillets = Vector{Union{Nothing, _CornerFillet{V}}}(nothing, len)
     for i in eachindex(poly)
         edge = edge_type_at_vertex(pol, i)
         is_line_arc = i in la_set
@@ -1422,25 +1425,14 @@ function round_to_curvilinearpolygon(
                 min_angle=min_angle
             )
             if !isnothing(result)
-                push!(new_points, Paths.p0(result.fillet))
-                push!(new_curves, result.fillet)
-                push!(new_curve_start_idx, length(new_points))
-                push!(new_points, Paths.p1(result.fillet))
-                # Record where this fillet meets the original arc (T_arc) so the arc can be
-                # trimmed back to that tangent point in the second pass below. Which end of
-                # the arc is trimmed depends on orientation: a line→arc corner (outgoing)
-                # cuts the arc's START, an arc→line corner cuts its END.
-                arc_start_vtx = arc_is_outgoing ? i : mod1(i - 1, len)
-                curve_k = get(curve_index_at_vertex, arc_start_vtx, nothing)
-                if !isnothing(curve_k)
-                    if arc_is_outgoing
-                        trim_start_pts[curve_k] = result.T_arc
-                    else
-                        trim_end_pts[curve_k] = result.T_arc
-                    end
+                # The fillet meets the original arc at T_arc, where the arc is trimmed below:
+                # a line→arc corner (outgoing) cuts the arc's START, an arc→line corner cuts
+                # its END.
+                fillets[i] = if arc_is_outgoing
+                    _CornerFillet{V}(result.fillet, false, nothing, result.T_arc)
+                else
+                    _CornerFillet{V}(result.fillet, false, result.T_arc, nothing)
                 end
-            else
-                push!(new_points, poly[i])
             end
         elseif i in aa_set
             # Arc-arc fillets trim the incoming arc's end and outgoing arc's start.
@@ -1448,36 +1440,24 @@ function round_to_curvilinearpolygon(
             out_curve_k = get(curve_index_at_vertex, i, nothing)
             # Skip an arc meeting itself (single closed arc), where both edges are one curve,
             # "corner between an arc and itself" is ill-defined.
-            if in_curve_k == out_curve_k
-                push!(new_points, poly[i])
-            else
-                arc_in = edge.incoming
-                arc_out = edge.outgoing
-                radius_dim =
-                    relative ?
-                    radius * min(Paths.pathlength(arc_in), Paths.pathlength(arc_out)) :
-                    radius
-                result = rounded_corner_segment_arc_arc(
-                    arc_in,
-                    arc_out,
-                    radius_dim;
-                    min_side_len=min_side_len,
-                    min_angle=min_angle
-                )
-                if !isnothing(result)
-                    push!(new_points, Paths.p0(result.fillet))
-                    push!(new_curves, result.fillet)
-                    push!(new_curve_start_idx, length(new_points))
-                    push!(new_points, Paths.p1(result.fillet))
-                    !isnothing(in_curve_k) && (trim_end_pts[in_curve_k] = result.T_in)
-                    !isnothing(out_curve_k) && (trim_start_pts[out_curve_k] = result.T_out)
-                else
-                    push!(new_points, poly[i])
-                end
+            in_curve_k == out_curve_k && continue
+            arc_in = edge.incoming
+            arc_out = edge.outgoing
+            radius_dim =
+                relative ?
+                radius * min(Paths.pathlength(arc_in), Paths.pathlength(arc_out)) : radius
+            result = rounded_corner_segment_arc_arc(
+                arc_in,
+                arc_out,
+                radius_dim;
+                min_side_len=min_side_len,
+                min_angle=min_angle
+            )
+            if !isnothing(result)
+                fillets[i] =
+                    _CornerFillet{V}(result.fillet, false, result.T_in, result.T_out)
             end
-        elseif !(i in corner_set)
-            push!(new_points, poly[i])
-        else
+        elseif i in corner_set
             p0 = poly[mod1(i - 1, len)]
             p1 = poly[i]
             p2 = poly[mod1(i + 1, len)]
@@ -1491,13 +1471,34 @@ function round_to_curvilinearpolygon(
                 min_angle=min_angle
             )
             if seg_or_p1 isa Paths.Turn
-                push!(new_points, Paths.p0(seg_or_p1))
-                push!(new_curves, seg_or_p1)
-                push!(new_curve_start_idx, length(new_points))
-                push!(new_points, Paths.p1(seg_or_p1))
-            else
-                push!(new_points, seg_or_p1)
+                fillets[i] = _CornerFillet{V}(seg_or_p1, true, nothing, nothing)
             end
+        end
+    end
+    _skip_overlapping_fillets!(
+        fillets,
+        pol,
+        curve_index_at_vertex,
+        Polygons._round_atol(T, T)
+    )
+
+    for i in eachindex(poly)
+        f = fillets[i]
+        if isnothing(f)
+            push!(new_points, poly[i])
+            continue
+        end
+        push!(new_points, Paths.p0(f.fillet))
+        push!(new_curves, f.fillet)
+        push!(new_curve_start_idx, length(new_points))
+        push!(new_points, Paths.p1(f.fillet))
+        if !isnothing(f.trim_in)
+            in_curve_k = get(curve_index_at_vertex, mod1(i - 1, len), nothing)
+            !isnothing(in_curve_k) && (trim_end_pts[in_curve_k] = f.trim_in)
+        end
+        if !isnothing(f.trim_out)
+            out_curve_k = get(curve_index_at_vertex, i, nothing)
+            !isnothing(out_curve_k) && (trim_start_pts[out_curve_k] = f.trim_out)
         end
     end
 
@@ -1520,10 +1521,9 @@ function round_to_curvilinearpolygon(
                 zero(total_len)
             t_e = has_end ? Paths.pathlength_nearest(original, trim_end_pts[k]) : total_len
             # Keep the arc only if a positive-length segment remains between the trim
-            # points. t_e <= t_s means the two fillets' tangent points crossed over — the
-            # requested radius was too large for this arc, so both fillets overlap. In that
-            # case we drop the original arc entirely and let the fillets meet directly
-            # (building a Turn here would give a zero- or negative-length arc).
+            # points. `_skip_overlapping_fillets!` leaves t_e <= t_s only where the two
+            # fillets meet within tolerance; the original arc is then dropped and the fillets
+            # meet directly (building a Turn here would give a zero- or negative-length arc).
             if t_e > t_s
                 # Rebuild the surviving span as a fresh Turn: start at the trim point,
                 # inherit the original direction there, and scale the sweep by the fraction
@@ -1542,6 +1542,46 @@ function round_to_curvilinearpolygon(
 
     # Constructor will sort curves by start index
     return CurvilinearPolygon(new_points, new_curves, new_curve_start_idx)
+end
+
+# A fillet chosen for one corner by `round_to_curvilinearpolygon`. `trim_in` and `trim_out` are
+# where it meets the incoming and outgoing arcs, which are trimmed there (`nothing` for a
+# straight edge).
+struct _CornerFillet{V}
+    fillet::Paths.Segment{V}
+    is_line_line::Bool
+    trim_in::Union{Nothing, Point{V}}
+    trim_out::Union{Nothing, Point{V}}
+end
+
+# Skip one of the two fillets at the ends of a side when together they take more than the
+# side, where they would cross or the boundary would double back. Two line-line fillets
+# are left to `min_side_len`, as for a plain `Polygon`; otherwise the fillet that takes more
+# of the side is skipped. Skipping only frees sides, so one pass leaves no overlap.
+function _skip_overlapping_fillets!(fillets, pol, curve_index_at_vertex, atol)
+    poly = pol.p
+    len = length(poly)
+    for i in eachindex(poly)
+        j = mod1(i + 1, len)
+        a, b = fillets[i], fillets[j]
+        (isnothing(a) || isnothing(b)) && continue
+        k = get(curve_index_at_vertex, i, nothing)
+        if isnothing(k)
+            a.is_line_line && b.is_line_line && continue
+            taken_a = norm(Paths.p1(a.fillet) - poly[i])
+            taken_b = norm(Paths.p0(b.fillet) - poly[j])
+            side = norm(poly[j] - poly[i])
+        else
+            # Only arcs are trimmed by fillets, at both ends here
+            (isnothing(a.trim_out) || isnothing(b.trim_in)) && continue
+            arc = pol.curves[k]
+            side = Paths.pathlength(arc)
+            taken_a = Paths.pathlength_nearest(arc, a.trim_out)
+            taken_b = side - Paths.pathlength_nearest(arc, b.trim_in)
+        end
+        (taken_a + taken_b <= side || isapprox(taken_a + taken_b, side; atol)) && continue
+        fillets[taken_a >= taken_b ? i : j] = nothing
+    end
 end
 
 # Straight-straight corner fillet, returning a symbolic `Paths.Turn` (or `p1` if the corner

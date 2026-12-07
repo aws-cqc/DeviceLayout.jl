@@ -709,6 +709,11 @@ Rounded polygon style defined by either radius absolute radius `abs_r` or relati
 `rel_r`. Only one of `abs_r` or `rel_r` can be non-zero at once. Can't handle shapes
 with angles too sharp relative to segment length.
 
+Where a corner of a `CurvilinearPolygon` between a straight side and an arc, or between two
+arcs, has a fillet that would overlap the fillet at the other end of a side, the one of the
+two that would take more of the side is left out. Fillets at two corners between straight
+sides are limited only by `min_side_len`.
+
 Prefer to round last: apply `Rounded` after clipping operations (`union2d`, `difference2d`, etc.)
 or `offset`, since these materialize the exact circular fillets specified by `Rounded` as large
 numbers of vertices. Even the curve-preserving variants (`union2d_curved`, ...) do the same as an

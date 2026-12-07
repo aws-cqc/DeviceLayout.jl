@@ -697,6 +697,63 @@ end
     @test_nowarn render!(sm, cs_sm)
 end
 
+@testitem "Fillets overlapping on a side" setup = [CommonTestSetup] begin
+    using DeviceLayout.Polygons: signed_area, area
+    using DeviceLayout.SolidModels: styled_loop
+    # A polygon is simple if unioning it doesn't change its area
+    is_simple(q) =
+        isapprox(abs(signed_area(q)), sum(area.(to_polygons(union2d(q)))); rtol=1e-8)
+
+    # Region of a circle cut by a rectangle. On the 1.97 μm bottom side, the line-line
+    # fillet at (1, 0.4) μm takes 1 μm and the line-arc fillet at the circle 1.55 μm.
+    t = Paths.Turn(
+        (atand(sqrt(8)) - asind(0.4 / 3))°,
+        3.0μm;
+        p0=Point(sqrt(9 - 0.16)μm, 0.4μm),
+        α0=(90 + asind(0.4 / 3))°
+    )
+    cut = CurvilinearPolygon(
+        [Point(1.0μm, sqrt(8)μm), Point(1.0μm, 0.4μm), Point(sqrt(9 - 0.16)μm, 0.4μm)],
+        [t],
+        [3]
+    )
+    @test is_simple(to_polygons(cut, Rounded(1.0μm)))
+    # The line-line corner keeps its fillet; the line-arc corner is left sharp
+    rounded = styled_loop(cut, Rounded(1.0μm))
+    @test length(rounded.curves) == 2
+    @test Point(sqrt(9 - 0.16)μm, 0.4μm) in rounded.p
+
+    # Lens: short straight sides between two line-arc corners each
+    a1 = Paths.Turn(-30°, 5.0μm; p0=Point(1.5μm, 0.0μm), α0=90°)
+    e = Paths.p1(a1)
+    e_mirror = Point(1.5μm - e.x, e.y)
+    a2 = Paths.Turn(-30°, 5.0μm; p0=e_mirror, α0=300°)
+    lens = CurvilinearPolygon(
+        [Point(0.0μm, 0.0μm), Point(1.5μm, 0.0μm), e, e_mirror],
+        [a1, a2],
+        [2, 4]
+    )
+    # Fillets that fit: all four corners round
+    @test length(styled_loop(lens, Rounded(0.6μm)).curves) == 6
+    @test is_simple(to_polygons(lens, Rounded(0.6μm)))
+    # Each corner's fillet takes more than half of its side: one per side is skipped
+    @test length(styled_loop(lens, Rounded(1.0μm)).curves) == 4
+    @test is_simple(to_polygons(lens, Rounded(1.0μm)))
+
+    # A 0.59 μm cut arc between two line-arc corners: fillets that fit trim both of its ends;
+    # larger ones would cross on it, so one is skipped
+    cap =
+        only(
+            intersect2d_curved(
+                Circle(Point(2.8, 2.0)μm, 5.27μm),
+                Rectangle(Point(-2.0, 1.2)μm, Point(1.0, 4.7)μm)
+            )
+        ).exterior
+    @test length(styled_loop(cap, Rounded(0.3μm)).curves) == 6
+    @test length(styled_loop(cap, Rounded(0.85μm)).curves) == 5
+    @test is_simple(to_polygons(cap, Rounded(0.85μm)))
+end
+
 @testitem "Un-roundable corner in line-line rounding producer" setup = [CommonTestSetup] begin
     # Call the SolidModels producer directly; `to_polygons(::Polygon, ::Rounded)` uses
     # the separate Polygons-module line-line rounding path.

@@ -46,6 +46,13 @@ The format of this changelog is based on
 
 ### Fixed
 
+  - `Rounded` no longer makes a polygon cross itself where the fillets at the two ends of one
+    side overlap, when one of those corners is between a straight side and an arc or between
+    two arcs. Such corners are common in the results of curve-preserving Booleans, where an
+    edge cuts an arc. The fillet that would take more of the side is left out, so that corner
+    stays sharp. Fillets at two corners between straight sides are still limited only by
+    `min_side_len`.
+
   - A curve-preserving Boolean of two regions that share a curve, such as a region and the
     hole it fills, could return the curve as a polyline in one of them. One region holds the
     curve and the other its `reverse`, and the two were discretized at different points: a
