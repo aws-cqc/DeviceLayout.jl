@@ -1403,6 +1403,23 @@ end
         @test length(dimtags(sm["sq", 2])) == 2
     end
 
+    @testset "every raw OCC operation named in the error is caught" begin
+        ops = [
+            dt -> occ.rotate(dt, 0, 0, 0, 1, 0, 0, π),
+            dt -> occ.mirror(dt, 0, 1, 0, 0),
+            dt -> occ.dilate(dt, 0, 0, 0, 2, 2, 2),
+            dt -> occ.affineTransform(dt, [1.0, 0, 0, 5, 0, 1, 0, 0, 0, 0, 1, 0]),
+            dt -> occ.remove(dt, true)
+        ]
+        for (i, op) in enumerate(ops)
+            sm, b1, b2 = boxes("stale_op_$i")
+            op([(3, b2)])
+            err = caught(() -> import_solid!(sm, xao; groupname=nothing))
+            @test err isa ErrorException
+            @test occursin("\"sol\" (dim 3)", sprint(showerror, err))
+        end
+    end
+
     @testset "groups kept through the API pass the check" begin
         sm, b1, b2 = boxes("stale_api")
         # Booleans and copying translations keep every listed group in gmsh.
