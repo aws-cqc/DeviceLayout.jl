@@ -489,9 +489,10 @@ end
 # list back to clockwise. The marching discretizer is direction-dependent for some curves,
 # such as a `GeneralOffset` of a `Turn` (turns, `BSpline`s and their constant offsets get
 # the same points either way), and holes store their curves reversed to match the clockwise
-# loop; the reversed walk restores each curve's forward parameterization, so a hole produced by curve recovery re-discretizes to the exact
-# footprint its whole curves had when first clipped (recover → re-discretize is xor2d-empty
-# against the raw clip result where no curve was cut).
+# loop. The reversed walk restores each curve's forward parameterization, so a hole produced
+# by curve recovery re-discretizes to the exact footprint its whole curves had when first
+# clipped (recover → re-discretize is xor2d-empty against the raw clip result where no curve
+# was cut).
 function _hole_polygon(h::CurvilinearPolygon; kwargs...)
     return Polygon(reverse(points(to_polygons(_reverse(h); kwargs...))))
 end

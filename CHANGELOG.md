@@ -24,10 +24,6 @@ The format of this changelog is based on
     and the prerender operations of `render_conformal!` use them, so they recover the
     pieces too.
 
-      + **`Rounded` can make a polygon that crosses itself from the result of a
-        curve-preserving Boolean.** Where a cut leaves a straight side too short for the
-        fillets at both of its ends, as differences and intersections can, the fillets
-        overlap. Pass `partial=false` to the Boolean, or round with a smaller radius.
       + Where an edge cuts a curve, the vertex there moves along the edge onto the curve: by
         about the discretization tolerance, or by up to about one discretization chord where
         the edge meets the curve at a shallow angle.
@@ -45,7 +41,7 @@ The format of this changelog is based on
   - Polygon clipping and offsetting use
     [Clipper2 3.0.0](https://github.com/PolyClipping/Clipper2/wiki/Changes#version-300),
     through Clipper.jl 0.8, instead of 2.0.1. The DemoQPU17 example renders identically.
-    Some rare Clipper2 edge-caase bugs (see 1.24.0) are fixed or much rarer, and again
+    Some rare Clipper2 edge-case bugs (see 1.24.0) are fixed or much rarer, and again
     most clipping operations are faster.
 
 ### Fixed

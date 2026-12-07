@@ -626,8 +626,8 @@ itself, each a group name or a vector of names. Returns the merged
 `Vector{CurvilinearRegion}` from [`union2d_curved`](@ref), which keeps the curves, and the
 pieces of those it cuts. As in `SolidModels.union_geom!`, missing groups are logged and the
 others are used, `remove_object` / `remove_tool` remove the inputs, and the form with a
-single dimension `d` is a self-union that removes `object`. The dimensions must be 2. See `prerender_ops` in
-[`SolidModelTarget`](@ref).
+single dimension `d` is a self-union that removes `object`. The dimensions must be 2. See
+`prerender_ops` in [`SolidModelTarget`](@ref).
 
 !!! warning "Experimental API"
 
