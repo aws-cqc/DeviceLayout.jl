@@ -46,6 +46,12 @@ The format of this changelog is based on
 
 ### Fixed
 
+  - `SolidModels.import_solid!` no longer slows down with the size of the model when it
+    places a `.xao` file away from the origin
+    ([#394](https://github.com/aws-cqc/DeviceLayout.jl/issues/394)). Moving entities in
+    gmsh takes time in proportion to the number of entities in the whole model, so such a
+    part is now read and placed in a temporary model and then merged into the `SolidModel`
+    in place.
   - A curve-preserving Boolean of two regions that share a curve, such as a region and the
     hole it fills, could return the curve as a polyline in one of them. One region holds the
     curve and the other its `reverse`, and the two were discretized at different points: a

@@ -113,7 +113,10 @@ them apart, e.g. `groupname=["bond_\$i" for i in eachindex(transforms)]` with
 `group_map=[n -> "bond_\$(i)_\$n" for i in eachindex(transforms)]`.
 
 If reading or placing fails, the model's existing groups are restored before the error is
-rethrown, but entities already imported stay in the model without a group.
+rethrown, but entities already imported may stay in the model without a group.
+
+A `.xao` part that moves is read and placed in a temporary gmsh model and then merged into
+`sm` already in place, so that placing it does not slow down as `sm` grows.
 """
 function import_solid!(
     sm::SolidModel,
@@ -139,7 +142,23 @@ function import_solid!(
 
     gmsh.model.set_current(name(sm))
     is_xao = lowercase(splitext(filename)[2]) == ".xao"
-    if is_xao
+    if is_xao && any(i -> _moves(transforms[i], zs[i], scale), 1:n)
+        # Moving entities in gmsh's OCC kernel takes time in proportion to the number of
+        # entities in the whole model, not only those moved: each moved entity is unbound and
+        # rebound under its tag, and every unbind rescans the model's tag table. Placing the
+        # part in an empty scratch model and merging the result costs the same whatever `sm`
+        # holds. `sm` is untouched until that merge, which is the same `.xao` merge as below.
+        placed, placement_groups, own_groups = _place_in_scratch!(
+            sm,
+            filename,
+            transforms,
+            zs,
+            scale;
+            map_copies=any(!isnothing, group_maps[1:(n - 1)])
+        )
+        _restore_groups!(sm, own_groups)
+        return _register_placed!(sm, placed, placement_groups, groupnames, group_maps)
+    elseif is_xao
         proto, file_groups, own_groups = _merge_xao!(sm, filename)
         filter!(g -> !isempty(g[2]), file_groups)   # unnamed groups carry nothing downstream
     else
@@ -169,7 +188,12 @@ function import_solid!(
         rethrow()
     end
     _restore_groups!(sm, own_groups)
+    return _register_placed!(sm, placed, placement_groups, groupnames, group_maps)
+end
 
+# Register the file's groups of each placement under its `group_map`, then each placement's
+# solids under its `groupname`. Returns `placed`.
+function _register_placed!(sm, placed, placement_groups, groupnames, group_maps)
     # `placement_groups[i]` holds the file's groups as they apply to placement `i`.
     file_entries = Pair{String, Vector{Tuple{Int32, Int32}}}[]
     for (gm, groups) in zip(group_maps, placement_groups)
@@ -261,6 +285,114 @@ function _place_copies!(
         ]
     end
     return placed, push!(copy_groups, file_groups)
+end
+
+"""
+    _place_in_scratch!(sm, filename, transforms, zs, scale; map_copies)
+        -> (placed, placement_groups, own_groups)
+
+Read the `.xao` file `filename` into an empty scratch gmsh model, place its copies there with
+`_place_copies!`, and merge the placed result into `sm`. Returns what `_place_copies!` returns,
+in terms of `sm`'s entities, and the groups of `sm` that the merge stripped (see
+`_merge_xao!`), which the caller restores. `map_copies` says whether the file's groups are
+needed for copies other than the last.
+
+The placed part travels to `sm` as a temporary `.xao` file. Each placement's solids, and each
+of the file's groups as it applies to each placement, are a physical group there, named by
+their index in a table of `(placement, dim, group name)`, so they can be found among `sm`'s
+entities after the merge. The geometry is written to and read from that file without loss,
+so the result in `sm` is the same as placing the part in `sm` directly, up to entity tags, and
+the groups are registered in the same order.
+"""
+function _place_in_scratch!(sm, filename, transforms, zs, scale; map_copies)
+    n = length(transforms)
+    scratch = _unused_model_name(name(sm) * "_import")
+    # `(placement, dim, file group name)` of each group in the scratch model, which is named by
+    # its index here; the name is empty for a placement's solids.
+    records = Tuple{Int, Int32, String}[]
+    return mktempdir() do dir
+        placed_file = joinpath(dir, "placed.xao")
+        gmsh.model.add(scratch)   # also makes it the current model
+        try
+            gmsh.merge(filename)
+            proto = gmsh.model.getEntities()   # the scratch model held nothing before
+            file_groups = filter!(g -> !isempty(g[2]), _strip_physical_groups!())
+            # `sm` only supplies the kernel here: placement acts on the current model.
+            placed, placement_groups = _place_copies!(
+                sm,
+                filename,
+                proto,
+                file_groups,
+                transforms,
+                zs,
+                scale;
+                needs_map=!isempty(file_groups) && map_copies
+            )
+            # `_place_copies!` has synchronized, so groups can be added right away. Empty
+            # groups are skipped: registered in `sm`, they would create no group either.
+            function add_group!(record, tags)
+                isempty(tags) && return
+                push!(records, record)
+                return gmsh.model.addPhysicalGroup(
+                    record[2],
+                    tags,
+                    -1,
+                    string(length(records))
+                )
+            end
+            for i = 1:n
+                isempty(placed[i]) ||
+                    add_group!((i, first(placed[i][1]), ""), last.(placed[i]))
+                for (d, nm, tags) in placement_groups[i]
+                    add_group!((i, d, nm), tags)
+                end
+            end
+            gmsh.write(placed_file)
+        finally
+            gmsh.model.set_current(scratch)
+            gmsh.model.remove()
+            gmsh.model.set_current(name(sm))
+        end
+
+        # Merging needs no transform, so its cost hardly grows with what `sm` holds. Placing
+        # in the scratch model still costs about (entities moved)², but no longer depends on
+        # `sm`.
+        _, merged, own_groups = _merge_xao!(sm, placed_file)
+        tags_by_record = Dict(parse(Int, nm) => tags for (_, nm, tags) in merged)
+        placed = [Tuple{Int32, Int32}[] for _ = 1:n]
+        placement_groups = [Tuple{Int32, String, Vector{Int32}}[] for _ = 1:n]
+        # In table order, which is the order `_place_copies!` returned them in.
+        for (k, (i, d, nm)) in enumerate(records)
+            tags = tags_by_record[k]
+            if isempty(nm)
+                append!(placed[i], [(d, t) for t in tags])
+            else
+                push!(placement_groups[i], (d, nm, tags))
+            end
+        end
+        return placed, placement_groups, own_groups
+    end
+end
+
+# Whether `_place_imported!` moves anything for this placement; it skips each identity step.
+function _moves(transform::DeviceLayout.ScaledIsometry, z, scale)
+    o = DeviceLayout.origin(transform)
+    return DeviceLayout.xrefl(transform) ||
+           DeviceLayout.mag(transform) * scale != 1 ||
+           scale != 1 ||
+           !iszero(mod(ustrip(°, DeviceLayout.rotation(transform)), 360)) ||
+           !(isnothing(o) || (iszero(getx(o)) && iszero(gety(o)))) ||
+           !iszero(z)
+end
+
+# A gmsh model name starting with `base` that no model has.
+function _unused_model_name(base)
+    names = gmsh.model.list()
+    nm, i = base, 1
+    while nm in names
+        nm, i = "$(base)_$i", i + 1
+    end
+    return nm
 end
 
 """
