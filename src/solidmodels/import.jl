@@ -77,6 +77,12 @@ re-registered with fresh gmsh tags, so look them up by name afterwards rather th
 authored in mm needs `scale=1000`. `format` is ignored, and the file's own groups cover all
 dimensions.
 
+Every physical group listed in `sm` must still exist in gmsh, or `import_solid!` throws an
+error naming the missing groups. Gmsh deletes a group when an entity in it is moved or removed
+outside the `SolidModel`, for example by a raw `gmsh.model.occ.translate` or `rotate`, or by
+`translate!` with `copy=false`; re-register such groups with `sm[name] = dimtags`, or remove
+them with `remove_group!(sm, name, dim; remove_entities=false)`, before importing.
+
 Once imported, make it conformal with existing geometry, e.g. with
 `fragment_near!(sm, groupname)` (see [`fragment_near!`](@ref)) or
 `fragment_geom!(sm, groupname, "pad_metal", 3, 3)`.
@@ -138,6 +144,10 @@ function import_solid!(
     group_maps = _per_copy(group_map, n, :group_map)
 
     gmsh.model.set_current(name(sm))
+    # Before anything is read: an import re-registers the model's groups and, for a `.xao`,
+    # names the file's groups from gmsh's registry, so a stale group would be lost or
+    # mislabeled without a trace.
+    _check_groups_current(sm)
     is_xao = lowercase(splitext(filename)[2]) == ".xao"
     if is_xao
         proto, file_groups, own_groups = _merge_xao!(sm, filename)
@@ -304,6 +314,54 @@ function _restore_groups!(sm::SolidModel, groups)
         delete!(dimgroupdict(sm, d), nm)
         _set_group!(sm, [(d, t) for t in tags], nm)
     end
+end
+
+"""
+    _check_groups_current(sm::SolidModel)
+
+Throw an error if a physical group listed in `sm` no longer exists in gmsh.
+
+At a synchronize, gmsh deletes every physical group that contains an entity that was moved or
+removed since the last one, for example by a raw `gmsh.model.occ.translate`, `rotate`, or
+`remove`. `sm` still lists such a group by its old tag, so `hasgroup` stays `true` while the
+group is empty, and the group's name stays in gmsh's name registry under the old tag. An
+import would then drop the group when it re-registers the model's groups, and a `.xao` group
+that the file gives the same tag would come back with the stale name. The group's members
+cannot be recovered from tags at this point (moving an entity renumbers its boundary), so the
+import stops with an error that lists the groups instead.
+
+Operations that register their results as groups, such as `setindex!`, the boolean
+operations, and `render!`, keep every listed group in gmsh, so the check does not fire for
+them. It costs one synchronize and one `getPhysicalGroups` call per dimension. Only existence
+is checked, not names: gmsh refuses to give a deleted group's tag to a new group, so a tag
+it still has is the group `sm` registered.
+"""
+function _check_groups_current(sm::SolidModel)
+    # Synchronize first: gmsh deletes the affected groups only at the next synchronize.
+    _synchronize!(sm)
+    stale = String[]
+    for d = 0:3
+        isempty(dimgroupdict(sm, d)) && continue
+        existing = Set(last.(gmsh.model.getPhysicalGroups(d)))
+        for (nm, pg) in dimgroupdict(sm, d)
+            pg.grouptag in existing || push!(stale, "$(repr(nm)) (dim $d)")
+        end
+    end
+    isempty(stale) && return nothing
+    sort!(stale)   # `Dict` order is arbitrary; a sorted list reads and tests reproducibly
+    return error(
+        "import_solid!: physical groups $(join(stale, ", ")) of SolidModel " *
+        "$(repr(name(sm))) no longer exist in gmsh. Gmsh deletes a group when an entity in " *
+        "it is moved or removed without re-registering the group, for example by a raw " *
+        "`gmsh.model.occ` transform (`translate`, `rotate`, `mirror`, `dilate`, " *
+        "`affineTransform`) or `remove`, or by `translate!` with `copy=false`. " *
+        "Importing now would drop these groups and could give their names to the file's " *
+        "groups. Before importing, re-register each group with `sm[name] = dimtags` (look " *
+        "the entities up again, since moving an entity renumbers its boundary), or drop it " *
+        "with `remove_group!(sm, name, dim; remove_entities=false)`. To place an imported " *
+        "part, prefer the `transform` and `z` keywords of `import_solid!`, which keep the " *
+        "groups."
+    )
 end
 
 # Expand a keyword of the multi-placement `import_solid!` to one value per copy.

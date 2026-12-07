@@ -1317,6 +1317,106 @@ end
     end
 end
 
+@testitem "import_solid! rejects a model with stale groups" setup =
+    [CommonTestSetup, QuietGmshSetup] begin
+    using DeviceLayout.SolidModels
+    import DeviceLayout.SolidModels:
+        import_solid!, dimtags, dimgroupdict, gmsh, hasgroup, remove_group!, translate!
+    occ = gmsh.model.occ
+
+    # A file whose first group gets the lowest 2D tag gmsh hands out, (2, 1): the same tag as
+    # the destination's first group below.
+    gmsh.model.add("stale_author")
+    s1 = occ.addRectangle(0, 0, 50, 0.5, 0.5)
+    s2 = occ.addRectangle(2, 0, 50, 0.5, 0.5)
+    occ.synchronize()
+    gmsh.model.addPhysicalGroup(2, [s1], -1, "b1")
+    gmsh.model.addPhysicalGroup(2, [s2], -1, "b2")
+    xao = joinpath(tdir, "stale_squares.xao")
+    gmsh.write(xao)
+    brep = joinpath(tdir, "stale_squares.brep")
+    gmsh.write(brep)
+    gmsh.model.remove()
+
+    # Two unit boxes with groups "top" (the top face of the first, tag (2, 1)), "vac" (the
+    # first box) and "sol" (the second).
+    topface(b, z) = [
+        (2, abs(f[2])) for f in gmsh.model.getBoundary([(3, b)], false, false, false) if
+        occ.getCenterOfMass(2, abs(f[2]))[3] ≈ z
+    ]
+    function boxes(nm)
+        sm = SolidModel(nm; overwrite=true)
+        b1 = occ.addBox(0, 0, 0, 1, 1, 1)
+        b2 = occ.addBox(2, 0, 0, 1, 1, 1)
+        occ.synchronize()
+        sm["top"] = topface(b1, 1)
+        sm["vac"] = [(3, b1)]
+        sm["sol"] = [(3, b2)]
+        return sm, b1, b2
+    end
+    com(pg) = occ.getCenterOfMass(only(dimtags(pg))...)
+    groups(sm) = Set((nm, d) for d = 0:3 for nm in keys(dimgroupdict(sm, d)))
+    caught(f) =
+        try
+            f()
+            nothing
+        catch e
+            e
+        end
+
+    @testset "a raw OCC transform makes the import throw" begin
+        sm, b1, b2 = boxes("stale_xao")
+        # gmsh deletes the groups of the moved boxes at the next synchronize. The import used
+        # to drop "vac" and "sol" and register the file's "b1" square as "top".
+        occ.translate([(3, b1), (3, b2)], 0, 0, 10)
+        err = caught(() -> import_solid!(sm, xao; groupname=nothing))
+        @test err isa ErrorException
+        msg = sprint(showerror, err)
+        @test occursin("\"sol\" (dim 3), \"top\" (dim 2), \"vac\" (dim 3)", msg)
+        @test occursin("gmsh.model.occ", msg)
+        @test occursin("sm[name] = dimtags", msg)
+        # Nothing was read and the dictionary is untouched.
+        @test groups(sm) == Set([("top", 2), ("vac", 3), ("sol", 3)])
+        @test length(gmsh.model.getEntities(3)) == 2
+
+        # Re-registering the moved entities clears the error, and every group is right.
+        sm["vac"] = [(3, b1)]
+        sm["sol"] = [(3, b2)]
+        sm["top"] = topface(b1, 11)
+        import_solid!(sm, xao; groupname=nothing)
+        @test com(sm["top", 2])[3] ≈ 11
+        @test com(sm["vac", 3])[3] ≈ 10.5
+        @test com(sm["b1", 2])[1] ≈ 0.25 && com(sm["b1", 2])[3] ≈ 50
+        @test com(sm["b2", 2])[1] ≈ 2.25
+    end
+
+    @testset "BREP imports and translate!(copy=false) are checked too" begin
+        sm, b1, b2 = boxes("stale_brep")
+        translate!(sm, "sol", 0μm, 0μm, 10μm, 3; copy=false)
+        err = caught(() -> import_solid!(sm, brep; groupname="sq"))
+        @test err isa ErrorException
+        @test occursin("\"sol\" (dim 3)", sprint(showerror, err))
+        # Dropping the stale group also clears the error.
+        remove_group!(sm, "sol", 3; remove_entities=false)
+        import_solid!(sm, brep; groupname="sq")
+        @test !hasgroup(sm, "sol", 3)
+        @test length(dimtags(sm["sq", 2])) == 2
+    end
+
+    @testset "groups kept through the API pass the check" begin
+        sm, b1, b2 = boxes("stale_api")
+        # Booleans and copying translations keep every listed group in gmsh.
+        sm["cut"] = SolidModels.difference_geom!(sm, "vac", "sol", 3, 3)
+        sm["moved"] = translate!(sm, "sol", 0μm, 0μm, 10μm, 3; copy=true)
+        import_solid!(sm, xao; groupname=nothing)
+        import_solid!(sm, brep; groupname="sq")
+        @test com(sm["b1", 2])[1] ≈ 0.25
+        @test com(sm["moved", 3])[3] ≈ 10.5
+        @test com(sm["top", 2])[3] ≈ 1
+        @test length(dimtags(sm["sq", 2])) == 2
+    end
+end
+
 @testitem "SolidModelComponent on an ignored layer is skipped" setup =
     [CommonTestSetup, QuietGmshSetup] begin
     using .SchematicDrivenLayout

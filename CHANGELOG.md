@@ -44,6 +44,14 @@ The format of this changelog is based on
     Some rare Clipper2 edge-case bugs (see 1.24.0) are fixed or much rarer, and again
     most clipping operations are faster.
 
+  - `SolidModels.import_solid!` throws an error naming the physical groups of the model that
+    gmsh no longer has, instead of importing into a model whose groups are out of date
+    ([#391](https://github.com/aws-cqc/DeviceLayout.jl/issues/391)). Gmsh deletes a group
+    when an entity in it is moved or removed outside the `SolidModel`, for example by a raw
+    `gmsh.model.occ.translate` or `rotate`, or by `translate!` with `copy=false`. Importing
+    then silently dropped those groups, and a `.xao` import could give a stale group's name to
+    one of the file's groups. Re-register or remove such groups before importing.
+
 ### Fixed
 
   - A curve-preserving Boolean of two regions that share a curve, such as a region and the
