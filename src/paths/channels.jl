@@ -93,8 +93,8 @@ reverse(n::Node) = Paths.Node(reverse(n.seg), reverse(n.sty, pathlength(n.seg)))
 ######## Methods required to use segments as RouteChannels
 function reverse(b::BSpline{T}) where {T}
     p = reverse(b.p)
-    t0 = RotationPi()(b.t1)
-    t1 = RotationPi()(b.t0)
+    t0 = -b.t1
+    t1 = -b.t0
     # Use true t range for interpolations defined by points that have been scaled out of [0,1]
     tmin = b.r.ranges[1][1]
     tmax = b.r.ranges[1][end]
@@ -109,7 +109,7 @@ function reverse(b::BSpline{T}) where {T}
     α1 = rotated_direction(b.α0, RotationPi())
     return BSpline(p, t0, t1, r, p0, p1, α0, α1)
 end
-reverse(s::Turn) = Turn(-s.α, s.r, p1(s), α1(s) + 180°)
+reverse(s::Turn{T}) where {T} = Turn{T}(first(reversed_fields(s.α, s.r, s.p0, s.α0))...)
 reverse(s::Straight) = Straight(s.l, p1(s), s.α0 + 180°)
 # For compound segments, reverse the individual sections and reverse their order
 # Keep the same tag so if a compound segment/style pair matched before they will still match
@@ -121,8 +121,8 @@ function reverse(s::ConstantOffset{T, S}) where {T, S}
     return ConstantOffset{T, S}(reverse(s.seg), -s.offset)
 end
 function reverse(s::GeneralOffset{T, S}) where {T, S}
-    l = pathlength(s.seg)
-    return GeneralOffset{T, S}(reverse(s.seg), t -> -s.offset(l - t))
+    l, off = pathlength(s.seg), s.offset
+    return GeneralOffset{T, S}(reverse(s.seg), t -> -off(l - t))
 end
 # `reverse(s::Style, l)` methods are implemented in corresponding style files
 

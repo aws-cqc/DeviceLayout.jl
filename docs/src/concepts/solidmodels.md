@@ -116,7 +116,7 @@ render_conformal!(sm, schematic, target)
       - `postrender_ops`, `post_fragment_ops` and the target's 3D operations (extrusions, `bounding_layers` intersections, bridges) are not run.
       - 1D elements such as wave ports are skipped.
       - `SolidModelComponent` parts are not imported.
-      - A curve that a prerender operation cuts, or that an overlapping element of its group crosses, comes out as a polyline, where `render!` keeps it a curve.
+      - A curve that a prerender operation cuts, or that an overlapping element of its group crosses, comes out in pieces, each ending where it was cut. A piece that [`recover_curves`](@ref) can't recover, such as one with fewer than two surviving discretization points, comes out as a polyline, where `render!` keeps it a curve. Where two groups share a cut, such as a ground formed by a difference and the union of the shapes it was cut by, each can place the cut vertex differently, up to about one discretization chord apart (see [`recover_curves`](@ref)), which leaves a short edge between them.
       - The emitted groups must not overlap, as the geometry-level method requires.
 
 The schematic-level method uses the [`SolidModelTarget`](@ref SchematicDrivenLayout.SolidModelTarget)'s layers, levels, indices, rendering options and physical-group names as `render!` does, and converts elements with `to_primitives` as `render!` does. Because each group is emitted once, through the edge cache, the 2D groups are formed before emission, by the target's **`prerender_ops`** rather than its `postrender_ops`:
@@ -130,7 +130,7 @@ prerender_ops = [
 ]
 ```
 
-These operations, [`union_geom2d!`](@ref SchematicDrivenLayout.union_geom2d!) and [`difference_geom2d!`](@ref SchematicDrivenLayout.difference_geom2d!), are authored like the `union_geom!` and `difference_geom!` postrender operations, with the same dimension arguments, vectors of group names, and `remove_object` / `remove_tool` options, but act on 2D region groups, with Clipper booleans that recover the curves they don't cut ([`recover_curves`](@ref)). After them, shared boundaries are noded with [`split_t_junctions!`](@ref), self-touching contours are split with [`split_pinches`](@ref), both at the edge cache's vertex merge tolerance, and the groups are emitted through the geometry-level `render_conformal!`. Mesh sizes are sampled from all the original elements, as `render!` does without `skip_unused_layers`, and the mesh-size callback is installed.
+These operations, [`union_geom2d!`](@ref SchematicDrivenLayout.union_geom2d!) and [`difference_geom2d!`](@ref SchematicDrivenLayout.difference_geom2d!), are authored like the `union_geom!` and `difference_geom!` postrender operations, with the same dimension arguments, vectors of group names, and `remove_object` / `remove_tool` options, but act on 2D region groups, with Clipper booleans that recover the curves, and the pieces of those they cut ([`recover_curves`](@ref)). After them, shared boundaries are noded with [`split_t_junctions!`](@ref), self-touching contours are split with [`split_pinches`](@ref), both at the edge cache's vertex merge tolerance, and the groups are emitted through the geometry-level `render_conformal!`. Mesh sizes are sampled from all the original elements, as `render!` does without `skip_unused_layers`, and the mesh-size callback is installed.
 
 See the [conformal rendering API](@ref api-solidmodels) for the full set of functions and preconditions.
 

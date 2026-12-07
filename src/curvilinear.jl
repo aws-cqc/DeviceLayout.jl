@@ -55,6 +55,10 @@ export CurvilinearPolygon,
     styled_loop
 export recover_curves, difference2d_curved, intersect2d_curved, union2d_curved, xor2d_curved
 
+# The distance within which CurvilinearPolygon treats two vertices as duplicates, and within
+# which each curve must end on its vertices.
+_endpoint_atol(::Type{T}) where {T} = 1e-3 * DeviceLayout.onenanometer(T)
+
 """
     struct CurvilinearPolygon{T} <: GeometryEntity{T}
         p::Vector{Point{T}}
@@ -94,11 +98,8 @@ struct CurvilinearPolygon{T} <: GeometryEntity{T}
         # Maybe inefficient but least confusing to iterate to find them and then delete
         dup_idx = Int[]
         for (idx, endpoints) in enumerate(zip(p, circshift(p, -1)))
-            isapprox(
-                endpoints[1],
-                endpoints[2];
-                atol=1e-3 * DeviceLayout.onenanometer(T)
-            ) && push!(dup_idx, idx)
+            isapprox(endpoints[1], endpoints[2]; atol=_endpoint_atol(T)) &&
+                push!(dup_idx, idx)
         end
         deleteat!(p, dup_idx)
         # Some curves may be between duplicated points; delete them
@@ -219,9 +220,9 @@ function to_polygons(
         i = csi + 1
 
         # Ensure that the calculated start and end points match the non-calculated points.
-        @assert !isapprox(init_p, term_p; atol=1e-3 * DeviceLayout.onenanometer(T)) "Curve $idx must have non-zero length!"
-        @assert isapprox(term_p, e.p[wrapped_i]; atol=1e-3 * DeviceLayout.onenanometer(T)) "Curve $idx must end at point $(wrapped_i)!"
-        @assert isapprox(init_p, e.p[csi]; atol=1e-3 * DeviceLayout.onenanometer(T)) "Curve $idx must start at point $(csi)!"
+        @assert !isapprox(init_p, term_p; atol=_endpoint_atol(T)) "Curve $idx must have non-zero length!"
+        @assert isapprox(term_p, e.p[wrapped_i]; atol=_endpoint_atol(T)) "Curve $idx must end at point $(wrapped_i)!"
+        @assert isapprox(init_p, e.p[csi]; atol=_endpoint_atol(T)) "Curve $idx must start at point $(csi)!"
     end
     append!(p, e.p[i:end])
 
@@ -485,11 +486,12 @@ function to_polygons(e::CurvilinearRegion{T}; kwargs...) where {T}
 end
 
 # Discretize a hole through its reversed (counterclockwise) traversal, then flip the point
-# list back to clockwise. The marching discretizer is direction-dependent, and holes store
-# their curves reversed to match the clockwise loop; the reversed walk restores each curve's
-# forward parameterization, so a hole produced by curve recovery re-discretizes to the exact
-# footprint its curves had when first clipped (recover → re-discretize is xor2d-empty
-# against the raw clip result).
+# list back to clockwise. The marching discretizer is direction-dependent for some curves,
+# such as a `GeneralOffset` of a `Turn` (turns, `BSpline`s and their constant offsets get
+# the same points either way), and holes store their curves reversed to match the clockwise
+# loop; the reversed walk restores each curve's forward parameterization, so a hole produced by curve recovery re-discretizes to the exact
+# footprint its whole curves had when first clipped (recover → re-discretize is xor2d-empty
+# against the raw clip result where no curve was cut).
 function _hole_polygon(h::CurvilinearPolygon; kwargs...)
     return Polygon(reverse(points(to_polygons(_reverse(h); kwargs...))))
 end
@@ -829,7 +831,7 @@ _is_full_turn(seg::Paths.Segment) = false
 function _is_full_turn(seg::Paths.Turn{T}) where {T}
     # Check endpoint coincidence with same tolerance as CurvilinearPolygon constructor deduplication
     return abs(seg.α) > 270° &&
-           isapprox(Paths.p0(seg), Paths.p1(seg); atol=1e-3 * DeviceLayout.onenanometer(T))
+           isapprox(Paths.p0(seg), Paths.p1(seg); atol=_endpoint_atol(T))
 end
 
 # Full turns split into two nodes (avoid closed-loop segments and OCC-unfriendly keyhole geometry)
@@ -843,7 +845,7 @@ end
 
 # Closed segments other than full turns (e.g. a closed BSpline) are not split but fail loudly
 function _assert_open_segment(seg::Paths.Segment{T}) where {T}
-    if isapprox(Paths.p0(seg), Paths.p1(seg); atol=1e-3 * DeviceLayout.onenanometer(T))
+    if isapprox(Paths.p0(seg), Paths.p1(seg); atol=_endpoint_atol(T))
         throw(
             ArgumentError(
                 "cannot represent closed segment $seg as a single curvilinear polygon; " *

@@ -19,10 +19,11 @@ are preserved as holes of the resulting regions (with their corners rounded too)
 
 For `CoordinateSystem` input, the union preserves curves already present in the input
 (arcs from paths, `Rounded` entities, circles, ...) using [`union2d_curved`](@ref), and
-corners between straight edges and arcs are rounded natively. Curve recovery is currently
-all-or-nothing: an input curve cut by the union falls back to a polyline, as described in
-[`Curvilinear.recover_curves`](@ref). For `Cell` input, elements are already plain polygons,
-which are unioned with [`union2d`](@ref), then converted to rounded `CurvilinearRegion`s.
+corners between straight edges and arcs are rounded natively. An input curve cut by the
+union is recovered in pieces, except in the cases described in
+[`Curvilinear.recover_curves`](@ref), where it falls back to a polyline. For `Cell` input,
+elements are already plain polygons, which are unioned with [`union2d`](@ref), then
+converted to rounded `CurvilinearRegion`s.
 
 # Keyword arguments
 
@@ -815,14 +816,14 @@ end
 # `j:n, 1:(i - 1)`, each with one copy of the pinch vertex. Curves go with their start
 # vertex. The two copies agree only to within the tolerance, so a loop whose closing edge
 # is a curve keeps the copy that curve ends on. If its first edge is a curve too, neither
-# copy fits both curves, so the copies must agree to within the 1e-3 nm that `to_polygons`
-# allows between a curve's end and the next vertex.
+# copy fits both curves, so the copies must agree to within the tolerance that
+# `to_polygons` allows between a curve's end and the next vertex.
 function _split_at_pinch(cp::CurvilinearPolygon{T}, i::Int, j::Int) where {T}
     pts = points(cp)
     n = length(pts)
     starts = Set(cp.curve_start_idx)
     if ((i in starts && j - 1 in starts) || (j in starts && mod1(i - 1, n) in starts)) &&
-       !isapprox(pts[i], pts[j]; atol=1e-3 * onenanometer(T))
+       !isapprox(pts[i], pts[j]; atol=Curvilinear._endpoint_atol(T))
         gap = round(_nm(norm(pts[i] - pts[j])); sigdigits=3)
         throw(
             ArgumentError(
