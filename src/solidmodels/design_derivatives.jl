@@ -122,33 +122,51 @@ function _is_rigid(loops, vel)
     return maximum(abs, residual; init=0.0) <= 1e-4 * max(1.0, maximum(abs, v; init=0.0))
 end
 
-# Reorder the loops of `other` and their vertices to match `base`, or return nothing.
+# Reorder the loops of `other` and their vertices to match `base`, or return nothing. Each
+# loop of `base` takes the loop of `other` that `_align_vertices` matches to it with the
+# smallest largest vertex displacement, which must be less than a quarter of that of any
+# other, so that loops with the same centroid, like those of a ring, are told apart.
 function _align_loops(base, other)
     length(base) == length(other) || return nothing
     used = falses(length(other))
+    centroids = map(_centroid, other)
     aligned = Vector{Matrix{Float64}}(undef, length(base))
     for (i, a) in enumerate(base)
         ca = _centroid(a)
-        best, bestd = 0, Inf
-        for (j, b) in enumerate(other)
-            (used[j] || size(b, 2) != size(a, 2)) && continue
-            d = sum(abs2, _centroid(b) - ca)
-            d < bestd && ((best, bestd) = (j, d))
+        # A centroid moves by no more than the largest vertex displacement, so the loops are
+        # tried by distance of their centroids, while they could compete with the best.
+        dc = [
+            (used[j] || size(b, 2) != size(a, 2)) ? Inf :
+            sqrt(sum(abs2, centroids[j] - ca)) for (j, b) in enumerate(other)
+        ]
+        tried = falses(length(other))
+        best, bestd, second = nothing, Inf, Inf
+        while true
+            j = argmin(j -> tried[j] ? Inf : dc[j], eachindex(dc))
+            (tried[j] || isinf(dc[j]) || dc[j] >= 4 * bestd) && break
+            tried[j] = true
+            m = _align_vertices(a, other[j])
+            isnothing(m) && continue
+            idx, d = m
+            if d < bestd
+                best, bestd, second = (j, idx), d, bestd
+            else
+                second = min(second, d)
+            end
         end
-        best == 0 && return nothing
-        b = _align_vertices(a, other[best])
-        isnothing(b) && return nothing
-        used[best] = true
-        aligned[i] = b
+        (isnothing(best) || !(bestd < second / 4)) && return nothing
+        j, idx = best
+        used[j] = true
+        aligned[i] = other[j][:, idx]
     end
     return aligned
 end
 
 _centroid(a) = SVector(sum(view(a, 1, :)), sum(view(a, 2, :))) / size(a, 2)
 
-# The cyclic order (and direction) of the columns of `b` that matches `a`, when it is
-# unambiguous: the largest vertex displacement of the best of the orders near the nearest
-# vertex is less than a quarter of that of any other.
+# The cyclic order (and direction) of the columns of `b` that matches `a`, and its largest
+# vertex displacement, when it is unambiguous: that displacement is less than a quarter of
+# that of any other of the orders near the nearest vertex.
 function _align_vertices(a, b)
     n = size(a, 2)
     j0 = argmin([hypot(b[1, j] - a[1, 1], b[2, j] - a[2, 1]) for j = 1:n])
@@ -163,7 +181,7 @@ function _align_vertices(a, b)
         end
     end
     bestd < second / 4 || return nothing
-    return b[:, best]
+    return best, bestd
 end
 
 # Set velocities below round-off of the layout's coordinates to exactly zero, so that fixed

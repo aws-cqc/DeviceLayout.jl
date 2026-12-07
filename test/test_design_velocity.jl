@@ -72,6 +72,30 @@ end
     @test iszero(dskip.x0(400.0, 0.0, 0.0)) # outside the default window
 end
 
+@testitem "Design velocities of concentric loops" setup =
+    [CommonTestSetup, DesignVelocitySetup] begin
+    # The loops of a ring have the same centroid and number of vertices: the vertices tell
+    # them apart, whatever their order at p0 ± step.
+    square(s) = centered(Rectangle(s, s))
+    function ring(p)
+        cs = CoordinateSystem("ring", μm)
+        render!(
+            cs,
+            Rounded(10μm)(difference2d(square(200μm + p.r), square(100μm))),
+            SemanticMeta(:ring)
+        )
+        return cs
+    end
+    dv = SM.design_velocities(ring, (r=10.0μm,); zlimits=(-10μm, 10μm))
+    @test dv.r(105.0, 0.0, 0.0) ≈ [0.5, 0, 0] atol = 1e-9
+    @test dv.r(50.0, 0.0, 0.0) ≈ zeros(3) atol = 1e-12
+    loop(s) = [s -s -s s; s s -s -s]
+    @test SM._align_loops([loop(100.0), loop(50.0)], [loop(50.0), loop(100.001)]) ==
+          [loop(100.001), loop(50.0)]
+    # A loop with no unambiguous match.
+    @test isnothing(SM._align_loops([loop(100.0)], [loop(50.0)]))
+end
+
 @testitem "Design velocities of overlapping and touching geometry" setup =
     [CommonTestSetup, DesignVelocitySetup] begin
     # A rectangle moving diagonally across a fixed one: where their edges cross, the
