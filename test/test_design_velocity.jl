@@ -59,6 +59,14 @@ end
     @test SM.parameter_unit(du.w) == Unitful.NoUnits
     @test du.w(140.0, 10.0, 0.0) ≈ [0.5, 0, 0] atol = 1e-9
 
+    # The layout is built with parameters of one type, here from integer lengths, so that it
+    # is compiled once.
+    types = Set{DataType}()
+    counted(p) = (push!(types, typeof(p)); pad_in_cutout(p))
+    dt = SM.design_velocities(counted, (x0=20μm, w=240μm); zlimits=(-150μm, 150μm))
+    @test length(types) == 1
+    @test dt.w(140.0, 10.0, 0.0) ≈ dv.w(140.0, 10.0, 0.0) atol = 1e-9
+
     # Entities that `map_meta` skips do not constrain the field: without the cutout, the
     # field around the pad decays to the window boundary instead.
     dskip = SM.design_velocities(

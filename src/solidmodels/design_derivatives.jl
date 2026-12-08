@@ -7,26 +7,40 @@
 import Unitful: NoUnits
 import DeviceLayout: onenanometer
 
-# The prepared geometry `prepare(p0)`, the velocities of its vertices with respect to each
+# The prepared geometry at `p0`, the velocities of its vertices with respect to each
 # parameter in `names`, and the units of the parameters.
 function _boundary_velocities(prepare, p0, names, steps)
-    base = prepare(p0)
+    h = [_parameter_step(p0[k], get(steps, k, nothing), k) for k in names]
+    units = Unitful.Units[_velocity_unit(p0[k]) for k in names]
+    # The layout is built with parameters of one type, so that it is compiled once: those
+    # differentiated as floating-point numbers, and each step in the type of its parameter.
+    p = _with_float(p0, names)
+    base = prepare(p)
     isempty(base) && error("the layout has no rendered entities")
     velocities = Vector{Vector{Vector{Matrix{Float64}}}}(undef, length(names))
-    units = Vector{Unitful.Units}(undef, length(names))
     for (j, k) in enumerate(names)
-        h = _parameter_step(p0[k], get(steps, k, nothing), k)
-        units[j] = _velocity_unit(p0[k])
-        hfloat = _parameter_float(h, units[j], k)
-        plus = prepare(merge(p0, NamedTuple{(k,)}((p0[k] + h,))))
-        minus = prepare(merge(p0, NamedTuple{(k,)}((p0[k] - h,))))
-        velocities[j] = _vertex_velocities(base, plus, minus, hfloat, k)
+        plus, minus = _with(p, k, p[k] + h[j]), _with(p, k, p[k] - h[j])
+        # The step taken, once rounded to the type of the parameter.
+        hfloat = _parameter_float((plus[k] - minus[k]) / 2, units[j], k)
+        velocities[j] = _vertex_velocities(base, prepare(plus), prepare(minus), hfloat, k)
     end
     for (j, k) in enumerate(names)
         _snap_velocities!(velocities[j]) ||
             @warn "Parameter :$k does not move any rendered geometry; its design velocity is zero."
     end
     return base, velocities, units
+end
+
+# `p` with the parameters `names` as floating-point numbers.
+_with_float(p::NamedTuple{ks}, names) where {ks} =
+    NamedTuple{ks}(map(k -> k in names ? float(p[k]) : p[k], ks))
+
+# `p` with parameter `k` set to `v` in the type of `p[k]`, so that `p` keeps its type: merging
+# in a `NamedTuple` with a key known only at run time specializes for each key, at a cost that
+# grows with the number of parameters.
+function _with(p::NamedTuple{ks}, k, v) where {ks}
+    i = findfirst(==(k), ks)
+    return NamedTuple{ks}(Base.setindex(values(p), convert(typeof(p[i]), v), i))
 end
 
 # The step of a parameter, in the units of the parameter.
