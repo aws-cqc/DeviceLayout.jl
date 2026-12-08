@@ -991,8 +991,16 @@ function _round_poly(
 
     poly = points(pol)
     len = length(poly)
+    # Vertices left unrounded because they're collinear with their nearest distinct
+    # neighbors. `_rounded_corner_geometry` would find no fillet at them either.
+    through = map(eachindex(poly)) do i
+        neighbors = distinct_neighbors(poly, i)
+        isnothing(neighbors) && return false
+        h, j = neighbors
+        return collinear_corner(poly[h], poly[i], poly[j], min_angle)
+    end
     geoms = map(eachindex(poly)) do i
-        i in corner_indices || return nothing
+        (through[i] || !(i in corner_indices)) && return nothing
         p0 = poly[mod1(i - 1, len)] # handles the cyclic boundary condition
         p1 = poly[i]
         p2 = poly[mod1(i + 1, len)]
@@ -1010,13 +1018,6 @@ function _round_poly(
     # A fillet takes the same length of both its sides
     taken = map(i -> isnothing(geoms[i]) ? zero(V) : norm(poly[i] - geoms[i].start), 1:len)
     side_len = map(i -> norm(poly[mod1(i + 1, len)] - poly[i]), 1:len)
-    through = map(1:len) do i
-        isnothing(geoms[i]) || return false
-        neighbors = distinct_neighbors(poly, i)
-        isnothing(neighbors) && return false
-        h, j = neighbors
-        return collinear_corner(poly[h], poly[i], poly[j], min_angle)
-    end
     # The fit tolerance is the default rounding tolerance, not the discretization `atol`, as
     # in `round_to_curvilinearpolygon`
     (; sharp, dropped) = sharp_corners(taken, taken, side_len, through, _round_atol(T, T))
@@ -1161,6 +1162,8 @@ function _rounded_corner_geometry(
     V = float(T)
     rad = convert(V, radius)
 
+    # A repeated vertex has no direction to round
+    (iszero(norm(p1 - p0)) || iszero(norm(p2 - p1))) && return nothing
     v1 = (p1 - p0) / norm(p1 - p0)
     v2 = (p2 - p1) / norm(p2 - p1)
     α1 = atan(v1.y, v1.x)

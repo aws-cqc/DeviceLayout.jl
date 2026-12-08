@@ -830,6 +830,12 @@ end
         @test length(c.curves) == 3
         @test !(v in c.p)
     end
+    # A repeated vertex is a zero-length side, whether or not `min_side_len` would skip it
+    rep = Polygon([A, D, D, B, C])
+    for sty in (Rounded(1.0μm; min_side_len=0.0μm), RelativeRounded(0.2))
+        @test abs(signed_area(to_polygons(sty(rep)))) ≈
+              abs(signed_area(to_polygons(styled_loop(rep, sty))))
+    end
     # The same next to an arc, with the vertex before or after the arc in the list
     sty = Rounded(0.5μm; min_side_len=0.0μm)
     cut_mid =

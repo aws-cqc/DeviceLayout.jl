@@ -51,9 +51,7 @@ The format of this changelog is based on
     fit where it would take more than the whole of one of its sides, or overlap the fillet at
     the other end of a side; of two overlapping fillets, the one that would take more of the
     side is left out, or both if they would take the same. A 3 × 10 μm rectangle with
-    `Rounded(2μm)` now stays a rectangle. A fillet that runs past a collinear vertex replaces
-    it, instead of the outline running out to the vertex and back. Other polygons whose
-    fillets fit round as before.
+    `Rounded(2μm)` now stays a rectangle. Other polygons whose fillets fit round as before.
 
   - A curve-preserving Boolean of two regions that share a curve, such as a region and the
     hole it fills, could return the curve as a polyline in one of them. One region holds the
