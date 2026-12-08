@@ -1979,6 +1979,72 @@ end
         finally
             gmsh.finalize()
         end
+        # The boundary of the pillar is a 2D group: its walls, top and bottom, which bound a
+        # volume. The boundary of a built 3D group is the boundary of its volumes combined:
+        # the substrate's, its top in pieces where the metal and port cut it.
+        ops = vcat(
+            cs_ops,
+            [
+                ("pillar_surface", SolidModels.get_boundary, ("pillar_extrusion", 3)),
+                ("substrate_surface", SolidModels.get_boundary, ("substrate", 3))
+            ]
+        )
+        target = slab_target(
+            ops;
+            retained_physical_groups=[
+                retained
+                [("pillar_surface", 2), ("substrate_surface", 2)]
+            ]
+        )
+        sm = SolidModel("slabs_void_boundary"; overwrite=true)
+        try
+            render_conformal!(sm, pillar_schematic(), target)
+            surface = entitytags(sm["pillar_surface", 2])
+            @test length(surface) == 6
+            @test mass(sm, "pillar_surface", 2) ≈ 4 * 20 * 60 + 2 * 20^2 rtol = 1e-9
+            @test all(t -> volumes_bounded(t) == 1, surface)
+            # The pillar's bottom is in the metal too
+            @test length(intersect(surface, entitytags(sm["metal", 2]))) == 1
+            grouped = union(
+                entitytags(sm["exterior_boundary", 2]),
+                entitytags(sm["metal", 2]),
+                entitytags(sm["port_1", 2]),
+                surface
+            )
+            @test all(t -> t in grouped || volumes_bounded(t) == 2, surfaces())
+            @test mass(sm, "substrate_surface", 2) ≈ 2 * π * 100^2 + 2 * π * 100 * 50 rtol =
+                1e-9
+            # Each face bounds the vacuum too, except the one under the pillar
+            @test count(
+                t -> volumes_bounded(t) == 1,
+                entitytags(sm["substrate_surface", 2])
+            ) == 1
+            # The same volumes as without the boundaries
+            @test mass(sm, "vacuum", 3) ≈ V_box - V_substrate - 20^2 * 60 rtol = 1e-9
+            test_conformal()
+        finally
+            gmsh.finalize()
+        end
+        # A group's boundary has no part outside the domain
+        ops = vcat(
+            cs_ops,
+            [("pillar_surface", SolidModels.get_boundary, ("pillar_extrusion", 3))]
+        )
+        target =
+            slab_target(ops; retained_physical_groups=[retained; [("pillar_surface", 2)]])
+        sch = pillar_schematic()
+        place!(
+            sch.coordinate_system,
+            centered(Rectangle(20μm, 20μm)) + Point(400μm, 0μm),
+            :pillar
+        )
+        sm = SolidModel("slabs_void_boundary_outside"; overwrite=true)
+        try
+            render_conformal!(sm, sch, target)
+            @test mass(sm, "pillar_surface", 2) ≈ 4 * 20 * 60 + 2 * 20^2 rtol = 1e-9
+        finally
+            gmsh.finalize()
+        end
     end
 
     @testset "a 2D and a 3D group may have the same name" begin
@@ -2248,6 +2314,13 @@ end
                 "vacuum",
                 SolidModels.exclude_groups,
                 ("simulated_area_extrusion", ["substrate", "bump_extrusion"], 3)
+            ),
+            # The bump's surface, a perfect conductor, as in the `render!` flipchip target
+            (
+                "bump_surface",
+                SolidModels.get_boundary,
+                ("bump_extrusion", 3),
+                :oriented => false
             )
         ]
         target = SolidModelTarget(
@@ -2260,7 +2333,8 @@ end
                 ("vacuum", 3),
                 ("substrate", 3),
                 ("metal_L1", 2),
-                ("metal_L2", 2)
+                ("metal_L2", 2),
+                ("bump_surface", 2)
             ]
         )
         sm = SolidModel("slabs_bump"; overwrite=true)
@@ -2276,6 +2350,12 @@ end
             @test mass(sm, "substrate", 3) ≈ 2 * 200^2 * 100 rtol = 1e-9
             @test mass(sm, "vacuum", 3) ≈ 300^2 * 480 - 2 * 200^2 * 100 - π * 15^2 * 80 rtol =
                 1e-9
+            # Its walls over the arcs, and its ends on the chips, each in two pieces where
+            # the metal's edge crosses it
+            bump_surface = entitytags(sm["bump_surface", 2])
+            @test length(bump_surface) == 12
+            @test mass(sm, "bump_surface", 2) ≈ 2π * 15 * 80 + 2π * 15^2 rtol = 1e-9
+            @test all(t -> volumes_bounded(t) == 1, bump_surface)
             test_conformal()
         finally
             gmsh.finalize()
@@ -2355,6 +2435,7 @@ end
                 Dict("hole" => hole),
                 domain;
                 groups=Dict("block" => l -> !("hole" in l)),
+                boundaries=Dict("hole_surface" => l -> "hole" in l),
                 exterior_boundary="exterior"
             )
             @test mass(sm, "block", 3) ≈ (400 - 16) * 10 rtol = 1e-9
@@ -2362,6 +2443,9 @@ end
             @test !(only(entitytags(sm["pad", 2])) in exterior)
             @test mass(sm, "exterior", 2) ≈ 2 * (400 - 16) + 4 * 20 * 10 rtol = 1e-9
             @test all(t -> volumes_bounded(t) == 1, exterior)
+            # and so does the boundary of the void: its walls, not its ends
+            @test length(entitytags(sm["hole_surface", 2])) == 4
+            @test mass(sm, "hole_surface", 2) ≈ 4 * 4 * 10 rtol = 1e-9
         finally
             gmsh.finalize()
         end
@@ -2515,6 +2599,37 @@ end
         g = merge(groups(), Dict(("a", 2) => Any[centered(Rectangle(2μm, 2μm))]))
         @test only(union_geom2d!(g, "a")) isa CurvilinearRegion
         @test has(combine_groups(g, "a", 3), "a")
+        # The boundary of a 3D group is a 2D group, of the pieces of that 3D group
+        Boundary = SchematicDrivenLayout._Boundary
+        b = SolidModels.get_boundary(groups(), "a", 3; oriented=false)
+        @test b isa Boundary && has(b.group, "a") && !has(b.group, "b")
+        # A missing group has no boundary
+        missing_boundary =
+            @test_logs (:info, r"\(x, 3\) is not a group") SolidModels.get_boundary(
+                groups(),
+                "x",
+                3
+            )
+        @test isempty(missing_boundary.group)
+        # Only of a 3D group, as a whole
+        @test_throws r"boundary of 3D groups" SolidModels.get_boundary(groups(), "c")
+        @test_throws r"combined=false" SolidModels.get_boundary(
+            groups(),
+            "a",
+            3;
+            combined=false
+        )
+        @test_throws r"direction=\"Z\"" SolidModels.get_boundary(
+            groups(),
+            "a",
+            3;
+            direction="Z"
+        )
+        # and the operations on regions in a plane don't take it
+        g = merge(groups(), Dict(("s", 2) => b))
+        @test_throws r"boundary of a 3D group" union_geom2d!(g, ["c", "s"], 2)
+        @test_throws r"boundary of a 3D group" difference_geom2d!(g, "c", "s")
+        @test_throws r"boundary of a 3D group" SolidModels.extrude_z!(g, "s", 1μm)
     end
 
     @testset "precedence" begin

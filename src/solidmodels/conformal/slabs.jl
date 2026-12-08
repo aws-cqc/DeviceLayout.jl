@@ -19,11 +19,14 @@
 # approximate or make their own edges), so wherever a vertex lies on a wall in the bottom
 # or top plane, both planes get a vertex there ("vertical noding").
 #
+# A 2D group can also be the boundary of a set of pieces chosen like a 3D group's, such as a
+# void's: the faces and walls between a piece in the set and one outside it.
+#
 # The steps, and the types they pass on:
 #
 #  1. `_slab_arrangement` cuts the domain into slabs and pieces, and each plane into faces,
-#     as 2D regions: an `_Arrangement`, whose pieces are `_Labelled` with the names of their
-#     3D groups, and whose faces are `_Labelled` with a `_FaceLabel`.
+#     as 2D regions: an `_Arrangement`, whose pieces are `_Labelled` with a `_PieceLabel`,
+#     and whose faces are `_Labelled` with a `_FaceLabel`.
 #  2. `_build_slabs!` emits the faces, builds the walls and sews the volumes, and sets the
 #     physical groups.
 
@@ -130,9 +133,14 @@ struct _FaceLabel
     sheets::Vector{String}
 end
 
-# A piece of a slab, labelled with the names of the solids containing it, and once
-# `_group_pieces` has run, of the 3D groups containing it instead
-const _Piece{T} = _Labelled{T, Vector{String}}
+# A piece of a slab, labelled with the names of the 3D groups containing it and of the
+# boundaries (see `render_slabs!`) whose sets of pieces contain it. Before `_group_pieces`
+# runs, a piece is labelled with the names of the solids containing it instead.
+struct _PieceLabel
+    groups::Vector{String}
+    boundaries::Vector{String}
+end
+const _Piece{T} = _Labelled{T, _PieceLabel}
 const _Face{T} = _Labelled{T, _FaceLabel}
 
 # The model cut into slabs: the heights `z` of the planes between slabs, the pieces
@@ -302,13 +310,14 @@ function _distinct_heights(zs; atol)
 end
 
 # The slabs' heights, the pieces of each slab and the faces of each plane. A piece's label
-# is the names of the 3D `groups` containing it. Also returns the number of vertices
-# vertical noding inserted.
+# is the names of the 3D `groups` and of the `boundaries` containing it. Also returns the
+# number of vertices vertical noding inserted.
 function _slab_arrangement(
     sheets::Dict{String, _Sheet{T}},
     solids::Dict{String, Prisms{T}},
     domain::Prisms{T};
     groups,
+    boundaries,
     voids,
     atol
 ) where {T}
@@ -332,6 +341,7 @@ function _slab_arrangement(
             [name => solid_sections[name][s] for name in solid_names],
             (zs[s], zs[s + 1]);
             groups,
+            boundaries,
             voids,
             atol
         ) for s = 1:(length(zs) - 1)
@@ -371,28 +381,39 @@ function _slab_pieces(
     solids_in_slab,
     (z0, z1);
     groups,
+    boundaries,
     voids,
     atol
 ) where {T}
-    pieces = _Piece{T}[_Labelled(r, String[]) for r in domain_section]
+    pieces = _Labelled{T, Vector{String}}[_Labelled(r, String[]) for r in domain_section]
     for (name, regions) in solids_in_slab
         pieces = _refine(pieces, [name => regions], (solids, n) -> vcat(solids, n); atol)
     end
-    pieces = _group_pieces(pieces, groups, voids, (z0, z1); atol)
+    pieces = _group_pieces(pieces, groups, boundaries, voids, (z0, z1); atol)
     _node!(pieces, pieces; atol)
     return pieces
 end
 
 # The `pieces`, each labelled with the solids containing it, labelled instead with the
-# `groups` containing them. The pieces in the same groups but not the same solids are
-# merged, so that the boundary of a solid inside a group is no wall. A piece in no group is a
-# void, which must lie in one of the solids `voids`, unless `voids` is `nothing`.
-function _group_pieces(pieces::Vector{_Piece{T}}, groups, voids, (z0, z1); atol) where {T}
-    in_groups = map(pieces) do piece
+# `groups` and `boundaries` containing them. The pieces in the same groups and boundaries
+# but not the same solids are merged, so that the boundary of a solid inside a group is no
+# wall. A piece in no group is a void, which must lie in one of the solids `voids`, unless
+# `voids` is `nothing`.
+function _group_pieces(
+    pieces::Vector{_Labelled{T, Vector{String}}},
+    groups,
+    boundaries,
+    voids,
+    (z0, z1);
+    atol
+) where {T}
+    containing(sets, solids) =
+        sort!([name for (name, has_piece) in sets if has_piece(solids)])
+    labels = map(pieces) do piece
         solids = piece.label
-        group_names = sort!([name for (name, has_piece) in groups if has_piece(solids)])
+        group_names = containing(groups, solids)
         (isempty(group_names) && !isnothing(voids) && !any(in(voids), solids)) ||
-            return group_names
+            return _PieceLabel(group_names, containing(boundaries, solids))
         b = bounds(piece.region)
         where = isempty(solids) ? "in no solid" : "in $(join(solids, ", "))"
         allowed =
@@ -405,18 +426,19 @@ function _group_pieces(pieces::Vector{_Piece{T}}, groups, voids, (z0, z1); atol)
             )
         )
     end
-    members = Dict{Vector{String}, Vector{Int}}()
-    for (i, group_names) in enumerate(in_groups)
-        push!(get!(members, group_names, Int[]), i)
+    key(l::_PieceLabel) = (l.groups, l.boundaries)
+    members = Dict{Tuple{Vector{String}, Vector{String}}, Vector{Int}}()
+    for (i, l) in enumerate(labels)
+        push!(get!(members, key(l), Int[]), i)
     end
     out = _Piece{T}[]
     for (i, piece) in enumerate(pieces)
-        same = members[in_groups[i]]
+        same = members[key(labels[i])]
         if all(j -> pieces[j].label == piece.label, same)
-            push!(out, _Labelled(piece.region, in_groups[i]))
+            push!(out, _Labelled(piece.region, labels[i]))
         elseif i == first(same)
             merged = renest_holes(union2d_curved([pieces[j].region for j in same]); atol)
-            append!(out, [_Labelled(r, in_groups[i]) for r in merged])
+            append!(out, [_Labelled(r, labels[i]) for r in merged])
         end
     end
     return out
@@ -567,8 +589,8 @@ end
 
 """
     render_slabs!(sm::SolidModel, sheets, solids, domain::Prisms;
-        groups=nothing, voids=nothing, context=ConformalRenderContext(),
-        exterior_boundary=nothing)
+        groups=nothing, boundaries=Dict(), voids=nothing,
+        context=ConformalRenderContext(), exterior_boundary=nothing)
 
 Render 2D and 3D groups to `sm` as a conformal model of slabs, without 3D Booleans or a
 fragment pass.
@@ -588,6 +610,12 @@ pieces in at least one 3D group; the other pieces of `domain` are voids, left em
 `voids` is a collection of names of solids, each void must lie in one of them, or
 `render_slabs!` throws. The 3D groups may overlap, and so may the sheets in one plane.
 Sheets may extend outside `domain`.
+
+`boundaries` maps the names of more 2D groups to functions like those of `groups`. Each
+function chooses a set of pieces, and its 2D group is the boundary of that set: the faces
+and walls between a piece in the set and a piece outside it or the outside of `domain`,
+where they bound a volume. So the surface of a void, such as a perfect conductor's, can be a
+group. The pieces of a slab are merged only if they are in the same sets too.
 
 Faces sharing a boundary share its curves through `context`'s edge cache, a wall between
 two pieces of a slab is a plane or ruled surface on the curves of the faces below and above
@@ -609,6 +637,7 @@ function render_slabs!(
     solids::AbstractDict,
     domain::Prisms{T};
     groups=nothing,
+    boundaries=Dict(),
     voids=nothing,
     context::ConformalRenderContext=ConformalRenderContext(),
     exterior_boundary=nothing
@@ -628,6 +657,7 @@ function render_slabs!(
         Dict{String, Prisms{T}}(solids),
         domain;
         groups,
+        boundaries,
         voids,
         atol
     )
@@ -638,6 +668,7 @@ function render_slabs!(
         context,
         names3d=sort!(collect(keys(groups))),
         names2d=sort!(collect(keys(sheets))),
+        boundary_names=sort!(collect(keys(boundaries))),
         exterior_boundary
     )
     return (;
@@ -658,17 +689,21 @@ function _build_slabs!(
     context,
     names3d,
     names2d,
+    boundary_names,
     exterior_boundary
 ) where {T}
     (; z, pieces, faces) = arrangement
     gmsh.model.set_current(SolidModels.name(sm))
     k = kernel(sm)
     # The pieces in a 3D group are built; the others are voids
-    built = [[!isempty(piece.label) for piece in slab] for slab in pieces]
+    built = [[!isempty(piece.label.groups) for piece in slab] for slab in pieces]
     # Whether the face with label `l` in plane `i` bounds a built piece below or above it
     bounds_volume(i, l::_FaceLabel) =
         (i > 1 && l.below != 0 && built[i - 1][l.below]) ||
         (i <= length(pieces) && l.above != 0 && built[i][l.above])
+    # Whether piece `j` of slab `s` is in the set of pieces of the boundary `name`; the
+    # outside of the domain (0) is in none
+    in_set(s, j, name) = j != 0 && name in pieces[s][j].label.boundaries
 
     t_emit = time()
     nfaces0 = length(gmsh.model.getEntities(2))
@@ -702,15 +737,16 @@ function _build_slabs!(
     t_walls = time()
     volumes = [zeros(Int32, length(slab)) for slab in pieces]
     exterior = Int32[]
+    # The faces and walls of each boundary
+    boundaries = Dict(name => Int32[] for name in boundary_names)
     nwalls = 0
     retries = 0
     for s in eachindex(pieces)
         isempty(pieces[s]) && continue
         # The walls, bottom faces and top faces of each piece
         shells = [(Int32[], Int32[], Int32[]) for _ in pieces[s]]
-        nwalls += _build_walls!(
+        walls = _build_walls!(
             shells,
-            exterior,
             k,
             context,
             points_cache,
@@ -719,6 +755,13 @@ function _build_slabs!(
             faces_of_curve,
             built[s]
         )
+        nwalls += length(walls)
+        for (wall, a, b) in walls
+            (a == 0 || b == 0) && push!(exterior, wall)
+            for name in boundary_names
+                in_set(s, a, name) != in_set(s, b, name) && push!(boundaries[name], wall)
+            end
+        end
         for (i, f) in enumerate(faces[s])
             j = f.label.above
             j != 0 && built[s][j] && push!(shells[j][2], face_tags[s][i])
@@ -735,7 +778,12 @@ function _build_slabs!(
     end
     for i in eachindex(z), (tag, face) in zip(face_tags[i], faces[i])
         l = face.label
-        (l.below == 0) != (l.above == 0) && bounds_volume(i, l) && push!(exterior, tag)
+        bounds_volume(i, l) || continue
+        (l.below == 0) != (l.above == 0) && push!(exterior, tag)
+        for name in boundary_names
+            in_set(i - 1, l.below, name) != in_set(i, l.above, name) &&
+                push!(boundaries[name], tag)
+        end
     end
     nunused = _remove_unused_faces!(sm, face_tags, faces, bounds_volume)
 
@@ -750,7 +798,8 @@ function _build_slabs!(
         arrangement,
         volumes,
         face_tags,
-        exterior;
+        exterior,
+        boundaries;
         names3d,
         names2d,
         exterior_boundary
@@ -767,11 +816,10 @@ function _build_slabs!(
 end
 
 # Build the walls of slab `s` between its pieces, where at least one of the two pieces is
-# built, adding each wall to the shells of those pieces and, where it is on the boundary of
-# the domain, to `exterior`. Returns the number of walls.
+# built, adding each wall to the shells of those pieces. Returns `(wall, a, b)` for each
+# wall, with the pieces `a` and `b` on its two sides (0 outside the domain).
 function _build_walls!(
     shells,
-    exterior,
     k,
     context,
     points_cache,
@@ -802,7 +850,7 @@ function _build_walls!(
         )
         return q
     end
-    nwalls = 0
+    walls = Tuple{Int32, Int, Int}[]
     for curve in sort!(collect(keys(bottom)))
         a, b = bottom[curve]
         (isbuilt(a) || isbuilt(b)) || continue
@@ -825,13 +873,12 @@ function _build_walls!(
                 "$(z[s]) to $(z[s + 1]): $(e.msg)"
             )
         end
-        nwalls += 1
         for j in (a, b)
             isbuilt(j) && push!(shells[j][1], wall)
         end
-        (a == 0 || b == 0) && push!(exterior, wall)
+        push!(walls, (wall, a, b))
     end
-    return nwalls
+    return walls
 end
 
 # The wall over the curve `bottom` of the bottom plane, from its ends `p1` and `p2` up to the
@@ -891,16 +938,18 @@ function _remove_unused_faces!(sm, face_tags, faces, bounds_volume)
     return length(unused)
 end
 
-# The physical groups of the 3D groups' volumes, the sheets' faces and, if
-# `exterior_boundary` is a name, the faces in `exterior`, each added to a group of the same
-# name and dimension that the model already has, as `render!` adds to one. They are set after
-# one synchronization, which takes as long as the model is large, rather than one per group.
+# The physical groups of the 3D groups' volumes, the sheets' faces, the faces and walls of
+# each boundary in `boundaries` and, if `exterior_boundary` is a name, the faces in
+# `exterior`, each added to a group of the same name and dimension that the model already
+# has, as `render!` adds to one. They are set after one synchronization, which takes as long
+# as the model is large, rather than one per group.
 function _set_slab_groups!(
     sm,
     arrangement::_Arrangement,
     volumes,
     face_tags,
-    exterior;
+    exterior,
+    boundaries;
     names3d,
     names2d,
     exterior_boundary
@@ -912,12 +961,13 @@ function _set_slab_groups!(
         dim = first(first(tags))
         SolidModels.hasgroup(sm, name, dim) &&
             append!(tags, SolidModels.dimtags(sm[name, dim]))
-        return SolidModels.set_group!(sm, tags, name)
+        # A face can be in a sheet and a boundary of the same name
+        return SolidModels.set_group!(sm, unique!(tags), name)
     end
     for name in names3d
         tags = [
             (Int32(3), volumes[s][j]) for s in eachindex(pieces) for
-            (j, piece) in enumerate(pieces[s]) if name in piece.label
+            (j, piece) in enumerate(pieces[s]) if name in piece.label.groups
         ]
         add_group!(tags, name)
     end
@@ -927,6 +977,9 @@ function _set_slab_groups!(
             (tag, face) in zip(face_tags[i], faces[i]) if name in face.label.sheets
         ]
         add_group!(tags, name)
+    end
+    for name in sort!(collect(keys(boundaries)))
+        add_group!([(Int32(2), t) for t in boundaries[name]], name)
     end
     if !isnothing(exterior_boundary)
         add_group!([(Int32(2), t) for t in exterior], exterior_boundary)

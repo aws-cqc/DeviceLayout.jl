@@ -26,6 +26,9 @@ The format of this changelog is based on
       + A part of the model in no emitted 3D group is left empty, as for a perfect
         conductor, if it lies in an extrusion other than the bounding layers', such as one
         excluded from the vacuum, and is an error elsewhere.
+      + `SolidModels.get_boundary` in `prerender_ops` gives the boundary of a 3D group as a
+        2D group, as in `postrender_ops`, so the surface of a part left empty, such as the
+        bumps of a flipchip, can be given a boundary condition.
       + The `ExamplePDK` single-chip target's `prerender_ops` form its substrate and vacuum;
         see `examples/DemoQPU17/solidmodel_conformal.jl`.
 

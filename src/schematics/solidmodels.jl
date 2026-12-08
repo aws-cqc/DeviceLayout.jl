@@ -60,8 +60,9 @@ is emitted. It is authored like the `postrenderer`, with the operations
 and `combine_groups` and `SolidModels.exclude_groups`, which act on 3D groups, such as the
 technology's extrusions, by choosing the pieces into which `render_conformal!` cuts the
 model, rather than on entities in the solid model. `SolidModels.extrude_z!` extrudes a 2D
-group, such as one the operations form, to a 3D group. `render!` doesn't use the
-`prerenderer`.
+group, such as one the operations form, to a 3D group, and `SolidModels.get_boundary` gives
+the boundary of a 3D group, such as the surface of the bumps, as a 2D group. `render!`
+doesn't use the `prerenderer`.
 
 !!! warning "Experimental API"
 
@@ -636,6 +637,18 @@ _support(x::String) = [x]
 _support(g::_Group3D) = _support(g.included)
 _support(xs::AbstractVector) = unique!(reduce(vcat, _support.(xs); init=String[]))
 
+# A 2D group that is the boundary of the 3D group `group`, as the prerender operation
+# `get_boundary` returns it. It is a set of faces and walls of the model rather than regions
+# in a plane, so the slab construction forms it, and 2D operations don't act on it.
+struct _Boundary
+    group::_Group3D
+end
+_boundary_operand_error(name) = ArgumentError(
+    "render_conformal!: the 2D group $name is the boundary of a 3D group, made of faces in " *
+    "several planes, and the prerender operations on 2D groups and `extrude_z!` act on " *
+    "regions in one plane; retain it as a group of its own"
+)
+
 _names(x) = x isa AbstractVector ? string.(x) : [string(x)]
 # The names among `x` that have no group of dimension `d`
 _missing_groups(groups, x, d) = filter(n -> !haskey(groups, (n, d)), _names(x))
@@ -647,7 +660,9 @@ _not_groups(names, d) =
 function _geom2d(groups, names)
     geom = []
     for n in _names(names)
-        append!(geom, get(groups, (n, 2), []))
+        g = get(groups, (n, 2), [])
+        g isa _Boundary && throw(_boundary_operand_error(n))
+        append!(geom, g)
     end
     return geom
 end
@@ -795,6 +810,50 @@ function SolidModels.exclude_groups(
     return _Group3D(_groups3d(groups, group), _groups3d(groups, excluded))
 end
 
+# `SolidModels.get_boundary` as a prerender operation: the 2D group of the boundary of the
+# 3D group `group`, the faces and walls between its pieces and the rest of the model or the
+# outside of the domain, where they bound a volume. So the surface of a group that is left
+# empty, such as the bumps, can be a group, as `get_boundary` gives it in `postrender_ops`.
+# The boundary is of the group's pieces combined, and has no orientation, since it is a
+# physical group, so `oriented` has no effect.
+function SolidModels.get_boundary(
+    groups::AbstractDict,
+    group::Union{String, Symbol},
+    d=2;
+    combined=true,
+    oriented=true,
+    recursive=false,
+    direction="all",
+    position="all"
+)
+    d == 3 || throw(
+        ArgumentError(
+            "get_boundary: as a prerender operation, it gives the boundary of 3D groups, " *
+            "got dimension $d"
+        )
+    )
+    unsupported = [
+        string(k, "=", repr(v)) for (k, v, default) in (
+            (:combined, combined, true),
+            (:recursive, recursive, false),
+            (:direction, direction, "all"),
+            (:position, position, "all")
+        ) if v != default
+    ]
+    isempty(unsupported) || throw(
+        ArgumentError(
+            "get_boundary(groups, $group, $d): as a prerender operation, it gives the " *
+            "boundary of the whole group as a group of faces, so of its keyword arguments " *
+            "it takes only `oriented`, got $(join(unsupported, ", "))"
+        )
+    )
+    if !haskey(groups, (string(group), 3))
+        @info "get_boundary(groups, $group, $d): $(_not_groups([string(group)], 3)), " *
+              "thus has no boundary."
+    end
+    return _Boundary(_Group3D(_groups3d(groups, group), []))
+end
+
 # A 2D group to extrude, as the prerender operation `extrude_z!` returns it: the geometry of
 # the 2D group `name`, which `_run_prerender_ops!` extrudes by `dz` from each plane the group
 # lies in
@@ -837,7 +896,9 @@ function SolidModels.extrude_z!(
     )
     haskey(groups, (string(name), 2)) ||
         @info "extrude_z!(groups, $name, $dz, $d): $(_not_groups([string(name)], 2))."
-    return _Extrusion(string(name), collect(Any, get(groups, (string(name), 2), [])), dz)
+    geometry = get(groups, (string(name), 2), [])
+    geometry isa _Boundary && throw(_boundary_operand_error(name))
+    return _Extrusion(string(name), collect(Any, geometry), dz)
 end
 
 # Honor `remove_object` / `remove_tool` on the 2D groups, after the op has read its inputs
@@ -848,14 +909,15 @@ function _consume!(groups, object, tool; remove_object=false, remove_tool=false)
 end
 
 # Run `ops` over `groups`, storing each op's result at its destination: a 3D group at
-# `(dest, 3)`, and any other result at `(dest, 2)`. An `_Extrusion` is extruded from each plane
-# of its 2D group to the `Prisms` `extruded[dest]`, and its 3D group is the expression
-# naming them; if it extrudes anything, its `(group, dz)` goes in `extrusions`, for the mesh
-# sizes. `op_outputs` collects the keys of the groups the ops produced. `zs_by_group`
-# holds the heights of each 2D group's elements, and `by_plane` the primitives of the
-# elements at each height; a 2D destination gets the heights of its inputs,
-# which must agree, since each 2D group is rendered in one plane. Each op is reported to
-# `reporter`, as `render!` reports its postrender ops.
+# `(dest, 3)`, and any other result, including the `_Boundary` of a 3D group, at `(dest, 2)`.
+# An `_Extrusion` is extruded from each plane of its 2D group to the `Prisms`
+# `extruded[dest]`, and its 3D group is the expression naming them; if it extrudes
+# anything, its `(group, dz)` goes in `extrusions`, for the mesh sizes. `op_outputs`
+# collects the keys of the groups the ops produced. `zs_by_group` holds the heights of each
+# 2D group's elements, and `by_plane` the primitives of the elements at each height; a 2D
+# destination of regions gets the heights of its inputs, which must agree, since each 2D
+# group is rendered in one plane. Each op is reported to `reporter`, as `render!` reports
+# its postrender ops.
 function _run_prerender_ops!(
     groups::AbstractDict{Tuple{String, Int}},
     ops;
@@ -888,9 +950,9 @@ function _run_prerender_ops!(
             SolidModels._seconds_since(t_op),
             nothing
         )
-        if dim == 3
-            groups[(dest, 3)] = geom
-            push!(op_outputs, (dest, 3))
+        if dim == 3 || geom isa _Boundary
+            groups[(dest, dim)] = geom
+            push!(op_outputs, (dest, dim))
             continue
         end
         inputs = filter(a -> !(a isa Integer), collect(args[1:min(2, length(args))]))
@@ -961,13 +1023,15 @@ fragment pass.
 !!! warning "Experimental API"
 
     This method, the target's `prerender_ops` and the operations [`union_geom2d!`](@ref),
-    [`difference_geom2d!`](@ref), `combine_groups`, and `SolidModels.exclude_groups` and
-    `SolidModels.extrude_z!` on groups are experimental and may change in minor versions,
-    for example as they are harmonized with the experimental solid-model pipeline. Current
-    limitations:
+    [`difference_geom2d!`](@ref), `combine_groups`, and `SolidModels.exclude_groups`,
+    `SolidModels.extrude_z!` and `SolidModels.get_boundary` on groups are experimental and
+    may change in minor versions, for example as they are harmonized with the experimental
+    solid-model pipeline. Current limitations:
 
-      - Each emitted 2D group, and the inputs of each prerender operation that forms a 2D
-        group, lie in one plane, so groups at several heights throw.
+      - Each emitted 2D group of regions, and the inputs of each prerender operation that
+        forms one, lie in one plane, so groups at several heights throw. The boundary of a
+        3D group lies in several planes, so it is a group of its own, which the operations
+        on 2D groups don't take.
       - Extrusions are not meshed in layers, so `extrude_z!` as a prerender operation takes
         none of the keyword arguments it takes in `postrender_ops`.
       - `postrender_ops`, `post_fragment_ops` and bridges are not run. The volumes are formed
@@ -1004,6 +1068,12 @@ emitted. The operations and the groups they act on:
     pieces in any of its groups, and [`SolidModels.exclude_groups`](@ref) removes the pieces
     in other groups, as it removes entities after the fragment pass of `render!`. So
     [`SolidModels.apply_precedence`](@ref) gives prerender operations too.
+  - `SolidModels.get_boundary` as a prerender operation,
+    `("bump_surface", SolidModels.get_boundary, ("bump_extrusion", 3))`, gives the boundary
+    of a 3D group as a 2D group: the faces and walls between the group's pieces and the
+    other pieces or the outside of the domain, where they bound a volume, as
+    `get_boundary` gives the boundary of the group's entities combined in `postrender_ops`.
+    Of its keyword arguments it takes `oriented`, which has no effect on a group.
 
 The groups emitted are the target's `retained_physical_groups`, or all groups if
 `retained_physical_groups` is empty. Each 2D group no operation formed is unioned, so the
@@ -1017,20 +1087,21 @@ The model is formed from the emitted groups as follows:
   - The domain is the union of the extrusions of the target's `bounding_layers`, or of the
     extrusions that the emitted 3D groups are made of if there are none. It is cut into
     slabs at the heights of the 2D groups and wherever the domain or an extrusion that an
-    emitted 3D group refers to starts, ends or changes cross-section, and each slab into
-    pieces by the cross-sections of those extrusions.
+    emitted 3D group or boundary refers to starts, ends or changes cross-section, and each
+    slab into pieces by the cross-sections of those extrusions.
   - Each emitted 3D group consists of the volumes of the pieces its operations choose. The
     3D groups may overlap, and a 3D group may have the name of a 2D group, as physical
     groups of different dimensions may in `render!`.
   - A piece in no emitted 3D group is left empty, as for a perfect conductor, if it lies in
     an extrusion that an emitted 3D group refers to, other than those of the bounding
     layers, such as an extrusion excluded from the vacuum. Its boundary with the volumes is
-    in no group unless a 2D group covers it. Any other piece, such as one of a vacuum that
+    in a group only where a 2D group covers it or the boundary of a 3D group, such as the
+    surface of the bumps, includes it. Any other piece, such as one of a vacuum that
     no operation forms, is an error, unless no 3D group is emitted.
-  - Each emitted 2D group is in the plane at its layer's height, and the 2D groups in one
-    plane may overlap. With `bounding_layers`, the 2D groups are clipped to the domain, as
-    `render!` restricts the model to the rendered volume, so a group outside it is not
-    emitted. Without them, a 2D group may extend outside the domain.
+  - Each emitted 2D group of regions is in the plane at its layer's height, and the 2D
+    groups in one plane may overlap. With `bounding_layers`, the 2D groups are clipped to
+    the domain, as `render!` restricts the model to the rendered volume, so a group outside
+    it is not emitted. Without them, a 2D group may extend outside the domain.
   - With `bounding_layers`, the faces on the boundary of the domain form
     `"exterior_boundary"` and the domain forms `"rendered_volume"`, as in `render!`, if they
     are emitted.
@@ -1159,10 +1230,16 @@ function _render_conformal!(sm, sch, target; context, kwargs...)
     emit_all = isempty(target.retained_physical_groups)
     retained = Set((string(name), dim) for (name, dim) in target.retained_physical_groups)
     isretained(name, dim) = emit_all || (name, dim) in retained
-    # The emitted 2D groups, each with the height of its plane
+    # The emitted 2D groups, each with the height of its plane, and the emitted boundaries of
+    # 3D groups
     sheets = Dict{String, Tuple{T, Vector{CurvilinearRegion{T}}}}()
+    boundaries = Dict{String, _Group3D}()
     for ((name, dim), geom) in by_group
         (dim == 2 && isretained(name, 2)) || continue
+        if geom isa _Boundary
+            boundaries[name] = geom.group
+            continue
+        end
         zs = get(zs_by_group, name, T[])
         length(zs) > 1 && throw(
             ArgumentError(
@@ -1184,6 +1261,7 @@ function _render_conformal!(sm, sch, target; context, kwargs...)
         sm,
         sheets,
         solids,
+        boundaries,
         extruded,
         target,
         T;
@@ -1254,16 +1332,17 @@ function _extrude_planes(planes::Dict{T, Vector{Any}}, dz) where {T}
     return isempty(prisms) ? nothing : union_prisms(prisms)
 end
 
-# Build the model of the 2D groups `sheets` and the 3D groups `solids`, whose expressions
-# refer to the extrusions `extruded`, with `render_slabs!`. With bounding layers, the
-# domain is the union of their extrusions and the sheets are clipped to it; without them,
-# it is the union of the extrusions the 3D groups lie in. Only the pieces in an emitted 3D
-# group are built, so without 3D groups, only the sheets are. The steps of `render_slabs!`
-# are reported to `reporter`.
+# Build the model of the 2D groups `sheets`, the 3D groups `solids` and the boundaries of the
+# 3D groups `boundaries`, whose expressions refer to the extrusions `extruded`, with
+# `render_slabs!`. With bounding layers, the domain is the union of their extrusions and the
+# sheets are clipped to it; without them, it is the union of the extrusions the 3D groups
+# lie in. Only the pieces in an emitted 3D group are built, so without 3D groups, only the
+# sheets are. The steps of `render_slabs!` are reported to `reporter`.
 function _render_slabs!(
     sm,
     sheets::Dict{String, Tuple{T, Vector{CurvilinearRegion{T}}}},
     solids::Dict{String, _Group3D},
+    boundaries::Dict{String, _Group3D},
     extruded::Dict{String, Prisms{T}},
     target,
     ::Type{T};
@@ -1298,11 +1377,13 @@ function _render_slabs!(
         bounded && (regions = clip_to_section(regions, domain, z; atol=merge_atol))
         isempty(regions) || (planes[name] = (z, regions))
     end
-    # The pieces are cut by the extrusions the 3D groups refer to, and by those of the
-    # bounding layers, so that each piece is in an extrusion an error can name. A group's
-    # pieces are those in the extrusions its expression chooses, and a piece in no group is
-    # a void if it is in an extrusion other than those of the bounding layers.
-    cut_by = unique!([bounding; _extrusions(collect(values(solids)))])
+    # The pieces are cut by the extrusions the 3D groups and their boundaries refer to, and by
+    # those of the bounding layers, so that each piece is in an extrusion an error can name.
+    # A group's pieces are those in the extrusions its expression chooses, and a piece in no
+    # group is a void if it is in an extrusion that a 3D group refers to, other than those of
+    # the bounding layers.
+    cut_by3d = unique!([bounding; _extrusions(collect(values(solids)))])
+    cut_by = unique!([cut_by3d; _extrusions(collect(values(boundaries)))])
     groups = Dict{String, Any}(n => (l -> _contains(g, l)) for (n, g) in solids)
     bounded && isretained("rendered_volume", 3) && (groups["rendered_volume"] = _ -> true)
     SolidModels.gmsh.model.set_current(SolidModels.name(sm))
@@ -1314,8 +1395,8 @@ function _render_slabs!(
     exterior = bounded && isretained("exterior_boundary", 2) ? "exterior_boundary" : nothing
     SolidModels._note(
         reporter,
-        "render_conformal!: building $(length(planes)) 2D and $(length(groups)) 3D groups " *
-        "with render_slabs!"
+        "render_conformal!: building $(length(planes) + length(boundaries)) 2D and " *
+        "$(length(groups)) 3D groups with render_slabs!"
     )
     stats = render_slabs!(
         sm,
@@ -1323,8 +1404,9 @@ function _render_slabs!(
         Dict(n => extruded[n] for n in cut_by),
         domain;
         groups,
+        boundaries=Dict{String, Any}(n => (l -> _contains(g, l)) for (n, g) in boundaries),
         # Without 3D groups, every piece is left empty
-        voids=isempty(groups) ? nothing : setdiff(cut_by, bounding),
+        voids=isempty(groups) ? nothing : setdiff(cut_by3d, bounding),
         context,
         exterior_boundary=exterior
     )
