@@ -356,6 +356,8 @@ _same_side(win, p, q) = any(
 
 # Harmonic interpolation of the arrangement's velocities on the refined triangulation: the
 # velocities at points on constrained edges and the window boundary, P1 harmonic elsewhere.
+# Returns the triangulation, its system, and the given values of each parameter (2 × n, zero
+# at the free vertices), whose fields are solved for when first evaluated.
 function _harmonic_fields(tri, arr::_Arrangement, np)
     DT = DelaunayTriangulation
     n = DT.num_points(tri)
@@ -391,9 +393,9 @@ function _harmonic_fields(tri, arr::_Arrangement, np)
     used = falses(n)
     used[vec(triangles)] .= true
     dirichlet .|= .!used
-    _solve_harmonic!(values, dirichlet, pts, triangles)
+    system = _plane_system(dirichlet, pts, triangles)
     mesh = _plane_mesh(arr.window, pts, triangles)
-    return mesh, [values[(2k - 1):(2k), :] for k = 1:np]
+    return mesh, system, [values[(2k - 1):(2k), :] for k = 1:np]
 end
 
 function _interpolate_on_segments!(values, dirichlet, pts, onsegment, arr)
@@ -415,7 +417,17 @@ function _interpolate_on_segments!(values, dirichlet, pts, onsegment, arr)
     end
 end
 
-function _solve_harmonic!(values, dirichlet, pts, triangles)
+# The P1 Laplacian of a plane's triangulation, shared by the fields of every parameter on the
+# plane: the free vertices, those without given values, its rows there, and the block
+# between them.
+struct _PlaneSystem
+    free::Vector{Int}
+    Af::SparseArrays.SparseMatrixCSC{Float64, Int}
+    Aff::SparseArrays.SparseMatrixCSC{Float64, Int}
+    lock::ReentrantLock
+end
+
+function _plane_system(dirichlet, pts, triangles)
     n = size(pts, 2)
     I, J, K = Int[], Int[], Float64[]
     for t in axes(triangles, 2)
@@ -434,14 +446,30 @@ function _solve_harmonic!(values, dirichlet, pts, triangles)
     end
     A = SparseArrays.sparse(I, J, K, n, n)
     free = findall(.!dirichlet)
-    isempty(free) && return values
-    fixed = findall(dirichlet)
-    Aff = A[free, free]
-    rhs = -(A[free, fixed] * permutedims(values[:, fixed]))
+    Af = A[free, :]
+    return _PlaneSystem(free, Af, Af[:, free], ReentrantLock())
+end
+
+# The field of the given values `given` (2 × n, zero at the free vertices): harmonic at the
+# free vertices, `given` elsewhere.
+function _harmonic_values(sys::_PlaneSystem, given)
+    values = copy(given)
+    isempty(sys.free) && return values
+    rhs = -(sys.Af * permutedims(given))
     for c in axes(rhs, 2)
-        values[c, free] .= _conjugate_gradient(Aff, rhs[:, c])
+        values[c, sys.free] .= _conjugate_gradient(sys.Aff, rhs[:, c])
     end
     return values
+end
+
+# The adjoint of the harmonic interpolation: the weights w on the vertices such that h ⋅ v =
+# w ⋅ given for the field v of any given values, w = h - A[:, free] A_ff⁻¹ h_f, one solve.
+function _harmonic_adjoint(sys::_PlaneSystem, h::AbstractVector)
+    w = collect(h)
+    isempty(sys.free) && return w
+    μ = _conjugate_gradient(sys.Aff, w[sys.free])
+    w .-= transpose(sys.Af) * μ
+    return w
 end
 
 # Jacobi-preconditioned conjugate gradients for the symmetric positive definite P1

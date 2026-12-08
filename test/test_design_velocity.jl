@@ -114,17 +114,28 @@ end
     for thickness in (m -> 0μm, m -> layer(m) == :pad ? 50μm : 0μm)
         dv = SM.design_velocities(pad_in_cutout, PAD_P0; thickness, zlimits=(-150μm, 150μm))
         d = SM.design_gradient(dv, X, G)
+        # The adjoint of the harmonic interpolation solves for none of the fields.
+        @test all(isnothing(pf.values[]) for v in dv for pf in v.planes)
         @test keys(d) == keys(dv)
+        # The adjoint and the fields differ by the solves' tolerance, relative to the terms
+        # of the sum.
         for k in keys(dv), q = 1:2
-            @test d[k][q] ≈ sum(G[:, :, q] .* dv[k](X)) rtol = 1e-12
+            terms = G[:, :, q] .* dv[k](X)
+            @test d[k][q] ≈ sum(terms) atol = 1e-12 * sum(abs, terms)
         end
     end
     # One velocity and one quantity, at positions with units.
     dv = SM.design_velocities(pad_in_cutout, PAD_P0; zlimits=(-150μm, 150μm))
-    @test SM.design_gradient(dv.w, X .* μm, G[:, :, 1]) ≈ sum(G[:, :, 1] .* dv.w(X)) rtol =
-        1e-12
+    terms = G[:, :, 1] .* dv.w(X)
+    @test SM.design_gradient(dv.w, X .* μm, G[:, :, 1]) ≈ sum(terms) atol =
+        1e-12 * sum(abs, terms)
     @test_throws ArgumentError SM.design_gradient(dv, X[1:2, :], G)
     @test_throws ArgumentError SM.design_gradient(dv, X, G[:, 1:10, :])
+    # A displacement is one solve on each plane, of the sum of the fields' given values.
+    dd = SM.design_velocities(pad_in_cutout, PAD_P0; zlimits=(-150μm, 150μm))
+    D = SM.design_displacement(dd, (x0=1μm, w=2μm))(X)
+    @test all(isnothing(pf.values[]) for v in dd for pf in v.planes)
+    @test D ≈ dd.x0(X) .+ 2 .* dd.w(X) rtol = 1e-12
 end
 
 @testitem "Design velocities of overlapping and touching geometry" setup =

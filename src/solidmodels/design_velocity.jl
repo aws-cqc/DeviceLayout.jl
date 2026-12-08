@@ -15,12 +15,33 @@ import Unitful
 import DeviceLayout: Rectangle, lowerleft, upperright
 
 # The in-plane field of one parameter on one plane, and its profile in z: 1 for z in `slab`
-# (the plane), linear to 0 at `support` (the planes next to it), 0 beyond.
+# (the plane), linear to 0 at `support` (the planes next to it), 0 beyond. The field is the
+# harmonic interpolation of its given values, which it is solved for when first evaluated.
 struct _PlaneField
     mesh::_PlaneMesh
+    system::_PlaneSystem
     slab::NTuple{2, Float64}
     support::NTuple{2, Float64}
-    values::Matrix{Float64} # 2 × n nodal values
+    given::Matrix{Float64} # 2 × n, zero at the free vertices
+    values::Base.RefValue{Union{Nothing, Matrix{Float64}}} # 2 × n, once solved for
+end
+_PlaneField(mesh, system, slab, support, given) = _PlaneField(
+    mesh,
+    system,
+    slab,
+    support,
+    given,
+    Ref{Union{Nothing, Matrix{Float64}}}(nothing)
+)
+
+# The values of a field at the vertices of its triangulation, solved for on first use.
+function _values!(pf::_PlaneField)
+    v = pf.values[]
+    isnothing(v) || return v
+    return lock(pf.system.lock) do
+        isnothing(pf.values[]) && (pf.values[] = _harmonic_values(pf.system, pf.given))
+        return pf.values[]::Matrix{Float64}
+    end
 end
 
 """
@@ -116,10 +137,11 @@ function _evaluate_point(planes, x::Float64, y::Float64, z::Float64)
         iszero(ψ) && continue
         t, λ = _locate(pf.mesh, x, y)
         iszero(t) && continue
+        values = _values!(pf)
         tri = view(pf.mesh.triangles, :, t)
         for k = 1:3
-            vx += ψ * λ[k] * pf.values[1, tri[k]]
-            vy += ψ * λ[k] * pf.values[2, tri[k]]
+            vx += ψ * λ[k] * values[1, tri[k]]
+            vy += ψ * λ[k] * values[2, tri[k]]
         end
     end
     return SVector(vx, vy, 0.0)
@@ -144,7 +166,8 @@ Each `δp[k]` has the units of the parameter, or none for a unitless parameter. 
 [`SolidModels.DesignDisplacement`](@ref).
 """
 function design_displacement(velocities, δp::NamedTuple)
-    # Fields on the same triangulation (from one `design_velocities` call) are summed.
+    # Fields on the same triangulation (from one `design_velocities` call) are summed by
+    # their given values, so that the displacement is one harmonic solve per component.
     combined = IdDict{_PlaneMesh, _PlaneField}()
     order = _PlaneMesh[]
     for (k, δ) in pairs(δp)
@@ -157,11 +180,16 @@ function design_displacement(velocities, δp::NamedTuple)
                 old = combined[pf.mesh]
                 (old.slab == pf.slab && old.support == pf.support) ||
                     error("design velocities on the same plane have different profiles")
-                combined[pf.mesh] =
-                    _PlaneField(pf.mesh, pf.slab, pf.support, old.values .+ w .* pf.values)
+                combined[pf.mesh] = _PlaneField(
+                    pf.mesh,
+                    pf.system,
+                    pf.slab,
+                    pf.support,
+                    old.given .+ w .* pf.given
+                )
             else
                 combined[pf.mesh] =
-                    _PlaneField(pf.mesh, pf.slab, pf.support, w .* pf.values)
+                    _PlaneField(pf.mesh, pf.system, pf.slab, pf.support, w .* pf.given)
                 push!(order, pf.mesh)
             end
         end
@@ -185,9 +213,11 @@ the gradient, in units of ``J`` per `STP_UNIT`, or a `3 × N × K` array of the 
 `DesignVelocity`: the derivatives in units of ``J`` per
 [`SolidModels.parameter_unit`](@ref), or vectors of `K` of them.
 
-Each node is located once on the triangulation of each plane, so that the cost grows with
-the number of nodes plus the number of parameters times the size of the triangulations,
-rather than with their product as for `sum(G .* dv(X))` for each parameter `dv`.
+Each node is located once on the triangulation of each plane, and the adjoint of the
+harmonic interpolation carries the gradient to the vertices where the fields are given, one
+solve for each quantity and component on each plane. The fields are not solved for, so that
+the cost grows with the number of nodes and of quantities, and hardly with that of
+parameters, rather than with their product as for `sum(G .* dv(X))` for each parameter `dv`.
 """
 function design_gradient(velocities::NamedTuple, X::AbstractMatrix, G::AbstractArray)
     return NamedTuple{keys(velocities)}(_design_gradient(values(velocities), X, G))
@@ -201,7 +231,8 @@ function _design_gradient(dvs, X, G)
         throw(ArgumentError("expected a 3 × N or 3 × N × K gradient at the 3 × N points"))
     K = size(G, 3)
     # The gradient accumulated on the vertices of each triangulation, for each profile: at
-    # vertex i, the in-plane part of Σₖ ψ(zₖ) λᵢ(xₖ) gₖ.
+    # vertex i, the in-plane part of Σₖ ψ(zₖ) λᵢ(xₖ) gₖ. The adjoint of the harmonic
+    # interpolation then carries it to the vertices with given values.
     H = IdDict{_PlaneMesh, Dict{NTuple{4, Float64}, Array{Float64, 3}}}()
     for dv in dvs, pf in dv.planes
         profiles = get!(Dict{NTuple{4, Float64}, Array{Float64, 3}}, H, pf.mesh)
@@ -221,14 +252,17 @@ function _design_gradient(dvs, X, G)
                 end
             end
         end
+        for q = 1:K, c = 1:2
+            h[c, :, q] .= _harmonic_adjoint(pf.system, view(h, c, :, q))
+        end
         profiles[key] = h
     end
     return map(dvs) do dv
         d = zeros(K)
         for pf in dv.planes
-            h = H[pf.mesh][(pf.slab..., pf.support...)]
-            for q = 1:K, i in axes(pf.values, 2)
-                d[q] += pf.values[1, i] * h[1, i, q] + pf.values[2, i] * h[2, i, q]
+            w = H[pf.mesh][(pf.slab..., pf.support...)]
+            for q = 1:K, i in axes(pf.given, 2)
+                d[q] += pf.given[1, i] * w[1, i, q] + pf.given[2, i] * w[2, i, q]
             end
         end
         return ndims(G) == 2 ? d[1] : d
@@ -360,10 +394,11 @@ function _design_velocities(
     for (k, z) in enumerate(levels)
         any(i -> moves[i] && _present(base[i], z), eachindex(base)) || continue
         support = _level_support(levels, k, zlo, zhi)
-        mesh, values = _plane_velocity(base, velocities, z, win, triangle_size, min_angle)
+        mesh, system, given =
+            _plane_velocity(base, velocities, z, win, triangle_size, min_angle)
         for j in eachindex(names)
-            any(!iszero, values[j]) || continue
-            push!(fields[j], _PlaneField(mesh, (z, z), support, values[j]))
+            any(!iszero, given[j]) || continue
+            push!(fields[j], _PlaneField(mesh, system, (z, z), support, given[j]))
         end
     end
     return NamedTuple{names}(

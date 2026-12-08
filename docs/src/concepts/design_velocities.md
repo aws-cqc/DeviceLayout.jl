@@ -90,7 +90,8 @@ The construction has three steps:
     the fragmentation of the solid model: edges are split where they cross or touch, and
     each crossing moves with the derivative of the crossing point. A constrained
     triangulation of the window interpolates the edge velocities harmonically. The field
-    is zero on fixed edges and on the window boundary.
+    is zero on fixed edges and on the window boundary. A field is solved for when it is
+    first evaluated.
  3. **Profile in z.** The fields of the planes are interpolated linearly in z between them:
     each decreases linearly to 0 at the planes above and below it, for example the top of
     the other chip, the bottom of the substrate or the top of the simulation box, and
@@ -175,8 +176,11 @@ as the transpose of evaluating the velocities at the nodes:
 dJ = SolidModels.design_gradient(dv, X, G) # (gap = ..., width = ...)
 ```
 
-Each node is located once on the triangulation of each plane, so the cost grows with the
-number of nodes plus the number of parameters, rather than with their product. Palace writes
+Each node is located once on the triangulation of each plane, and the adjoint of the
+harmonic interpolation carries the gradient to the vertices where the fields are given: one
+solve for each quantity and component on each plane. The fields of the parameters are not
+solved for. A displacement, as `morph_mesh` takes, is one solve too, so a driver that only
+takes gradients and displacements never pays for a field per parameter. Palace writes
 such gradients with `"Gradient"` in its `"Sensitivity"` configuration. Its documentation
 gives the terms that the gradients leave out, from the geometry of its lumped ports and
 current sources.

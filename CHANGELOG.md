@@ -38,8 +38,10 @@ The format of this changelog is based on
     `"Velocities"` of Palace's `"Sensitivity"` configuration.
   - `SolidModels.design_gradient` gives the derivatives with respect to the design
     parameters from the gradient of a quantity at the nodes of a mesh, the output of solvers
-    such as Palace with `"Gradient"`, as the transpose of evaluating the design velocities
-    there, at a cost that grows with the number of nodes plus that of parameters.
+    such as Palace with `"Gradient"`. It is the transpose of evaluating the design velocities
+    there, by the adjoint of their harmonic interpolation, without solving for the fields of
+    the parameters. Fields are solved for when first evaluated, and a displacement, as
+    `morph_mesh` takes, is one solve.
 
 ### Changed
 
