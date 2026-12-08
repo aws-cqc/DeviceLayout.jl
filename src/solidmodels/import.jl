@@ -79,9 +79,9 @@ dimensions.
 
 Every physical group listed in `sm` must still exist in gmsh, or `import_solid!` throws an
 error naming the missing groups. Gmsh deletes a group when an entity in it is moved or removed
-outside the `SolidModel`, for example by a raw `gmsh.model.occ.translate` or `rotate`, or by
-`translate!` with `copy=false`; re-register such groups with `sm[name] = dimtags`, or remove
-them with `remove_group!(sm, name, dim; remove_entities=false)`, before importing.
+outside the `SolidModel`, for example by a raw `gmsh.model.occ.translate` or `rotate`;
+re-register such groups with `sm[name] = dimtags`, or remove them with
+`remove_group!(sm, name, dim; remove_entities=false)`, before importing.
 
 Once imported, make it conformal with existing geometry, e.g. with
 `fragment_near!(sm, groupname)` (see [`fragment_near!`](@ref)) or
@@ -354,7 +354,7 @@ function _check_groups_current(sm::SolidModel)
         "$(repr(name(sm))) no longer exist in gmsh. Gmsh deletes a group when an entity in " *
         "it is moved or removed without re-registering the group, for example by a raw " *
         "`gmsh.model.occ` transform (`translate`, `rotate`, `mirror`, `dilate`, " *
-        "`affineTransform`) or `remove`, or by `translate!` with `copy=false`. " *
+        "`affineTransform`) or `remove`. " *
         "Importing now would drop these groups and could give their names to the file's " *
         "groups. Before importing, re-register each group with `sm[name] = dimtags` (look " *
         "the entities up again, since moving an entity renumbers its boundary), or drop it " *

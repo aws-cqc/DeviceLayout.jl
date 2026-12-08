@@ -289,19 +289,75 @@ fragment_near!(::SolidModel, object_groups; kwargs...) =
 Translate the entities in physical group `group` by `(dx, dy, dz)`.
 
 If `copy=true`, then a copy of the entities in `group` are translated instead.
+If `copy=false`, the entities themselves move, and every physical group that holds them or
+entities on their boundaries is updated to the moved entities, whose boundaries get new tags.
 
 Return the resulting entities as a vector of `(dimension, entity_tag)` `Tuple`s.
 """
 function translate!(group, dx, dy, dz; copy=true)
     dt = dimtags(group)
     k = kernel(group)
+    sm = group.model
+    shift = ustrip.(STP_UNIT, (dx, dy, dz))
     if copy
         dt = k.copy(dt)
-        _synchronize!(group.model)
+        _synchronize!(sm)
+        k.translate(dt, shift...)
+        _synchronize!(sm)
+        return dt
     end
-    k.translate(dt, ustrip.(STP_UNIT, (dx, dy, dz))...)
-    _synchronize!(group.model)
+    # Moving entities in place: gmsh takes a moved entity out of every physical group and
+    # renumbers its boundary, so the groups holding the entities or anything on their
+    # boundaries are recorded first and re-registered on the moved entities afterwards.
+    gmsh.model.set_current(name(sm))
+    before = _boundary_closure(dt)
+    held = _groups_holding(sm, before)
+    boxes = Dict(m => gmsh.model.getBoundingBox(m...) for (_, _, ms) in held for m in ms)
+    k.translate(dt, shift...)
+    _synchronize!(sm)
+    _follow_moved!(sm, held, before, _boundary_closure(dt), boxes, shift)
     return dt
+end
+
+# The physical groups of `sm` with a member among `entities`, as `(name, dim, members)`.
+function _groups_holding(sm::SolidModel, entities)
+    held = Set{Tuple{Int32, Int32}}(entities)
+    groups = Tuple{String, Int, Vector{Tuple{Int32, Int32}}}[]
+    for d = 0:3, (nm, pg) in dimgroupdict(sm, d)
+        members = dimtags(pg)
+        any(in(held), members) && push!(groups, (nm, d, members))
+    end
+    return groups
+end
+
+# Whether gmsh still has the physical group that `sm` lists as `(nm, d)`.
+_group_is_live(sm::SolidModel, nm, d) =
+    (d, dimgroupdict(sm, d)[nm].grouptag) in gmsh.model.getPhysicalGroups(d)
+
+# Re-register `groups` (from `_groups_holding`, taken before a translation by `shift`) on the
+# moved entities. `before` and `after` are the boundary closures of the moved entities before
+# and after the move. A translation keeps the topology, so the two walks visit the same
+# entities in the same order and pair them by position; each moved group member is checked
+# to have the bounding box of its partner, shifted (`boxes` holds the members' boxes before).
+function _follow_moved!(sm::SolidModel, groups, before, after, boxes, shift)
+    length(before) == length(after) && all(b[1] == a[1] for (b, a) in zip(before, after)) ||
+        error("translate!: the moved entities' boundaries changed, cannot update groups")
+    moved = Dict(zip(before, after))
+    for (nm, d, members) in groups
+        for m in members
+            haskey(moved, m) || continue
+            was, is = boxes[m], gmsh.model.getBoundingBox(moved[m]...)
+            # Loose enough for OCC's box padding, relative to the box's position.
+            all(
+                isapprox(is[i], was[i] + shift[mod1(i, 3)]; atol=1e-5, rtol=1e-9) for
+                i = 1:6
+            ) || error("translate!: could not follow $m of group $(repr(nm)) (dim $d)")
+        end
+        # A group whose members all moved is gone from gmsh; `_set_group!` would otherwise
+        # try to remove its old tag.
+        _group_is_live(sm, nm, d) || delete!(dimgroupdict(sm, d), nm)
+        _set_group!(sm, [get(moved, m, m) for m in members], nm)
+    end
 end
 function translate!(sm::SolidModel, groupname, dx, dy, dz, groupdim=2; copy=true)
     if !hasgroup(sm, groupname, groupdim)
@@ -1178,7 +1234,8 @@ Remove entities in `group` from the model, unless they are boundaries of higher-
 
 If `recursive` is true, remove all entities on their boundaries, down to dimension zero (points).
 
-Also removes the record of the (now-empty) physical group.
+Also removes the record of the (now-empty) physical group, and of any other physical group
+left empty because its entities were removed with it.
 
 If `remove_entities` is false, only removes the record of the group from the model.
 """
@@ -1204,11 +1261,26 @@ remove_group!(sm::SolidModel, group, dim; kwargs...) =
     reduce(vcat, remove_group!.(sm, group, dim; kwargs...); init=Tuple{Int32, Int32}[])
 
 function remove_group!(group::PhysicalGroup; recursive=true, remove_entities=true)
+    sm = group.model
+    others = Tuple{String, Int, Vector{Tuple{Int32, Int32}}}[]
     if remove_entities
-        kernel(group).remove(dimtags(group), recursive)
+        gmsh.model.set_current(name(sm))
+        dts = dimtags(group)
+        # Other groups holding an entity that may be removed along with this group's.
+        others = _groups_holding(sm, recursive ? _boundary_closure(dts) : dts)
+        kernel(group).remove(dts, recursive)
     end
     gmsh.model.removePhysicalGroups([group.dim, group.grouptag])
-    delete!(dimgroupdict(group.model, group.dim), group.name)
+    delete!(dimgroupdict(sm, group.dim), group.name)
+    # Gmsh drops a group once its last entity is removed. Drop the record of any group that
+    # this emptied, so that `sm` lists only groups that exist.
+    filter!(((nm, d, _),) -> haskey(dimgroupdict(sm, d), nm), others)
+    if !isempty(others)
+        _synchronize!(sm)
+        for (nm, d, _) in others
+            _group_is_live(sm, nm, d) || delete!(dimgroupdict(sm, d), nm)
+        end
+    end
     return Tuple{Int32, Int32}[]
 end
 

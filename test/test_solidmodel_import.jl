@@ -1390,9 +1390,9 @@ end
         @test com(sm["b2", 2])[1] ≈ 2.25
     end
 
-    @testset "BREP imports and translate!(copy=false) are checked too" begin
+    @testset "BREP imports are checked too" begin
         sm, b1, b2 = boxes("stale_brep")
-        translate!(sm, "sol", 0μm, 0μm, 10μm, 3; copy=false)
+        occ.translate([(3, b2)], 0, 0, 10)
         err = caught(() -> import_solid!(sm, brep; groupname="sq"))
         @test err isa ErrorException
         @test occursin("\"sol\" (dim 3)", sprint(showerror, err))
@@ -1400,6 +1400,34 @@ end
         remove_group!(sm, "sol", 3; remove_entities=false)
         import_solid!(sm, brep; groupname="sq")
         @test !hasgroup(sm, "sol", 3)
+        @test length(dimtags(sm["sq", 2])) == 2
+    end
+
+    @testset "translate!(copy=false) and remove_group! leave no stale groups" begin
+        sm, b1, b2 = boxes("stale_inplace")
+        # Groups that hold the moved box together with another, and faces of both.
+        sm["both"] = [(3, b1), (3, b2)]
+        sm["tops"] = [topface(b1, 1); topface(b2, 1)]
+        @test translate!(sm, "vac", 0μm, 0μm, 10μm, 3; copy=false) == [(3, b1)]
+        @test groups(sm) ==
+              Set([("top", 2), ("vac", 3), ("sol", 3), ("both", 3), ("tops", 2)])
+        @test com(sm["vac", 3])[3] ≈ 10.5
+        @test com(sm["top", 2])[3] ≈ 11         # followed its face to a new tag
+        @test Set(dimtags(sm["both", 3])) == Set([(3, b1), (3, b2)])
+        @test sort([occ.getCenterOfMass(dt...)[3] for dt in dimtags(sm["tops", 2])]) ≈ [1, 11]
+        @test only(dimtags(sm["top", 2])) in [
+            (2, abs(t)) for (_, t) in gmsh.model.getBoundary([(3, b1)], false, false, false)
+        ]
+        import_solid!(sm, xao; groupname=nothing)
+
+        # Removing the box removes its faces: "top" is emptied and its record goes with it,
+        # while "tops" and "both" keep their members on the other box.
+        remove_group!(sm, "vac", 3)
+        @test groups(sm) ==
+              Set([("sol", 3), ("both", 3), ("tops", 2), ("b1", 2), ("b2", 2)])
+        @test dimtags(sm["both", 3]) == [(3, b2)]
+        @test length(dimtags(sm["tops", 2])) == 1
+        import_solid!(sm, brep; groupname="sq")
         @test length(dimtags(sm["sq", 2])) == 2
     end
 

@@ -48,12 +48,15 @@ The format of this changelog is based on
     gmsh no longer has, instead of importing into a model whose groups are out of date
     ([#391](https://github.com/aws-cqc/DeviceLayout.jl/issues/391)). Gmsh deletes a group
     when an entity in it is moved or removed outside the `SolidModel`, for example by a raw
-    `gmsh.model.occ.translate` or `rotate`, or by `translate!` with `copy=false`. Importing
-    then silently dropped those groups, and a `.xao` import could give a stale group's name to
+    `gmsh.model.occ.translate` or `rotate`. Importing then silently dropped those groups, and a `.xao` import could give a stale group's name to
     one of the file's groups. Re-register or remove such groups before importing.
 
 ### Fixed
 
+  - `SolidModels.translate!` with `copy=false` keeps the physical groups of the entities it
+    moves, including groups on their boundaries, and `SolidModels.remove_group!` also drops
+    the record of any other group whose entities it removed. Both used to leave the
+    `SolidModel` listing groups that gmsh no longer had.
   - A curve-preserving Boolean of two regions that share a curve, such as a region and the
     hole it fills, could return the curve as a polyline in one of them. One region holds the
     curve and the other its `reverse`, and the two were discretized at different points: a
