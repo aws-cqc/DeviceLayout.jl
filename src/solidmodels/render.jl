@@ -1638,21 +1638,24 @@ function _render_orchestrator!(
 
     # Remove all physical groups except those on the retained list.
     if !isempty(retained_physical_groups)
-        for d ∈ 0:3
-            retain_groups = getindex.(filter(x -> x[2] == d, retained_physical_groups), 1)
-            all_groups = keys(dimgroupdict(sm, d))
-            setdiff(all_groups, retain_groups)
-            for k ∈ setdiff(all_groups, retain_groups)
-                remove_group!(sm[k, d], remove_entities=false)
-            end
-        end
-
-        # Reindex the physical groups to improve human readability
-        reindex_physical_groups!(sm)
+        _retain_groups!(sm, retained_physical_groups)
     end
 
     _step(reporter, :render, "render!: done", _seconds_since(t_render), nothing)
     return _synchronize!(sm)
+end
+
+# Remove every physical group not in `retained_physical_groups`, a vector of
+# `(name, dimension)` tuples, keeping their entities, and reindex the rest for readability
+function _retain_groups!(sm::SolidModel, retained_physical_groups)
+    for d ∈ 0:3
+        retain_groups = getindex.(filter(x -> x[2] == d, retained_physical_groups), 1)
+        all_groups = keys(dimgroupdict(sm, d))
+        for k ∈ setdiff(all_groups, retain_groups)
+            remove_group!(sm[k, d], remove_entities=false)
+        end
+    end
+    return reindex_physical_groups!(sm)
 end
 
 """

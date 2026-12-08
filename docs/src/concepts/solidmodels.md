@@ -113,7 +113,7 @@ render_conformal!(sm, schematic, target)
     The schematic-level method, the target's `prerender_ops` and their operations are experimental and may change in minor versions, for example as they are harmonized with the [experimental solid-model pipeline](solidmodels_experimental.md). Current limitations:
 
       - Each emitted 2D group of regions and the inputs of each 2D prerender operation lie in one plane, at their layer's height. The boundary of a 3D group lies in several planes, so it is a group of its own, which the 2D operations don't take.
-      - `postrender_ops`, `post_fragment_ops` and bridges are not run.
+      - `postrender_ops` and bridges are not run.
       - 1D elements such as wave ports are skipped.
       - `SolidModelComponent` parts are not imported.
       - A curve that a prerender operation cuts, or that an overlapping element of its group crosses, comes out in pieces, each ending where it was cut. A piece that [`recover_curves`](@ref) can't recover, such as one with fewer than two surviving discretization points, comes out as a polyline, where `render!` keeps it a curve. Where two groups share a cut, such as a ground formed by a difference and the union of the shapes it was cut by, each can place the cut vertex differently, up to about one discretization chord apart (see [`recover_curves`](@ref)), which leaves a short edge between them.
@@ -151,6 +151,7 @@ Which parts of the model are emitted:
   - With `bounding_layers`, the 2D groups are clipped to the domain, as `render!` restricts the model to the rendered volume, so a 2D group outside the domain is not emitted. Without them, a 2D group may extend outside the domain, as faces that bound no volume.
   - The 3D groups may overlap, and so may the 2D groups in one plane. A 2D and a 3D group may have the same name, as physical groups of different dimensions may in `render!`.
   - With `bounding_layers`, the faces on the boundary of the domain form `"exterior_boundary"` and the domain forms `"rendered_volume"` if they are emitted, as in `render!`.
+  - The model is conformal as built, so `post_fragment_ops` run on it as `render!` runs them after its fragment pass. Use them to make the retained groups disjoint before meshing, with [`SolidModels.exclude_groups`](@ref) or [`SolidModels.apply_precedence`](@ref) on 2D groups, such as the surface of the bumps and the metal it touches. The 2D groups they read are emitted too. Then the groups not retained are removed, and retained groups that still share entities are reported with a warning, as in `render!`.
 
 Mesh sizes are sampled from all the original elements, as `render!` does without `skip_unused_layers`, repeated along the extrusions of the technology and of `extrude_z!` as `render!` does, and the mesh-size callback is installed.
 

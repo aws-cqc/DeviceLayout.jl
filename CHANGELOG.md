@@ -29,6 +29,10 @@ The format of this changelog is based on
       + `SolidModels.get_boundary` in `prerender_ops` gives the boundary of a 3D group as a
         2D group, as in `postrender_ops`, so the surface of a part left empty, such as the
         bumps of a flipchip, can be given a boundary condition.
+      + `post_fragment_ops` run on the built model, as `render!` runs them after its
+        fragment pass, so `SolidModels.exclude_groups` and `SolidModels.apply_precedence`
+        can make 2D groups such as the bumps' surface and the metal disjoint. Retained groups
+        that overlap are reported with a warning, as in `render!`.
       + The `ExamplePDK` single-chip target's `prerender_ops` form its substrate and vacuum;
         see `examples/DemoQPU17/solidmodel_conformal.jl`.
 

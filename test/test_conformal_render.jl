@@ -1038,7 +1038,7 @@ end
     end
 
     @testset "render_conformal! emits overlapping 2D groups" begin
-        # Their overlap is one face in both groups
+        # Their overlap is one face in both groups, which is reported as `render!` reports it
         cs = CoordinateSystem("test")
         place!(cs, centered(Rectangle(10μm, 10μm)), :a)
         place!(cs, centered(Rectangle(10μm, 10μm)) + Point(5μm, 0μm), :b)
@@ -1046,7 +1046,11 @@ end
         sm = SolidModel("conformal_overlap"; overwrite=true)
         SolidModels.set_gmsh_option("General.Verbosity", 0)
         try
-            render_conformal!(sm, schematic_of(cs), target)
+            @test_logs (:warn, r"\"a\" and \"b\" of dimension 2 overlap") render_conformal!(
+                sm,
+                schematic_of(cs),
+                target
+            )
             @test length(gmsh.model.getEntities(2)) == 3
             @test occ_area(sm, "a") ≈ 100 && occ_area(sm, "b") ≈ 100
             @test length(intersect(entitytags(sm["a", 2]), entitytags(sm["b", 2]))) == 1
@@ -1081,22 +1085,34 @@ end
         end
     end
 
-    @testset "render_conformal! doesn't run post_fragment_ops" begin
-        # Neither the target's nor those given as a keyword
+    @testset "render_conformal! runs post_fragment_ops" begin
+        # The target's and those given as a keyword, on the model as built, which is
+        # conformal as after the fragment pass of `render!`. A 2D group they read is emitted
+        # for them and removed after them if it isn't retained.
         cs = CoordinateSystem("test")
         place!(cs, centered(Rectangle(10μm, 10μm)), :a)
-        place!(cs, centered(Rectangle(10μm, 10μm)) + Point(30μm, 0μm), :b)
-        ops = [("extra", SolidModels.union_geom!, ("a", "b"))]
+        place!(cs, centered(Rectangle(10μm, 10μm)) + Point(5μm, 0μm), :b)
+        ops = [("a", SolidModels.exclude_groups, ("a", ["b"], 2))]
         for (target, kw) in (
-            (SolidModelTarget(tech; post_fragment_ops=ops), (;)),
-            (SolidModelTarget(tech), (; post_fragment_ops=ops))
+            (
+                SolidModelTarget(
+                    tech;
+                    retained_physical_groups=[("a", 2)],
+                    post_fragment_ops=ops
+                ),
+                (;)
+            ),
+            (
+                SolidModelTarget(tech; retained_physical_groups=[("a", 2)]),
+                (; post_fragment_ops=ops)
+            )
         )
             sm = SolidModel("conformal_post_fragment"; overwrite=true)
             SolidModels.set_gmsh_option("General.Verbosity", 0)
             try
-                render_conformal!(sm, schematic_of(cs), target; kw...)
-                @test hasgroup(sm, "a", 2) && hasgroup(sm, "b", 2)
-                @test !hasgroup(sm, "extra", 2)
+                @test_logs render_conformal!(sm, schematic_of(cs), target; kw...)
+                @test occ_area(sm, "a") ≈ 50
+                @test !hasgroup(sm, "b", 2)
             finally
                 gmsh.finalize()
             end
@@ -1879,7 +1895,12 @@ end
         sm = SolidModel("slabs_path_extrusion"; overwrite=true)
         SolidModels.set_gmsh_option("General.Verbosity", 0)
         try
-            render_conformal!(sm, schematic_of(cs), target)
+            # The schematic is made inside `@test_logs`, since its logger forwards to the
+            # logger current when it is made
+            @test_logs (
+                :warn,
+                r"\"trace_extrusion\" and \"trace_up\" of dimension 3 overlap"
+            ) render_conformal!(sm, schematic_of(cs), target)
             @test mass(sm, "trace_extrusion", 3) ≈ 100 * 10 * 2 rtol = 1e-9
             @test mass(sm, "trace_up", 3) ≈ 100 * 10 * 1 rtol = 1e-9
         finally
@@ -1998,7 +2019,14 @@ end
         )
         sm = SolidModel("slabs_void_boundary"; overwrite=true)
         try
-            render_conformal!(sm, pillar_schematic(), target)
+            # The boundaries overlap the metal, the port and each other, as `render!` reports
+            @test_logs (:warn, r"\"metal\" and \"pillar_surface\"") (
+                :warn,
+                r"\"metal\" and \"substrate_surface\""
+            ) (:warn, r"\"pillar_surface\" and \"substrate_surface\"") (
+                :warn,
+                r"\"port_1\" and \"substrate_surface\""
+            ) render_conformal!(sm, pillar_schematic(), target)
             surface = entitytags(sm["pillar_surface", 2])
             @test length(surface) == 6
             @test mass(sm, "pillar_surface", 2) ≈ 4 * 20 * 60 + 2 * 20^2 rtol = 1e-9
@@ -2032,15 +2060,22 @@ end
         )
         target =
             slab_target(ops; retained_physical_groups=[retained; [("pillar_surface", 2)]])
-        sch = pillar_schematic()
-        place!(
-            sch.coordinate_system,
-            centered(Rectangle(20μm, 20μm)) + Point(400μm, 0μm),
-            :pillar
-        )
+        function two_pillars()
+            sch = pillar_schematic()
+            place!(
+                sch.coordinate_system,
+                centered(Rectangle(20μm, 20μm)) + Point(400μm, 0μm),
+                :pillar
+            )
+            return sch
+        end
         sm = SolidModel("slabs_void_boundary_outside"; overwrite=true)
         try
-            render_conformal!(sm, sch, target)
+            @test_logs (:warn, r"\"metal\" and \"pillar_surface\"") render_conformal!(
+                sm,
+                two_pillars(),
+                target
+            )
             @test mass(sm, "pillar_surface", 2) ≈ 4 * 20 * 60 + 2 * 20^2 rtol = 1e-9
         finally
             gmsh.finalize()
@@ -2078,16 +2113,24 @@ end
             prerender_ops=ops,
             retained_physical_groups=[retained; [("pad", 2), ("pad", 3)]]
         )
-        sch = slab_schematic()
-        place!(
-            sch.coordinate_system,
-            centered(Rectangle(10μm, 10μm)) + Point(0μm, 40μm),
-            :pad
-        )
+        function pad_schematic()
+            sch = slab_schematic()
+            place!(
+                sch.coordinate_system,
+                centered(Rectangle(10μm, 10μm)) + Point(0μm, 40μm),
+                :pad
+            )
+            return sch
+        end
         sm = SolidModel("slabs_same_name"; overwrite=true)
         SolidModels.set_gmsh_option("General.Verbosity", 0)
         try
-            render_conformal!(sm, sch, target)
+            # The pad's face is on the metal
+            @test_logs (:warn, r"\"metal\" and \"pad\" of dimension 2 overlap") render_conformal!(
+                sm,
+                pad_schematic(),
+                target
+            )
             @test mass(sm, "pad", 2) ≈ 100 rtol = 1e-9
             @test mass(sm, "pad", 3) ≈ 100 * 5 rtol = 1e-9
             @test mass(sm, "vacuum", 3) ≈ V_box - V_substrate - 500 rtol = 1e-9
@@ -2323,24 +2366,31 @@ end
                 :oriented => false
             )
         ]
-        target = SolidModelTarget(
+        metal = [("metal_L1", 2), ("metal_L2", 2)]
+        bump_target(; retained=metal, kwargs...) = SolidModelTarget(
             flipchip;
             bounding_layers=[:simulated_area],
             substrate_layers=[:chip_area],
             levelwise_layers=[:chip_area, :metal],
             prerender_ops=ops,
             retained_physical_groups=[
-                ("vacuum", 3),
-                ("substrate", 3),
-                ("metal_L1", 2),
-                ("metal_L2", 2),
+                ("vacuum", 3)
+                ("substrate", 3)
+                retained
                 ("bump_surface", 2)
-            ]
+            ],
+            kwargs...
         )
         sm = SolidModel("slabs_bump"; overwrite=true)
         SolidModels.set_gmsh_option("General.Verbosity", 0)
         try
-            render_conformal!(sm, schematic_of(cs), target)
+            # The bump's ends on the metal are in the metal too, as `render!` reports. The
+            # schematic is made inside `@test_logs`, since its logger forwards to the logger
+            # current when it is made.
+            @test_logs (:warn, r"\"bump_surface\" and \"metal_L1\" of dimension 2 overlap") (
+                :warn,
+                r"\"bump_surface\" and \"metal_L2\" of dimension 2 overlap"
+            ) render_conformal!(sm, schematic_of(cs), bump_target())
             @test all(surfaces()) do t
                 return gmsh.model.getType(2, t) == "Plane" || any(
                     ((_, c),) -> gmsh.model.getType(1, abs(c)) == "Circle",
@@ -2357,6 +2407,47 @@ end
             @test mass(sm, "bump_surface", 2) ≈ 2π * 15 * 80 + 2π * 15^2 rtol = 1e-9
             @test all(t -> volumes_bounded(t) == 1, bump_surface)
             test_conformal()
+        finally
+            gmsh.finalize()
+        end
+        # `post_fragment_ops` make them disjoint, as after the fragment pass of `render!`
+        precedence = SolidModels.apply_precedence([metal; ("bump_surface", 2)])
+        sm = SolidModel("slabs_bump_precedence"; overwrite=true)
+        try
+            @test_logs render_conformal!(
+                sm,
+                schematic_of(cs),
+                bump_target(; post_fragment_ops=precedence)
+            )
+            bump_surface = entitytags(sm["bump_surface", 2])
+            @test length(bump_surface) == 10
+            @test isdisjoint(bump_surface, entitytags(sm["metal_L1", 2]))
+            @test isdisjoint(bump_surface, entitytags(sm["metal_L2", 2]))
+            # The bump keeps its walls and the parts of its ends beyond the metal's edges,
+            # 3 and 7 μm from its center, and the metal keeps the rest
+            segment(d) = 15^2 * acos(d / 15) - d * sqrt(15^2 - d^2)
+            @test mass(sm, "bump_surface", 2) ≈ 2π * 15 * 80 + segment(3) + segment(7) rtol =
+                1e-9
+            @test mass(sm, "metal_L1", 2) ≈ 156^2 rtol = 1e-9
+            @test mass(sm, "metal_L2", 2) ≈ 164^2 rtol = 1e-9
+        finally
+            gmsh.finalize()
+        end
+        # The 2D groups they read are rendered for them, then removed if not retained
+        exclusion = [(
+            "bump_surface",
+            SolidModels.exclude_groups,
+            ("bump_surface", ["metal_L1", "metal_L2"], 2)
+        )]
+        sm = SolidModel("slabs_bump_exclusion"; overwrite=true)
+        try
+            render_conformal!(
+                sm,
+                schematic_of(cs),
+                bump_target(; retained=[], post_fragment_ops=exclusion)
+            )
+            @test length(entitytags(sm["bump_surface", 2])) == 10
+            @test !hasgroup(sm, "metal_L1", 2) && !hasgroup(sm, "metal_L2", 2)
         finally
             gmsh.finalize()
         end

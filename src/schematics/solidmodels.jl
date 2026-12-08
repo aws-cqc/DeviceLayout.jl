@@ -646,7 +646,8 @@ end
 _boundary_operand_error(name) = ArgumentError(
     "render_conformal!: the 2D group $name is the boundary of a 3D group, made of faces in " *
     "several planes, and the prerender operations on 2D groups and `extrude_z!` act on " *
-    "regions in one plane; retain it as a group of its own"
+    "regions in one plane; retain it as a group of its own, and remove the faces it " *
+    "shares with other groups with `SolidModels.exclude_groups` in `post_fragment_ops`"
 )
 
 _names(x) = x isa AbstractVector ? string.(x) : [string(x)]
@@ -796,7 +797,8 @@ function SolidModels.exclude_groups(
     d == 3 || throw(
         ArgumentError(
             "exclude_groups: as a prerender operation, it acts on 3D groups, got " *
-            "dimension $d; for 2D groups, use difference_geom2d!"
+            "dimension $d; for 2D groups, use difference_geom2d!, or exclude_groups in " *
+            "`post_fragment_ops`"
         )
     )
     if !haskey(groups, (string(group), 3))
@@ -1034,8 +1036,8 @@ fragment pass.
         on 2D groups don't take.
       - Extrusions are not meshed in layers, so `extrude_z!` as a prerender operation takes
         none of the keyword arguments it takes in `postrender_ops`.
-      - `postrender_ops`, `post_fragment_ops` and bridges are not run. The volumes are formed
-        by prerender operations on the technology's extrusions.
+      - `postrender_ops` and bridges are not run. The volumes are formed by prerender
+        operations on the technology's extrusions.
       - 1D elements such as wave ports are skipped.
       - `SolidModelComponent` parts are not imported; a warning says so.
       - A curve that a prerender operation cuts, or that an overlapping element of its group
@@ -1076,11 +1078,12 @@ emitted. The operations and the groups they act on:
     Of its keyword arguments it takes `oriented`, which has no effect on a group.
 
 The groups emitted are the target's `retained_physical_groups`, or all groups if
-`retained_physical_groups` is empty. Each 2D group no operation formed is unioned, so the
-rendering options `skip_unused_layers` and `auto_union` have no effect. Mesh-size control
-points are sampled from all the elements, as `render!` does without `skip_unused_layers`,
-repeated along the extrusions of the technology and of `extrude_z!` as `render!` does, and
-the mesh-size callback is installed.
+`retained_physical_groups` is empty, and the 2D groups that the `post_fragment_ops` read.
+Each 2D group no operation formed is unioned, so the rendering options `skip_unused_layers`
+and `auto_union` have no effect. Mesh-size control points are sampled from all the
+elements, as `render!` does without `skip_unused_layers`, repeated along the extrusions of
+the technology and of `extrude_z!` as `render!` does, and the mesh-size callback is
+installed.
 
 The model is formed from the emitted groups as follows:
 
@@ -1105,6 +1108,13 @@ The model is formed from the emitted groups as follows:
   - With `bounding_layers`, the faces on the boundary of the domain form
     `"exterior_boundary"` and the domain forms `"rendered_volume"`, as in `render!`, if they
     are emitted.
+
+The model is conformal as built, so the `post_fragment_ops`, given in the target's
+`rendering_options` or as a keyword, run on it as `render!` runs them after its fragment
+pass. Use them to make the retained groups disjoint before meshing, with
+`SolidModels.exclude_groups` or `SolidModels.apply_precedence` on 2D groups, such as the
+surface of the bumps and the metal it touches. Then the groups not retained are removed, and
+retained groups that still share entities are reported with a warning, as in `render!`.
 
 `context` is the edge cache for the faces, and its `vertex_merge_atol` is also the tolerance
 for noding shared boundaries ([`split_t_junctions!`](@ref)) and for splitting self-touching
@@ -1229,13 +1239,24 @@ function _render_conformal!(sm, sch, target; context, kwargs...)
     )
     emit_all = isempty(target.retained_physical_groups)
     retained = Set((string(name), dim) for (name, dim) in target.retained_physical_groups)
-    isretained(name, dim) = emit_all || (name, dim) in retained
+    # As in `render!`, but after the construction, which is conformal without a fragment pass.
+    # `SolidModelComponent` parts are not imported, so their operations are left out.
+    post_fragment_ops = vcat(
+        get(target.rendering_options, :post_fragment_ops, []),
+        get(kwargs, :post_fragment_ops, [])
+    )
+    # The 2D groups the post-fragment operations read are emitted too, and removed after them
+    # unless they are retained. A 3D group is not, since emitting it would build its pieces,
+    # and a piece in no emitted 3D group is left empty.
+    read_by_ops = SolidModels._used_group_names(post_fragment_ops, [])
+    isemitted(name, dim) =
+        emit_all || (name, dim) in retained || (dim == 2 && name in read_by_ops)
     # The emitted 2D groups, each with the height of its plane, and the emitted boundaries of
     # 3D groups
     sheets = Dict{String, Tuple{T, Vector{CurvilinearRegion{T}}}}()
     boundaries = Dict{String, _Group3D}()
     for ((name, dim), geom) in by_group
-        (dim == 2 && isretained(name, 2)) || continue
+        (dim == 2 && isemitted(name, 2)) || continue
         if geom isa _Boundary
             boundaries[name] = geom.group
             continue
@@ -1255,7 +1276,7 @@ function _render_conformal!(sm, sch, target; context, kwargs...)
     end
     solids = Dict{String, _Group3D}(
         name => geom for ((name, dim), geom) in by_group if
-        dim == 3 && !isempty(geom) && isretained(name, 3)
+        dim == 3 && !isempty(geom) && isemitted(name, 3)
     )
     _render_slabs!(
         sm,
@@ -1267,10 +1288,29 @@ function _render_conformal!(sm, sch, target; context, kwargs...)
         T;
         context,
         ropts,
-        isretained,
+        isemitted,
         reporter
     )
-    emit_all || SolidModels.reindex_physical_groups!(sm)
+    if !isempty(post_fragment_ops)
+        SolidModels._note(
+            reporter,
+            "render_conformal!: running $(length(post_fragment_ops)) post-fragment operations"
+        )
+        SolidModels._postrender!(sm, post_fragment_ops; reporter, phase=:post_fragment)
+        SolidModels._synchronize!(sm)
+    end
+    if !emit_all
+        SolidModels._retain_groups!(sm, collect(retained))
+        # As `render!` reports them. Without a retained list, groups such as the extrusions
+        # that others are formed from overlap by construction.
+        for (name1, name2, dim) in SolidModels.shared_entity_overlaps(sm)
+            @warn "render_conformal!: retained physical groups \"$name1\" and \"$name2\" " *
+                  "of dimension $dim overlap, so the mesh elements they share will belong " *
+                  "to both. If one should contain the other, retain only one of them; " *
+                  "otherwise exclude one from the other with `SolidModels.exclude_groups` " *
+                  "in the target's `post_fragment_ops`."
+        end
+    end
     # The options first, so that they don't replace the target's heights
     SolidModels.populate_size_fields_unchecked!(
         mapped,
@@ -1348,7 +1388,7 @@ function _render_slabs!(
     ::Type{T};
     context,
     ropts,
-    isretained,
+    isemitted,
     reporter
 ) where {T}
     bounding = filter(
@@ -1385,14 +1425,14 @@ function _render_slabs!(
     cut_by3d = unique!([bounding; _extrusions(collect(values(solids)))])
     cut_by = unique!([cut_by3d; _extrusions(collect(values(boundaries)))])
     groups = Dict{String, Any}(n => (l -> _contains(g, l)) for (n, g) in solids)
-    bounded && isretained("rendered_volume", 3) && (groups["rendered_volume"] = _ -> true)
+    bounded && isemitted("rendered_volume", 3) && (groups["rendered_volume"] = _ -> true)
     SolidModels.gmsh.model.set_current(SolidModels.name(sm))
     SolidModels._set_meshing_options!(
         get(ropts, :gmsh_options, Dict{String, Any}()),
         get(ropts, :meshing_parameters, nothing),
         :render_conformal!
     )
-    exterior = bounded && isretained("exterior_boundary", 2) ? "exterior_boundary" : nothing
+    exterior = bounded && isemitted("exterior_boundary", 2) ? "exterior_boundary" : nothing
     SolidModels._note(
         reporter,
         "render_conformal!: building $(length(planes) + length(boundaries)) 2D and " *
