@@ -13,6 +13,28 @@ The format of this changelog is based on
     every placement. Physical groups from a `.xao` file are assigned to each copy, under one
     shared name or per-copy names. `SolidModelComponent` instances that share a file and
     `scale` are imported this way automatically.
+  - `render_conformal!(sm, sch, target::SolidModelTarget)` renders the target's 3D groups,
+    conformal by construction: volumes share their faces, without a fragment pass. Like the
+    rest of the schematic-level `render_conformal!`, this is experimental.
+
+      + Each group the technology gives a thickness is a 3D group `"<group>_extrusion"` for
+        the target's `prerender_ops`.
+      + `combine_groups`, a new operation, and `SolidModels.exclude_groups` form 3D groups
+        in `prerender_ops`, so `SolidModels.apply_precedence` works there too.
+        `SolidModels.extrude_z!` in `prerender_ops` extrudes any 2D group, such as the metal
+        that the operations form, to a 3D group.
+      + A part of the model in no emitted 3D group is left empty, as for a perfect
+        conductor, if it lies in an extrusion other than the bounding layers', such as one
+        excluded from the vacuum, and is an error elsewhere.
+      + `SolidModels.get_boundary` in `prerender_ops` gives the boundary of a 3D group as a
+        2D group, as in `postrender_ops`, so the surface of a part left empty, such as the
+        bumps of a flipchip, can be given a boundary condition.
+      + `post_fragment_ops` run on the built model, as `render!` runs them after its
+        fragment pass, so `SolidModels.exclude_groups` and `SolidModels.apply_precedence`
+        can make 2D groups such as the bumps' surface and the metal disjoint. Retained groups
+        that overlap are reported with a warning, as in `render!`.
+      + The `ExamplePDK` single-chip target's `prerender_ops` form its substrate and vacuum;
+        see `examples/DemoQPU17/solidmodel_conformal.jl`.
 
 ### Changed
 
@@ -43,6 +65,19 @@ The format of this changelog is based on
     through Clipper.jl 0.8, instead of 2.0.1. The DemoQPU17 example renders identically.
     Some rare Clipper2 edge-case bugs (see 1.24.0) are fixed or much rarer, and again
     most clipping operations are faster.
+
+  - `render_conformal!(sm, sch, target)` builds a model with only 2D groups the same way as
+    one with 3D groups. Its 2D groups in one plane may now overlap, and with
+    `bounding_layers` they are clipped to the rendered volume, as in `render!`, so a 2D
+    group outside it is no longer emitted, and bounding layers with nothing to extrude are
+    an error.
+  - Prerender operations receive the groups as a `Dict` keyed by `(name, dimension)`, as a
+    `SolidModel` keys its physical groups, so a 2D and a 3D group may have the same name.
+
+### Deprecated
+
+  - `cell` is deprecated in favor of `structure`. Use `structure(ref)` to get the structure
+    that a reference points to.
 
 ### Fixed
 
@@ -77,11 +112,10 @@ The format of this changelog is based on
     BSpline on the same end vertices, however far apart they were, so a face bounded by both
     could have zero area. They now merge only if their midpoints are within
     `vertex_merge_atol`.
-
-### Deprecated
-
-  - `cell` is deprecated in favor of `structure`. Use `structure(ref)` to get the structure
-    that a reference points to.
+  - `render_conformal!(sm, sch, target)` renders a trace that turns more tightly than half
+    its width, such as a `BSpline` with a sharp hairpin, instead of failing with "Could not
+    create wire": the holes without points that curve recovery leaves in its union are
+    dropped.
 
 ## 1.24.0 (2026-12-01)
 

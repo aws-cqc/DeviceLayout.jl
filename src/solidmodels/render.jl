@@ -1162,9 +1162,14 @@ function populate_size_fields!(
     )
 end
 
-# For functions that do their own check separately (`render_conformal!`)
+# For functions that do their own check separately (`render_conformal!`). The control points
+# of each group `name` are also repeated along its extrusion by `dz`, for each `(name, dz)` of
+# `extrusions`, as `render!` repeats them for its `extrude_z!` operations; `group_of` maps an
+# element's metadata to its group's name.
 function populate_size_fields_unchecked!(
-    cs::AbstractCoordinateSystem;
+    cs::AbstractCoordinateSystem,
+    extrusions=();
+    group_of=nothing,
     primitives_of,
     zmap,
     curvature_sizing=true,
@@ -1173,17 +1178,25 @@ function populate_size_fields_unchecked!(
     flat = flatten(cs)
     clear_mesh_control_points!()
     mesh_seen = Set{_MeshControlPointRecord}()
+    owners = _MeshControlPointOwners()
     for (el, meta) in zip(elements(flat), element_metadata(flat))
         h, α = sizeandgrading(el; kwargs...)
         h > 0 || curvature_sizing || continue
+        mesh_points =
+            isempty(extrusions) ? nothing :
+            get!(owners, (string(group_of(meta)), 2), Set{_MeshControlPointRecord}())
         _collect_mesh_control_points!(
             primitives_of(el; kwargs...),
             h,
             α,
             _stp_float(zmap(meta));
             curvature_sizing,
-            mesh_seen
+            mesh_seen,
+            mesh_points
         )
+    end
+    for (name, dz) in extrusions
+        _compose_meshsize!(owners, extrude_z!, (name, dz, 2), (), mesh_seen)
     end
     finalize_size_fields!()
     return mesh_control_points()
@@ -1415,6 +1428,26 @@ _rect(b) = SpatialIndexing.Rect((b[1], b[2], b[3]), (b[4], b[5], b[6]))
 _boxes_touch(a, b) = SpatialIndexing.intersects(_rect(a), _rect(b))
 _in_region(region, b) = any(r -> _boxes_touch(r, b), region)
 
+# Set `gmsh_options`, after applying the deprecated `meshing_parameters` to them and to the
+# global mesh controls. `caller` is the entry point, which the deprecation warning names.
+function _set_meshing_options!(gmsh_options, meshing_parameters, caller)
+    if !isnothing(meshing_parameters)
+        msg = "The `meshing_parameters` keyword is deprecated. Use the individual mesh control functions `SolidModels.mesh_scale`, `SolidModels.mesh_order`, and `SolidModels.mesh_grading_default`, along with `gmsh_options`, instead"
+        if meshing_parameters.apply_size_to_surfaces
+            msg *= "; `apply_size_to_surfaces` has no effect and should be removed"
+        end
+        Base.depwarn(msg, caller)
+        mesh_scale(meshing_parameters.mesh_scale)
+        mesh_order(meshing_parameters.mesh_order, meshing_parameters.high_order_optimize)
+        mesh_grading_default(meshing_parameters.α_default)
+        gmsh_options["Mesh.Algorithm"] = meshing_parameters.surface_mesh_algorithm
+        gmsh_options["Mesh.Algorithm3D"] = meshing_parameters.volume_mesh_algorithm
+        merge!(gmsh_options, meshing_parameters.options)
+    end
+
+    return set_gmsh_option(gmsh_options)
+end
+
 # Shared orchestrator body called by both `render!` and `render_conformal!`.
 # The two entry points differ only in:
 #   - `emit!(els, meta, k; zmap, points_cache, kwargs...)`: how OCC entities are
@@ -1454,21 +1487,7 @@ function _render_orchestrator!(
     reporter = _step_reporter(verbose)
     gmsh.model.set_current(name(sm))
 
-    if !isnothing(meshing_parameters)
-        msg = "The `meshing_parameters` keyword is deprecated. Use the individual mesh control functions `SolidModels.mesh_scale`, `SolidModels.mesh_order`, and `SolidModels.mesh_grading_default`, along with `gmsh_options`, instead"
-        if meshing_parameters.apply_size_to_surfaces
-            msg *= "; `apply_size_to_surfaces` has no effect and should be removed"
-        end
-        Base.depwarn(msg, :render!)
-        mesh_scale(meshing_parameters.mesh_scale)
-        mesh_order(meshing_parameters.mesh_order, meshing_parameters.high_order_optimize)
-        mesh_grading_default(meshing_parameters.α_default)
-        gmsh_options["Mesh.Algorithm"] = meshing_parameters.surface_mesh_algorithm
-        gmsh_options["Mesh.Algorithm3D"] = meshing_parameters.volume_mesh_algorithm
-        merge!(gmsh_options, meshing_parameters.options)
-    end
-
-    set_gmsh_option(gmsh_options)
+    _set_meshing_options!(gmsh_options, meshing_parameters, :render!)
 
     flat = preflattened ? cs : flatten(cs)
 
@@ -1619,21 +1638,24 @@ function _render_orchestrator!(
 
     # Remove all physical groups except those on the retained list.
     if !isempty(retained_physical_groups)
-        for d ∈ 0:3
-            retain_groups = getindex.(filter(x -> x[2] == d, retained_physical_groups), 1)
-            all_groups = keys(dimgroupdict(sm, d))
-            setdiff(all_groups, retain_groups)
-            for k ∈ setdiff(all_groups, retain_groups)
-                remove_group!(sm[k, d], remove_entities=false)
-            end
-        end
-
-        # Reindex the physical groups to improve human readability
-        reindex_physical_groups!(sm)
+        _retain_groups!(sm, retained_physical_groups)
     end
 
     _step(reporter, :render, "render!: done", _seconds_since(t_render), nothing)
     return _synchronize!(sm)
+end
+
+# Remove every physical group not in `retained_physical_groups`, a vector of
+# `(name, dimension)` tuples, keeping their entities, and reindex the rest for readability
+function _retain_groups!(sm::SolidModel, retained_physical_groups)
+    for d ∈ 0:3
+        retain_groups = getindex.(filter(x -> x[2] == d, retained_physical_groups), 1)
+        all_groups = keys(dimgroupdict(sm, d))
+        for k ∈ setdiff(all_groups, retain_groups)
+            remove_group!(sm[k, d], remove_entities=false)
+        end
+    end
+    return reindex_physical_groups!(sm)
 end
 
 """

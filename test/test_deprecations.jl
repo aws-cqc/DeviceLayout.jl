@@ -110,6 +110,36 @@
         )
     end
 
+    @testset "render_conformal!(sm, sch, target) meshing_parameters" begin
+        # As in `render!`, they set the mesh controls
+        cs = CoordinateSystem("deprecations_conformal", nm)
+        place!(cs, centered(Rectangle(10μm, 10μm)), :a)
+        g = SchematicGraph("deprecations_conformal")
+        add_node!(g, SchematicDrivenLayout.BasicComponent(cs))
+        target = SchematicDrivenLayout.SolidModelTarget(
+            SchematicDrivenLayout.ProcessTechnology((;), (;))
+        )
+        sm = SolidModel("deprecations_conformal"; overwrite=true)
+        order = SolidModels.mesh_order()
+        try
+            # The schematic is made inside `@test_deprecated`, since its logger forwards to the
+            # logger current when it is made
+            @test_deprecated begin
+                sch = SchematicDrivenLayout.plan(g; log_dir=nothing)
+                SchematicDrivenLayout.check!(sch)
+                SolidModels.render_conformal!(
+                    sm,
+                    sch,
+                    target;
+                    meshing_parameters=SolidModels.MeshingParameters(mesh_order=2)
+                )
+            end
+            @test SolidModels.mesh_order() == 2
+        finally
+            SolidModels.mesh_order(order)
+        end
+    end
+
     @testset "ExamplePDK filter_params" begin
         tr = ExampleRectangleTransmon()
         @test (@test_deprecated ExamplePDK.filter_params(ExampleRectangleIsland, tr)) ==
