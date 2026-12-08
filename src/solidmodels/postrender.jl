@@ -177,14 +177,11 @@ by `delta`. Every entity of every dimension whose bounding box intersects the re
 (volumes, but also free-standing surfaces and curves such as ports) is submitted to the
 same three-pass fragmentation used by `render!`. A volume can only overlap entities whose
 bounding boxes intersect its own, so this selects everything the fragmentation can change.
-Entities outside the region are assumed to be conformal already and are not fragmented, so
-the cost depends on what lies near the parts rather than on the size of the model, even
-when a large enclosing volume with many features is fragmented.
+Entities outside the region are assumed to be conformal already and are not fragmented.
 
-Entities outside the region on the boundary of a fragmented volume can still be retagged.
-Physical groups (of any dimension) that hold them are updated to the new tags, matched by
-bounding box. As in the global pass, dim-0/1 groups on modified boundaries inside the region
-can be dropped.
+Fragmenting a volume can retag entities on its boundary outside the region; physical groups
+that hold them follow the new tags. As in the global pass, dim-0/1 groups on modified
+boundaries inside the region can be dropped.
 
 To fragment around several new parts, list all of their groups in one call. Using one box
 per volume keeps the region close to each part instead of spanning the space between them.

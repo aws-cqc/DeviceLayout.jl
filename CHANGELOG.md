@@ -45,9 +45,9 @@ The format of this changelog is based on
     most clipping operations are faster.
   - `fragment_near!` no longer submits the whole boundary of every volume it fragments, so
     its cost no longer grows with the features on a large enclosing volume far from the
-    parts ([#392](https://github.com/aws-cqc/DeviceLayout.jl/issues/392)). Physical groups on
-    such a volume's boundary outside the region, of any dimension, follow the new tags that
-    the fragment gives them.
+    parts ([#392](https://github.com/aws-cqc/DeviceLayout.jl/issues/392)). A part that
+    touches a face carrying those features costs as much as before. Physical groups on the
+    volume's boundary outside the region follow the new tags that the fragment gives them.
 
 ### Fixed
 

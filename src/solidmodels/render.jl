@@ -1394,14 +1394,10 @@ _entities_in_region(::SolidModel, dims, ::Nothing) = nothing   # all entities of
 function _entities_in_region(sm::SolidModel, dims, region)
     gmsh.model.set_current(name(sm))
     ents = vcat([gmsh.model.get_entities(dim) for dim in dims]...)
-    # Only entities that can meet the region are operands. The boundary of a selected entity
-    # outside the region is not: a large enclosing volume meets every region, and its
-    # boundary carries every feature ever fragmented into it, so submitting that boundary
-    # would make the cost grow with the whole model instead of with the region (#392).
-    # OCC can still retag that boundary when it rebuilds the volume; `_bystanders` lists the
-    # group members it holds so that `_fragment_and_map!` can follow them.
-    # Sorted in the global pass's order (dimension, then tag): tag preservation depends on
-    # operand order, and a volume listed before its faces retags its boundary curves.
+    # The rest of a selected volume's boundary is left out: for a large enclosing volume it
+    # holds every feature in the model. `_bystanders` follows the groups on it instead.
+    # In the global pass's order (dimension, then tag): tag preservation depends on operand
+    # order, and a volume listed before its faces retags its boundary curves.
     return sort!(filter(dt -> _in_region(region, bounds3d([dt])), ents))
 end
 
@@ -1409,23 +1405,13 @@ _bystanders(::SolidModel, ::Nothing, ::Nothing) = nothing   # the global pass ha
 """
     _bystanders(sm, operands, region)
 
-Group members that a region-limited fragment of `operands` can retag without changing them.
-
-OCC rebuilds every operand it fragments. gmsh then binds the sub-entities of the rebuilt
-shape that no other entity holds under new tags, even those that the fragment cannot touch.
-That leaves physical groups pointing at tags that no longer exist. The returned entities are
-the members of physical groups (of any dimension) that lie in the boundary closure of an
-operand but are not operands themselves, and whose bounding boxes miss `region`: nothing in
-the fragment can split them, so after the fragment each is either unchanged or the same
-geometry under a new tag, which `_fragment_and_map!` recovers by bounding box.
-
-Their bounding boxes are taken here, while the entities still exist, and returned as a
-`Dict` from dimtag to box.
+Group members on the boundary of `operands` but outside `region`, mapped to their bounding
+boxes. The fragment can't change them, but gmsh gives new tags to the parts of a rebuilt
+operand that no other entity holds, so `_fragment_and_map!` matches them by box afterwards.
 """
 function _bystanders(sm::SolidModel, operands, region)
     gmsh.model.set_current(name(sm))
-    # Only group members need following, so look up the (usually few) members first and
-    # test the closure against them, rather than taking boxes of the whole closure.
+    # Boxes are taken only for group members, not for the whole closure.
     members = Set{Tuple{Int32, Int32}}(
         dt for dim = 0:3 for pg in values(dimgroupdict(sm, dim)) for dt in dimtags(pg)
     )
@@ -1435,8 +1421,7 @@ function _bystanders(sm::SolidModel, operands, region)
     for dt in _boundary_closure(operands)
         (dt in members && !(dt in opset)) || continue
         b = Tuple(gmsh.model.getBoundingBox(dt...))
-        # A member that meets the region could be split by the fragment, so it is not a
-        # bystander. As before, a lower-dimension member there can be dropped.
+        # A member that meets the region can be split, so it is left to the fragment map.
         _in_region(region, b) || (boxes[dt] = b)
     end
     return boxes
@@ -1720,8 +1705,7 @@ end
 # frag_dims specifies the dimensions to be included in fragmentation, whilst
 # excluded_physical_groups are physical groups not to be included in the fragmentation.
 #
-# `bystanders` (from `_bystanders`, region-limited passes only) maps group members that are
-# not operands but may be retagged by the rebuild of an operand to their bounding boxes.
+# `bystanders` (see `_bystanders`) are group members outside the operands to follow by box.
 function _fragment_and_map!(
     sm::SolidModel,
     frag_dims;
@@ -1730,9 +1714,8 @@ function _fragment_and_map!(
     bystanders=nothing
 )
     gmsh.model.set_current(name(sm))
-    # Bystanders can have any dimension below the operands' (a volume's edges, say), so the
-    # groups of those dimensions are snapshotted too: synchronizing removes vanished tags from
-    # physical groups, so membership must be read before the fragment.
+    # Bystanders can be of lower dimension than the operands, and synchronizing drops
+    # vanished tags from groups, so the groups of those dimensions are read beforehand too.
     by_dims =
         isnothing(bystanders) ? Int[] :
         setdiff(unique(Int[first(dt) for dt in keys(bystanders)]), frag_dims)
@@ -1814,7 +1797,7 @@ function _fragment_and_map!(
     moved =
         isnothing(bystanders) ? Dict{Tuple{Int32, Int32}, Vector{Tuple{Int32, Int32}}}() :
         _retagged_bystanders(bystanders, by_before, entmap)
-    # Members outside the fragment keep their tags, unless they are retagged bystanders.
+    # Members outside the fragment keep their tags unless they are retagged bystanders.
     # Groups with members inside are re-added even when tags were preserved: gmsh drops
     # physical membership on rebuilt entities.
     for (name, dim_tags) in groups
@@ -1837,15 +1820,9 @@ end
 """
     _retagged_bystanders(bystanders, ents_before, entmap)
 
-Find the new tags of bystanders that the fragment retagged.
-
-`bystanders` maps group members that were not operands, and that the fragment could not
-change geometrically, to their bounding boxes before the fragment (see `_bystanders`). One
-whose tag is gone, or now has a different box, was rebound under a new tag: it is matched
-within its dimension against entities that are new (not in `ents_before`) and not the image
-of an operand in `entmap`, like `_remap_orphans!` does for operands. Returns a `Dict` from
-each retagged bystander to its new dimtag, or to nothing (with a warning) if no unique match
-was found, in which case it is dropped from its groups.
+Map each bystander whose tag vanished or changed shape to its new tag, found by bounding
+box among new entities that no operand maps to, as `_remap_orphans!` does for operands.
+Without a unique match it maps to no tag and is dropped from its groups, with a warning.
 """
 function _retagged_bystanders(bystanders, ents_before, entmap)
     moved = Dict{Tuple{Int32, Int32}, Vector{Tuple{Int32, Int32}}}()
