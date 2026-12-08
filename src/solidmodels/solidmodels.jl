@@ -169,8 +169,10 @@ struct SolidModel{T <: SolidModelKernel}
         iszero(gmsh.is_initialized()) && gmsh.initialize()
         # SolidModel initiated gmsh uses μm
         set_gmsh_option("Geometry.OCCTargetUnit", "UM")
-        # Use threads in open cascade
-        set_gmsh_option("Geometry.OCCParallel", 1)
+        # OpenCASCADE's threaded booleans stay off (gmsh 4.15.2): in fragment timings they
+        # used several times the CPU without reducing wall time. Setting it here, rather
+        # than leaving gmsh's default, undoes a value left by an earlier model.
+        set_gmsh_option("Geometry.OCCParallel", 0)
         # Default to no threads, as there appear to be race conditions within gmsh.
         # If set to zero, Gmsh will look for OMP_NUM_THREADS environment variables;
         # this needs to be >1 for HXT algorithm to use parallelism.
@@ -371,6 +373,14 @@ with the new groups. (No entities are deleted, just the group entries.)
 function Base.setindex!(sm::SolidModel, dimtags, groupname::String)
     gmsh.model.set_current(name(sm))
     _synchronize!(sm) # Need to synchronize to add elements to physical group
+    return _set_group!(sm, dimtags, groupname)
+end
+Base.setindex!(sm::SolidModel, dimtags, name::Symbol) = setindex!(sm, dimtags, string(name))
+
+# `setindex!` without the synchronize, for registering many groups after one synchronize.
+# Physical groups live in the gmsh model rather than the OCC kernel, so adding them does not
+# make the model stale again. The caller must synchronize first and keep `sm` current.
+function _set_group!(sm::SolidModel, dimtags, groupname::String)
     # Set the group for each dimension
     for dim in unique(first.(dimtags))
         tags = last.(dimtags[first.(dimtags) .== dim])
@@ -392,7 +402,6 @@ function Base.setindex!(sm::SolidModel, dimtags, groupname::String)
         end
     end
 end
-Base.setindex!(sm::SolidModel, dimtags, name::Symbol) = setindex!(sm, dimtags, string(name))
 
 """
     get(sm::SolidModel, name, dim, default::AbstractPhysicalGroup)
@@ -432,7 +441,8 @@ end
 Return the rectangular prism defined bounding `group` or `dimtags` with an offset of `delta`.
 
 Note that OpenCASCADE bounding boxes are not tight, and will typically extend beyond the exact
-bounding box by 1e-7μm at each face.
+bounding box by 1e-7μm at each face. A spline's bounds also enclose its control points, which
+may lie far from the curve itself.
 
 The result is returned as the tuple `(xmin, ymin, zmin, xmax, ymax, zmax)`.
 """

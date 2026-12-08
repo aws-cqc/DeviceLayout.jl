@@ -420,17 +420,29 @@ end
     StyledHook{T, H<:Hook{T}, S<:Paths.Style} <: Hook{T}
         h::H
         style::S
+        metadata::DeviceLayout.Meta
+    StyledHook(h::Hook, style, metadata=UNDEF_META)
 
-A `Hook` augmented with a path-style object. Used by graph-level `terminate!`
-(and other style-aware operations) to read the cross-section that terminates at
-the hook without consulting the owning component's internals. Wraps any
-underlying `Hook` so `style` composes orthogonally with handedness.
+A `Hook` augmented with the path cross section at the hook: a path-style object and the
+metadata of the path that would be drawn with it. (Overlays in an `OverlayStyle` carry their own
+metadata.) Used by graph-level `terminate!`, [`SchematicDrivenLayout.hook_styles_match`](@ref DeviceLayout.SchematicDrivenLayout.hook_styles_match),
+and other style-aware operations to read the cross section that terminates at the hook without
+consulting the owning component's internals. Wraps any underlying `Hook` so `style` composes
+orthogonally with handedness.
+
+The `metadata` should be supplied: the default `UNDEF_META` means the hook's layer is unknown,
+so `hook_styles_match` reports it as a violation. A `style` of `nothing` is stored as
+`Paths.NoRenderContinuous()`.
 """
 struct StyledHook{T, H <: Hook{T}, S <: Paths.Style} <: Hook{T}
     h::H
     style::S
+    metadata::Meta
 end
-StyledHook(h::Hook, ::Nothing) = StyledHook(h, Paths.NoRenderContinuous())
+StyledHook{T, H, S}(h, sty) where {T, H, S} = StyledHook{T, H, S}(h, sty, UNDEF_META)
+StyledHook(h::Hook, sty::Paths.Style) = StyledHook(h, sty, UNDEF_META)
+StyledHook(h::Hook, ::Nothing, m::Meta=UNDEF_META) =
+    StyledHook(h, Paths.NoRenderContinuous(), m)
 
 show(io::IO, h::StyledHook) = print(io, getfield(h, :h), " styled as ", getfield(h, :style))
 
@@ -441,20 +453,21 @@ DeviceLayout.transformation(h1::StyledHook, h2::Hook) = transformation(getfield(
 DeviceLayout.transformation(h1::Hook, h2::StyledHook) = transformation(h1, getfield(h2, :h))
 
 function Base.getproperty(h::StyledHook, s::Symbol)
-    (s === :h || s === :style) && return getfield(h, s)
+    s in (:h, :style, :metadata) && return getfield(h, s)
     return getproperty(getfield(h, :h), s)
 end
 
 function Base.propertynames(h::StyledHook)
-    return (:h, :style, propertynames(getfield(h, :h))...)
+    return (:h, :style, :metadata, propertynames(getfield(h, :h))...)
 end
 
 DeviceLayout.in_direction(h::StyledHook) = in_direction(getfield(h, :h))
 
 DeviceLayout.transform(x::StyledHook, f::Transformation) =
-    StyledHook(transform(getfield(x, :h), f), getfield(x, :style))
+    StyledHook(transform(getfield(x, :h), f), getfield(x, :style), getfield(x, :metadata))
 
 DeviceLayout.hook_style(h::StyledHook) = getfield(h, :style)
+DeviceLayout.hook_metadata(h::StyledHook) = h.metadata
 
 """
     mutable struct Path{T<:Coordinate} <: AbstractComponent{T}
@@ -546,25 +559,51 @@ A `Path` starting at h, pointing along its outward direction.
 path_out(h::Hook) = Path(h.p, α0=out_direction(h))
 
 """
-    p0_hook(pa::Path, right_handed=true) = StyledHook(HandedPointHook(p0(pa), α0(pa), right_handed), style)
+    p0_hook(pa::Path, right_handed=true)
 
-A `StyledHook` wrapping a `HandedPointHook` looking into the start of path `pa` with a `style`.
+A `StyledHook` wrapping a `HandedPointHook` looking into the start of path `pa`.
 
-The style is `nothing` for an empty path and otherwise `nextstyle` of the reversed initial node.
+The hook's style is the cross section where `pa` starts: the style of the first non-virtual
+continuous segment, evaluated at its start, without attachments. (The capped end of a
+termination gives `NoRenderContinuous`, as does a path with no such segment.) The hook's
+metadata is `pa.metadata`.
 """
 p0_hook(pa::Path, right_handed=true) = StyledHook(
     HandedPointHook(p0(pa), α0(pa), right_handed),
-    isempty(pa.nodes) ? nothing :
-    nextstyle(without_attachments(reverse(pa[1].sty, pathlength(pa[1].seg))))
+    _end_cross_section(pa, true),
+    pa.metadata
 )
 
 """
-    p1_hook(pa::Path, right_handed=true) = StyledHook(HandedPointHook(p1(pa), α1(pa) + π, right_handed), nextstyle(pa))
+    p1_hook(pa::Path, right_handed=true)
 
-A `StyledHook` wrapping a `HandedPointHook` looking into the end of path `pa` with `nextstyle(pa)`.
+A `StyledHook` wrapping a `HandedPointHook` looking into the end of path `pa`.
+
+The hook's style is the cross section where `pa` ends: the style of the last non-virtual
+continuous segment, evaluated at its end, without attachments. (The capped end of a
+termination gives `NoRenderContinuous`, as does a path with no such segment.) The hook's
+metadata is `pa.metadata`.
 """
-p1_hook(pa::Path, right_handed=true) =
-    StyledHook(HandedPointHook(p1(pa), α1(pa) + π, right_handed), nextstyle(pa))
+p1_hook(pa::Path, right_handed=true) = StyledHook(
+    HandedPointHook(p1(pa), α1(pa) + π, right_handed),
+    _end_cross_section(pa, false),
+    pa.metadata
+)
+
+# Cross section at the start (`initial`) or end of `pa`, or `nothing` if it has none.
+# Virtual segments (from corners or `tap!`, for example) aren't drawn, so they're skipped.
+function _end_cross_section(pa::Path, initial::Bool)
+    isdrawn(n) = style(n) isa ContinuousStyle && !isvirtual(style(n))
+    idx = initial ? findfirst(isdrawn, nodes(pa)) : findlast(isdrawn, nodes(pa))
+    isnothing(idx) && return nothing
+    n = nodes(pa)[idx]
+    t = initial ? zero(pathlength(n)) : pathlength(n)
+    # `nextstyle` turns a termination into `NoRenderContinuous`
+    return nextstyle(cross_section_at(style(n), t, initial))
+end
+# Constant style drawn just after (`initial`) or just before pathlength `t` along `sty`, without
+# attachments
+cross_section_at(sty::Style, t, initial) = cross_section_style(sty, t)
 
 """
     hooks(pa::Path)
@@ -574,10 +613,10 @@ Hooks at the start and endpoints of `pa`, along with left-handed variants.
 Hooks look into the path: `:p0` hooks have inward direction `α0(pa)`, and `:p1` hooks have inward direction
 opposite `α1(pa)`.
 
-  - `:p0`: A right-handed `StyledHook` looking into the start of path `pa` with `nextstyle` of the reversed path.
-  - `:p1`: A right-handed `StyledHook` looking into the end of path `pa` with `nextstyle(pa)`.
-  - `:p0_lh`: A left-handed `StyledHook` looking into the start of path `pa` with `nextstyle` of the reversed path.
-  - `:p1_lh`: A left-handed `StyledHook` looking into the end of path `pa` with `nextstyle(pa)`.
+  - `:p0`: A right-handed `StyledHook` looking into the start of path `pa` (see [`p0_hook`](@ref)).
+  - `:p1`: A right-handed `StyledHook` looking into the end of path `pa` (see [`p1_hook`](@ref)).
+  - `:p0_lh`: A left-handed `StyledHook` looking into the start of path `pa`.
+  - `:p1_lh`: A left-handed `StyledHook` looking into the end of path `pa`.
 """
 DeviceLayout.hooks(pa::Path) =
     (p0=p0_hook(pa), p1=p1_hook(pa), p0_lh=p0_hook(pa, false), p1_lh=p1_hook(pa, false))
@@ -874,10 +913,10 @@ function DeviceLayout.map_metadata!(path::Path, map_meta, visited::Set{Any}=Set{
     for s in structure.(refs(path))
         map_metadata!(s, map_meta, visited)
     end
-    # Overlay styles store their own metadata
-    overlay_inds = findall(x -> isa(style(x), Paths.OverlayStyle), path.nodes)
-    for i in overlay_inds
-        path[i].sty.overlay_metadata .= map_meta.(path[i].sty.overlay_metadata)
+    # Overlay styles store their own metadata. A node's style can be shared with other nodes,
+    # hooks, or component parameters, so give the node a new style instead of mapping in place.
+    for node in path.nodes
+        node.sty = map_overlay_metadata(style(node), map_meta)
     end
     return nothing
 end
@@ -1522,6 +1561,8 @@ end
 Return a `Path` forming the halo of `pa`, equivalent to offsetting the geometry by `outer_delta`, then subtracting the offset by `inner_delta` if it is not `nothing`.
 
 Extends the start and/or end by `outer_delta` when the halo has nonzero extent at the endpoints.
+The halos of overlays at the start and end, including those inside the compound style of a
+simplified segment, are extended in the same way, with the overlays' metadata.
 Each segment's style is the halo style of the original segment. `inner_delta` is not supported
 for paths with sharp corners (`corner!` with `Paths.SimpleTraceCorner`). If `pa` ends in a
 corner turning by more than 90°, the halo reaches `outer_delta * (tan(|α|/2) - 1)` past the
@@ -1553,18 +1594,35 @@ function halo(
         return halopath
     end
     # check if path's halo should be excluded
-    exclude = !(DeviceLayout.layer_included(pa.metadata, only_layers, ignore_layers))
+    inclusion = DeviceLayout.layer_inclusion(only_layers, ignore_layers)
+    exclude = !inclusion(pa.metadata)
     # Throw before `handle_generic_tapers!` modifies `pa`
     !exclude &&
         !isnothing(inner_delta) &&
-        any(node -> node.sty isa SimpleTraceCorner, pa) &&
+        any(node -> undecorated(node.sty) isa SimpleTraceCorner, pa) &&
         throw(corner_ring_error())
     taper_inds = handle_generic_tapers!(pa)
 
     # If the halo has nonzero extent at the start, extend it before the start
     cap0 = halo_cap(pa[1], zero(outer_delta), outer_delta, inner_delta)
+    overlay_caps0 = overlay_halo_caps(
+        pa[1],
+        zero(outer_delta),
+        true,
+        outer_delta,
+        inner_delta,
+        inclusion
+    )
+    overlay_caps1 = overlay_halo_caps(
+        pa[end],
+        pathlength(pa[end]),
+        false,
+        outer_delta,
+        inner_delta,
+        inclusion
+    )
     p0 = (
-        isnothing(cap0) ? pa.p0 :
+        (exclude || isnothing(cap0)) && isempty(overlay_caps0) ? pa.p0 :
         pa.p0 - Point{T}(outer_delta * cos(pa.α0), outer_delta * sin(pa.α0))
     )
 
@@ -1582,16 +1640,27 @@ function halo(
                 ignore_layers=ignore_layers,
                 memoized_halos=memoized_halos
             )
+        for (len, sty, meta) in overlay_caps0
+            cap_path = Path(p0, α0=pa.α0)
+            straight!(cap_path, len, sty)
+            place!(cs, cap_path, meta)
+        end
+        for (len, sty, meta) in overlay_caps1
+            cap_path = Path(p1(pa[end].seg), α0=α1(pa[end].seg))
+            straight!(cap_path, len, sty)
+            place!(cs, cap_path, meta)
+        end
 
         # return a path, to preserve type
         halopath = Path(zero(pa.p0), metadata=pa.metadata)
         straight!(halopath, zero(outer_delta), Paths.NoRender())
         attach!(halopath, sref(cs), zero(pa.p0[1]))
 
+        restore_generic_tapers!(pa, taper_inds)
         return halopath
     end
 
-    isnothing(cap0) || straight!(halopath, cap0...)
+    halo_cap!(halopath, cap0, overlay_caps0)
 
     # Create the halo of each original path segment
     dup_path = deepcopy(pa)
@@ -1634,9 +1703,94 @@ function halo(
 
     restore_generic_tapers!(pa, taper_inds)
 
-    isnothing(cap1) || straight!(halopath, cap1...)
+    halo_cap!(halopath, cap1, overlay_caps1)
     memoized_halos[pa] = halopath
     return halopath
+end
+
+# Extend `halopath` by `cap`, the extension `halo_cap` gives for its own style, overlaid with
+# the extensions `overlay_caps` of its overlays. All of these have the same length.
+function halo_cap!(halopath::Path, cap, overlay_caps)
+    isnothing(cap) && isempty(overlay_caps) && return halopath
+    len, sty = isnothing(cap) ? (first(first(overlay_caps)), Paths.NoRender()) : cap
+    straight!(halopath, len, sty)
+    for (_, oversty, meta) in overlay_caps
+        overlay!(halopath, oversty, meta)
+    end
+    return halopath
+end
+
+# Extensions of the halo past `node` at `t`, its start (`initial`) or end, for each overlay drawn
+# there whose metadata `inclusion` accepts, as `(length, style, metadata)`. Overlays render
+# without neighbors, so their halos get these extensions only from the path's halo.
+function overlay_halo_caps(
+    node::Paths.Node{T},
+    t,
+    initial,
+    outer_delta,
+    inner_delta,
+    inclusion
+) where {T}
+    caps = Tuple{T, Style, DeviceLayout.Meta}[]
+    _overlay_halo_caps!(
+        caps,
+        node.seg,
+        node.sty,
+        t,
+        initial,
+        outer_delta,
+        inner_delta,
+        inclusion
+    )
+    return caps
+end
+
+# Overlays can be nested in the base style or the overlays of an `OverlayStyle`, or in the
+# substyle of a compound style at `t`
+function _overlay_halo_caps!(
+    caps,
+    seg::Segment{T},
+    sty,
+    t,
+    initial,
+    outer_delta,
+    inner_delta,
+    inclusion
+) where {T}
+    sty = without_attachments(sty)
+    if sty isa AbstractCompoundStyle
+        substy, t_into = substyle_at(sty, t, initial)
+        # `seg` stays whole: `halo_cap` uses the segment only for corners, which aren't compound
+        return _overlay_halo_caps!(
+            caps,
+            seg,
+            substy,
+            t_into,
+            initial,
+            outer_delta,
+            inner_delta,
+            inclusion
+        )
+    end
+    sty isa OverlayStyle || return caps
+    _overlay_halo_caps!(caps, seg, sty.s, t, initial, outer_delta, inner_delta, inclusion)
+    for (oversty, meta) in zip(sty.overlay, sty.overlay_metadata)
+        if inclusion(meta)
+            cap = halo_cap(Node{T}(seg, oversty), t, outer_delta, inner_delta)
+            isnothing(cap) || push!(caps, (cap..., meta))
+        end
+        _overlay_halo_caps!(
+            caps,
+            seg,
+            oversty,
+            t,
+            initial,
+            outer_delta,
+            inner_delta,
+            inclusion
+        )
+    end
+    return caps
 end
 
 function halo(node::Paths.Node{T}, outer_delta, inner_delta=nothing; kwargs...) where {T}
@@ -1707,7 +1861,8 @@ end
 # `ext * tan(|α|/2)` past the corner point. The halo's corner reaches
 # `(ext + outer_delta) * tan(|α|/2)`, far enough when |α| ≥ 90°. For |α| > 90° that is
 # `outer_delta * (tan(|α|/2) - 1)` too far, but no `Path` style gives the exact end.
-corner_has_cap(node::Paths.Node) = node.sty isa SimpleTraceCorner && abs(node.seg.α) < 90°
+corner_has_cap(node::Paths.Node) =
+    undecorated(node.sty) isa SimpleTraceCorner && abs(node.seg.α) < 90°
 
 # Whether `node` is the piece `corner!` leaves before a path's final corner, when that corner
 # gets an extension. On the inside of the turn, a halo for the piece would reach past the

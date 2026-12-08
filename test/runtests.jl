@@ -5,7 +5,7 @@ using TestItemRunner
     using Preferences
     using DeviceLayout, LinearAlgebra, Unitful, FileIO, Logging
     import Unitful: s, °, DimensionError
-    import Clipper
+    import DeviceLayout.Clipper as Clipper
     import ForwardDiff
 
     const pm2μm = DeviceLayout.PreferMicrons.pm
@@ -23,6 +23,15 @@ using TestItemRunner
     import Unitful: pm, nm, μm, mm, cm, m
 
     p(x, y) = Point(x, y)
+
+    function png_dimensions(path)
+        bytes = read(path)
+        bigendian_uint32(range) =
+            foldl(range; init=UInt32(0)) do value, byte
+                return (value << 8) | byte
+            end
+        return Int(bigendian_uint32(bytes[17:20])), Int(bigendian_uint32(bytes[21:24]))
+    end
 
     """
         is_sliver(p::Polygon{T}; atol=DeviceLayout.onenanometer(T))

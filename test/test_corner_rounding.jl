@@ -963,12 +963,10 @@ end
     end
     @test !isempty(to_polygons(region, Rounded(fillet_r)))
 
-    # Union of overlapping circles: the crossing boundaries clip every arc touching an
-    # intersection, so no arc-arc corner survives and rounding adds no fillet there. Documents
-    # a known limitation, not desired behavior.
-    # TODO: with partial (sub-run) curve recovery, the cut arcs would recover as trimmed Turns
-    # and the petal cusps become arc-arc corners — both assertions below would then flip
-    # (non-empty; count 0 → 4). See curve_recovery.jl `match_run` (currently all-or-nothing).
+    # Union of overlapping circles: with partial=false the crossing boundaries clip every arc
+    # touching an intersection, so no arc-arc corner survives and rounding adds no fillet
+    # there. By default, the cut arcs recover as trimmed Turns that meet at the petal cusps,
+    # which round like any other arc-arc corner.
     overlapping = [
         Circle(c, 4.0μm) for c in (
             Point(0.0μm, 0.0μm),
@@ -977,10 +975,15 @@ end
             Point(5.0μm, 5.0μm)
         )
     ]
-    blob = only(union2d_curved(overlapping, []))
+    blob = only(union2d_curved(overlapping, []; partial=false))
     @test isempty(arc_arc_cornerindices(blob.exterior))
     rounded_blob = Curvilinear.round_to_curvilinearpolygon(blob.exterior, fillet_r)
     @test count(c -> isapprox(abs(c.r), fillet_r, atol=1.0nm), rounded_blob.curves) == 0
+    @test_nowarn to_polygons(blob, Rounded(fillet_r))
+    blob = only(union2d_curved(overlapping, []))
+    @test !isempty(arc_arc_cornerindices(blob.exterior))
+    rounded_blob = Curvilinear.round_to_curvilinearpolygon(blob.exterior, fillet_r)
+    @test count(c -> isapprox(abs(c.r), fillet_r, atol=1.0nm), rounded_blob.curves) == 4
     @test_nowarn to_polygons(blob, Rounded(fillet_r))
 
     # Selection: a p0 point rounds only the nearest arc-arc corner; inverse_selection the rest.

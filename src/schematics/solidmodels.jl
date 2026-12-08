@@ -207,6 +207,8 @@ conversion.
 The imported solid lands in a physical group named after its node `id`. Physical groups
 carried by the file (a `.xao`) are registered as `"<id>_<name>"`, so the same component
 placed in several nodes gives distinct group names that trace back to the schematic.
+Instances that share a file and `scale` are imported together: the file is read once and each
+instance is a copy.
 
 The `component_fragment` option of `render!(sm, sch, target)` selects when the parts are
 imported and made conformal with the rest of the model.
@@ -267,17 +269,39 @@ end
 
 hooks(c::SolidModelComponent) = c.hooks
 
-# The `import_solid!` operation for `c` placed in node `id` with global transformation `tr`.
-function _import_op(c::SolidModelComponent, id::String, tr, target::Target)
+# Import every instance of one file at one scale, reading the file once. Each instance
+# `ids[i]` is placed at `transforms[i]` and gets its own group `ids[i]`, and the file's groups
+# are registered as `"<id>_<name>"`. Returns no entities, which leaves the operation's
+# destination group untouched: the instance groups are already registered.
+function _import_components!(
+    sm::SolidModels.SolidModel,
+    filename,
+    transforms;
+    ids,
+    kwargs...
+)
+    SolidModels.import_solid!(
+        sm,
+        filename,
+        transforms;
+        groupname=ids,
+        group_map=[nm -> string(id, "_", nm) for id in ids],
+        kwargs...
+    )
+    return []
+end
+
+# The operation importing `instances`, which share `filename` and `scale`. The destination is
+# the first instance's group, named only for reporting.
+function _import_op(filename, scale, instances, target::Target)
+    ids = [inst.id for inst in instances]
     return (
-        id,
-        SolidModels.import_solid!,
-        (c.filename,),
-        :transform => tr,
-        :z => layer_z(target.technology, c.meta),
-        :scale => c.scale,
-        :groupname => nothing,
-        :group_map => nm -> string(id, "_", nm)
+        first(ids),
+        _import_components!,
+        (filename, [inst.transform for inst in instances]),
+        :ids => ids,
+        :z => [layer_z(target.technology, inst.meta) for inst in instances],
+        :scale => scale
     )
 end
 
@@ -296,7 +320,9 @@ const _COMPONENT_FRAGMENT_MODES = (:global, :near)
         -> (; postrender, post_fragment)
 
 Collect the import operations of the `SolidModelComponent`s in `sch` at their solved global
-transforms, split by when they run. With `fragment=:global` they all go in `postrender`.
+transforms, split by when they run. Instances that share a file and `scale` are imported by one
+operation, which reads the file once and places a copy per instance. With `fragment=:global`
+they all go in `postrender`.
 With `fragment=:near` they go in `post_fragment`, followed by one
 [`SolidModels.fragment_near!`](@ref) over all of them, so every part is in place before any
 is fragmented.
@@ -307,7 +333,7 @@ function component_solidmodel_ops(sch::Schematic, target::Target; fragment=:glob
             "component_fragment must be one of $(_COMPONENT_FRAGMENT_MODES), got $(repr(fragment))"
         )
     )
-    ops = map(find_components(SolidModelComponent, sch)) do idx
+    instances = map(find_components(SolidModelComponent, sch)) do idx
         # A component inside a composite is found by its path of node indices; its id is
         # the node ids along that path joined by "." as in `add_graph!`.
         path = idx isa Tuple ? idx : (idx,)
@@ -315,11 +341,29 @@ function component_solidmodel_ops(sch::Schematic, target::Target; fragment=:glob
         c = component(nodes[end])
         _isignored(target, c.meta) && return nothing
         id = join((n.id for n in nodes), ".")
-        return _import_op(c, id, transformation(sch, path), target)
+        return (; id, c.filename, c.scale, c.meta, transform=transformation(sch, path))
     end
-    ops = filter(!isnothing, ops)
+    filter!(!isnothing, instances)
+    # Batch by file and scale. Batches are ordered by each file's first appearance in the
+    # schematic, so instances of different files may be imported in a different order than
+    # they appear (A, B, A imports as A, A, B); only internal group tags depend on it. The path
+    # is made absolute so different spellings of one file share a read. `scale` is part of the
+    # key because STEP and BREP files are scaled while reading, so differently scaled
+    # instances need their own read. The batches hold `Any` because instances' transform and
+    # meta types can differ.
+    batches = Dict{Tuple{String, Float64}, Vector{Any}}()
+    keys_in_order = Tuple{String, Float64}[]
+    for inst in instances
+        key = (abspath(inst.filename), inst.scale)
+        haskey(batches, key) || (push!(keys_in_order, key); batches[key] = [])
+        push!(batches[key], inst)
+    end
+    ops = [
+        _import_op(filename, scale, batches[(filename, scale)], target) for
+        (filename, scale) in keys_in_order
+    ]
     (fragment == :global || isempty(ops)) && return (; postrender=ops, post_fragment=[])
-    ids = first.(ops)
+    ids = [inst.id for inst in instances]
     near = (first(ids), _fragment_components!, (ids,))
     return (; postrender=[], post_fragment=vcat(ops, [near]))
 end
@@ -477,6 +521,15 @@ The `strict=:warn` keyword option causes `render!` to throw an error if any warn
 This is disabled by default. Using `strict=:warn` is suggested for use in automated
 pipelines, where warnings may require human review.
 
+After rendering, `render!` warns for each pair of retained physical groups of dimension 1, 2
+or 3 that overlap, meaning they share an entity of that dimension. Not checked:
+
+  - A render without a retained list, which keeps every group.
+  - Overlaps with geometry that `post_fragment_ops` add without fragmenting it against the
+    model.
+  - Renders with `skip_postrender=true`, and models using the `GmshNative` kernel, which
+    does not fragment.
+
 Additional keyword arguments may be used for certain entity types for controlling
 how geometry entities are converted to primitives and added to `sm`.
 
@@ -507,6 +560,13 @@ function render!(sm::SolidModel, sch::Schematic, target::Target; strict=:error, 
         "cannot render an unchecked Schematic. Run check!(sch::Schematic), or override by setting sch.checked[] = true (not recommended!)"
     )
     DeviceLayout.reset_render_kwarg_warnings!()
+    # The target's rendering options carry their own `retained_physical_groups`, which win
+    # over the field, so the overlap check reads the list from the options the render gets.
+    options = merge(
+        (; retained_physical_groups=target.retained_physical_groups),
+        _without_schematic_options(kwargs),
+        _without_schematic_options(target.rendering_options)
+    )
     reopen_logfile(sch, :render_solidmodel)
     try
         with_logger(sch.logger) do
@@ -548,10 +608,21 @@ function render!(sm::SolidModel, sch::Schematic, target::Target; strict=:error, 
                     postrender_ops=postrender_ops,
                     post_fragment_ops=post_fragment_ops,
                     map_meta=_map_meta_fn(target),
-                    retained_physical_groups=target.retained_physical_groups,
-                    _without_schematic_options(kwargs)...,
-                    _without_schematic_options(target.rendering_options)...
+                    options...
                 )
+            end
+            # Without a retained list, every intermediate group is kept, and groups such as
+            # the operands of a Boolean operation overlap by construction. Without
+            # postrendering, nothing is fragmented, so no groups share entities.
+            if !isempty(options.retained_physical_groups) &&
+               !get(options, :skip_postrender, false)
+                for (name1, name2, dim) in SolidModels.shared_entity_overlaps(sm)
+                    @warn "Retained physical groups \"$name1\" and \"$name2\" of " *
+                          "dimension $dim overlap, so the mesh elements they share will " *
+                          "belong to both. If one should contain the other, retain only " *
+                          "one of them; otherwise subtract one from the other in the " *
+                          "target's postrender operations."
+                end
             end
         end
     finally
@@ -595,11 +666,11 @@ end
 
 Prerender operation: the union of the groups `object` and `tool`, or of `object` with
 itself, each a group name or a vector of names. Returns the merged
-`Vector{CurvilinearRegion}` from [`union2d_curved`](@ref), which keeps the curves it doesn't
-cut. As in `SolidModels.union_geom!`, missing groups are logged and the others are used,
-`remove_object` / `remove_tool` remove the inputs, and the form with a single dimension `d`
-is a self-union that removes `object`. The dimensions must be 2. See `prerender_ops` in
-[`SolidModelTarget`](@ref).
+`Vector{CurvilinearRegion}` from [`union2d_curved`](@ref), which keeps the curves, and the
+pieces of those it cuts. As in `SolidModels.union_geom!`, missing groups are logged and the
+others are used, `remove_object` / `remove_tool` remove the inputs, and the form with a
+single dimension `d` is a self-union that removes `object`. The dimensions must be 2. See
+`prerender_ops` in [`SolidModelTarget`](@ref).
 
 !!! warning "Experimental API"
 
@@ -627,7 +698,7 @@ union_geom2d!(groups::AbstractDict, object, d::Integer; remove_object=true, kwar
 
 Prerender operation: the difference of the groups `object` and `tool`, each a group name or
 a vector of names. Returns the resulting `Vector{CurvilinearRegion}` from
-[`difference2d_curved`](@ref), which keeps the curves it doesn't cut. As in
+[`difference2d_curved`](@ref), which keeps the curves, and the pieces of those it cuts. As in
 `SolidModels.difference_geom!`, a missing `object` is an error, other missing groups are
 logged and the rest are used, and `remove_object` / `remove_tool` remove the inputs. The
 dimensions `d1` and `d2` must be 2. See `prerender_ops` in [`SolidModelTarget`](@ref).
@@ -710,8 +781,13 @@ edge cache rather than a fragment pass.
       - 1D elements such as wave ports are skipped.
       - `SolidModelComponent` parts are not imported; a warning says so.
       - A curve that a prerender operation cuts, or that an overlapping element of its group
-        crosses, comes out as a polyline, where `render!` keeps it a curve (see
-        [`recover_curves`](@ref)).
+        crosses, comes out in pieces, each ending where it was cut. A piece that
+        [`recover_curves`](@ref) can't recover, such as one with fewer than two surviving
+        discretization points, comes out as a polyline, where `render!` keeps it a curve.
+        Where two groups share a cut, such as a ground formed by a difference and the union
+        of the shapes it was cut by, each can place the cut vertex differently, up to about
+        one discretization chord apart (see [`recover_curves`](@ref)), which leaves a short
+        edge between them.
       - The emitted groups must not overlap, as
         [`SolidModels.render_conformal!`](@ref)`(sm, cs)` requires.
 

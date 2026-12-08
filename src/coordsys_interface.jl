@@ -225,7 +225,9 @@ function flatten(
         Returns(false)
     else
         counts = structure_counts(c; depth=depth)
-        s -> counts[s] > max_copy
+        # `refs(::Path)` builds new overlay structures on every call, so they are missing from
+        # `counts`, but a path's overlays never outnumber the path itself
+        s -> get(counts, s, 0) > max_copy
     end
     flatrefs, keptrefs, deeprefs = flatten_refs(c; depth=depth, keep=keep)
     append!(cflat.refs, deeprefs)

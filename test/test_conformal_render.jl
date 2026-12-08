@@ -198,6 +198,8 @@
         cp = CurvilinearPolygon(pp, [seg], [2])
         loop = add_conformal_loop!(ctx, cp, k, 0.0μm; points_cache)
         @test loop isa Integer
+        # Only the vertices: no interior point or pole of the spline is left in the model
+        @test length(gmsh.model.occ.getEntities(0)) == 4
         gmsh.finalize()
     end
 
@@ -826,6 +828,42 @@ end
         end
     end
 
+    @testset "forms metal group with prerender_ops, keeping the pieces of a cut arc" begin
+        # The circle overhangs the ground's edge x = 100 μm, so the difference cuts it there
+        cs = CoordinateSystem("test")
+        place!(cs, centered(Rectangle(200μm, 200μm)), :writeable_area)
+        place!(cs, Circle(Point(110.0μm, 0.0μm), 40μm), :metal_negative)
+        target = SolidModelTarget(
+            tech;
+            simulation=true,
+            prerender_ops=[(
+                "metal",
+                difference_geom2d!,
+                ("writeable_area", "metal_negative")
+            )],
+            retained_physical_groups=[("metal", 2)]
+        )
+        sm = SolidModel("conformal_cut_arc"; overwrite=true)
+        SolidModels.set_gmsh_option("General.Verbosity", 0)
+        try
+            @test_nowarn render_conformal!(sm, schematic_of(cs), target)
+            # The notch is two native arcs, split at the circle's leftmost point, that end
+            # exactly on the edge
+            curves = gmsh.model.getEntities(1)
+            @test count(((d, t),) -> gmsh.model.getType(d, t) == "Circle", curves) == 2
+            y_cut = sqrt(40^2 - 10^2)
+            vertices = [
+                gmsh.model.getValue(0, t, Float64[]) for (_, t) in gmsh.model.getEntities(0)
+            ]
+            @test any(v -> isapprox(v, [100, y_cut, 0]; atol=1e-9), vertices)
+            @test any(v -> isapprox(v, [100, -y_cut, 0]; atol=1e-9), vertices)
+            notch_area = 40^2 * acos(10 / 40) - 10 * y_cut
+            @test occ_area(sm, "metal") ≈ 200^2 - notch_area rtol = 1e-9
+        finally
+            gmsh.finalize()
+        end
+    end
+
     @testset "renders into its own model when another is current" begin
         sch, target = conformal_target_schematic()
         sm = SolidModel("conformal_own"; overwrite=true)
@@ -1350,5 +1388,170 @@ end
         )
     finally
         gmsh.finalize()
+    end
+end
+
+@testitem "render_conformal! emits BSplines before other curves" setup =
+    [CommonTestSetup, QuietGmshSetup] begin
+    using DeviceLayout.Curvilinear: CurvilinearPolygon
+    using DeviceLayout.SolidModels:
+        ConformalRenderContext, ConformalRender, render_conformal!
+    const gmsh = SolidModels.gmsh
+    # Curves (type, end vertices, parametric midpoint), face areas and point count, by value
+    function summary()
+        r(x) = round.(x; digits=6)
+        curves = map(gmsh.model.getEntities(1)) do (_, c)
+            lo, hi = gmsh.model.getParametrizationBounds(1, c)
+            ends = [
+                r(gmsh.model.getValue(0, abs(v), Float64[])) for
+                (_, v) in gmsh.model.getBoundary([(1, c)], false, false, false)
+            ]
+            mid = r(gmsh.model.getValue(1, c, [(lo[1] + hi[1]) / 2]))
+            return (gmsh.model.getType(1, c), sort(ends), mid)
+        end
+        areas = [r(gmsh.model.occ.getMass(2, f)) for (_, f) in gmsh.model.getEntities(2)]
+        return sort(curves), sort(areas), length(gmsh.model.getEntities(0))
+    end
+    # `render_conformal!` without its BSpline pre-pass
+    function render_in_order!(sm, cs)
+        ctx = ConformalRenderContext()
+        return SolidModels._render_orchestrator!(
+            sm,
+            cs;
+            (emit!)=(els, meta, k; zmap, points_cache, kwargs...) ->
+                ConformalRender._add_conformal!(
+                    ctx,
+                    els,
+                    meta,
+                    k;
+                    zmap,
+                    points_cache,
+                    kwargs...
+                ),
+            (fragment!)=(_sm; kwargs...) -> nothing
+        )
+    end
+
+    @testset "Same model" begin
+        # A CPW route with straight, turn and BSpline segments, next to a rectangle
+        cs = CoordinateSystem("prepass", nm)
+        place!(cs, centered(Rectangle(20μm, 20μm)), :pad)
+        pa = Path(Point(0.0μm, 20.0μm), α0=0°)
+        straight!(pa, 20μm, Paths.SimpleCPW(2.0μm, 1.0μm))
+        turn!(pa, 90°, 10μm)
+        bspline!(pa, [Point(60.0μm, 80.0μm)], 0°; endpoints_speed=60μm)
+        straight!(pa, 20μm)
+        place!(cs, pa, :cpw)
+        models = map((render_conformal!, render_in_order!)) do render
+            sm = SolidModel("prepass"; overwrite=true)
+            render(sm, cs)
+            s = summary()
+            gmsh.finalize()
+            return s
+        end
+        @test models[1] == models[2]
+        @test count(c -> c[1] == "BSpline", first(models[1])) > 0
+    end
+
+    @testset "A line and a spline on the same end vertices" begin
+        # Two faces whose shared boundary is a line in the first and a two-point BSpline on
+        # the same vertices in the second (violating precondition 2). Their midpoints are
+        # 2.5 μm apart, so both are kept.
+        corners = [
+            Point(0.0μm, -40.0μm),
+            Point(30.0μm, -40.0μm),
+            Point(30.0μm, -20.0μm),
+            Point(0.0μm, -20.0μm)
+        ]
+        bulge = Paths.BSpline(
+            [corners[4], corners[3]],
+            Point(30.0μm, 10.0μm),
+            Point(30.0μm, -10.0μm)
+        )
+        cs = CoordinateSystem("lens", nm)
+        place!(cs, CurvilinearPolygon(corners), :a)
+        place!(
+            cs,
+            CurvilinearPolygon(
+                [corners[4], corners[3], Point(30.0μm, 0.0μm), Point(0.0μm, 0.0μm)],
+                [bulge],
+                [1]
+            ),
+            :b
+        )
+        sm = SolidModel("lens"; overwrite=true)
+        render_conformal!(sm, cs)
+        ends = sort([
+            round.([ustrip(μm, getx(q)), ustrip(μm, gety(q)), 0.0]; digits=6) for
+            q in corners[3:4]
+        ])
+        @test sort([c[1] for c in first(summary()) if c[2] == ends]) == ["BSpline", "Line"]
+        gmsh.finalize()
+    end
+
+    @testset "Faces bounded by a spline and another curve on the same end vertices" begin
+        # A D shape, a straight edge and a parabolic bulge of area 150 μm², with either edge
+        # first; and a lens of two bulges. Neither the line nor the other bulge may merge
+        # into a bulge, whichever is emitted first.
+        a, b = Point(0.0μm, 0.0μm), Point(30.0μm, 0.0μm)
+        upper = Paths.BSpline([b, a], Point(-30.0μm, 30.0μm), Point(-30.0μm, -30.0μm))
+        lower = Paths.BSpline([a, b], Point(30.0μm, -30.0μm), Point(30.0μm, 30.0μm))
+        faces = [
+            (CurvilinearPolygon([a, b], [upper], [2]), ["BSpline", "Line"], 150.0),
+            (CurvilinearPolygon([b, a], [upper], [1]), ["BSpline", "Line"], 150.0),
+            (
+                CurvilinearPolygon([a, b], [lower, upper], [1, 2]),
+                ["BSpline", "BSpline"],
+                300.0
+            )
+        ]
+        for (cp, types, area) in faces, render in (render_conformal!, render_in_order!)
+            cs = CoordinateSystem("two_curves", nm)
+            place!(cs, cp, :a)
+            sm = SolidModel("two_curves"; overwrite=true)
+            render(sm, cs)
+            curves, areas, npoints = summary()
+            @test first.(curves) == types
+            @test areas ≈ [area]
+            @test npoints == 2
+            gmsh.finalize()
+        end
+    end
+
+    @testset "Neighbors on both sides of a lens" begin
+        # Each neighbor has its side of the lens reversed. A reversed BSpline's poles can differ
+        # from the original's in the last bits, so the neighbor has to find its side by
+        # midpoint, among both curves on the lens's end vertices.
+        a, b = Point(0.0μm, 0.0μm), Point(30.0μm, 0.0μm)
+        upper = Paths.BSpline([b, a], Point(-30.0μm, 30.0μm), Point(-30.0μm, -20.0μm))
+        lower = Paths.BSpline([a, b], Point(30.0μm, -20.0μm), Point(30.0μm, 40.0μm))
+        faces = [
+            CurvilinearPolygon([a, b], [lower, upper], [1, 2]),
+            CurvilinearPolygon(
+                [a, b, Point(30.0μm, 20.0μm), Point(0.0μm, 20.0μm)],
+                [Paths.reverse(upper)],
+                [1]
+            ),
+            CurvilinearPolygon(
+                [b, a, Point(0.0μm, -20.0μm), Point(30.0μm, -20.0μm)],
+                [Paths.reverse(lower)],
+                [1]
+            )
+        ]
+        for render in (render_conformal!, render_in_order!)
+            cs = CoordinateSystem("lens_neighbors", nm)
+            for f in faces
+                place!(cs, f, :a)
+            end
+            sm = SolidModel("lens_neighbors"; overwrite=true)
+            render(sm, cs)
+            curves, areas, npoints = summary()
+            # Two bulges, shared with the neighbors, and three lines for each neighbor
+            @test count(c -> c[1] == "BSpline", curves) == 2
+            @test length(curves) == 8
+            @test areas ≈ [275.0, 450.0, 475.0]
+            @test npoints == 6
+            gmsh.finalize()
+        end
     end
 end

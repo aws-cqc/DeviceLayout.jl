@@ -3,7 +3,7 @@
 # The boundary loops of the entities that a layout renders, with their planes and
 # extrusions, in STP_UNIT.
 
-import Clipper
+import DeviceLayout.Clipper
 import DeviceLayout: clip
 import DeviceLayout.Polygons: _all_contours
 
