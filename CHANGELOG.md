@@ -23,8 +23,10 @@ The format of this changelog is based on
     is not the derivative, for example when a parameter changes the layout's topology or
     the shape of a curve other than a line or an arc, such as a B-spline. A method taking a
     `SolidModelTarget` uses the target's layer mapping, z positions and extrusions, as
-    `render!` does. Adds DelaunayTriangulation.jl and the SparseArrays standard library as
-    dependencies.
+    `render!` does. `SolidModels.has_adaptive_curves` says which entities `to_polygons`
+    samples by shape, as their curves then may only move rigidly. Entity types from other
+    packages are taken to, unless they declare otherwise. Adds DelaunayTriangulation.jl and the
+    SparseArrays standard library as dependencies.
   - `SolidModels.morph_mesh` moves the nodes of a Gmsh mesh file (MSH 2.2 and 4.1, ASCII
     and binary), which Gmsh reads and writes, by a displacement, such as the
     `SolidModels.design_displacement` of a set of parameter changes, without re-meshing. It

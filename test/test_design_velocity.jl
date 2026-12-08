@@ -189,6 +189,67 @@ end
     @test iszero(dv.r(0.0, 0.0, 0.0))
 end
 
+@testitem "Design velocities of curves from other packages" setup =
+    [CommonTestSetup, DesignVelocitySetup] begin
+    # A region whose lower side is a quadratic B-spline, as an entity type of this test. Its
+    # `to_polygons` samples each part of the spline by its shape, one step for a straight
+    # part, or in `pieces` equal steps of the part's parameter.
+    struct SplineSide{T} <: DeviceLayout.GeometryEntity{T}
+        ctrl::Vector{Point{T}}
+        top::T
+    end
+    SplineSide(ctrl, top) = SplineSide{typeof(1.0μm)}(ctrl, top)
+    function DeviceLayout.to_polygons(
+        r::SplineSide{T};
+        atol=1.0nm,
+        pieces=nothing,
+        kwargs...
+    ) where {T}
+        pts = Point{T}[]
+        for i = 1:(length(r.ctrl) - 2)
+            b0, b1 = (r.ctrl[i] + r.ctrl[i + 1]) / 2, r.ctrl[i + 1]
+            b2 = (r.ctrl[i + 1] + r.ctrl[i + 2]) / 2
+            bend = b0 - 2 * b1 + b2
+            n = something(
+                pieces,
+                max(1, ceil(Int, sqrt(hypot(bend.x, bend.y) / (4 * atol))))
+            )
+            append!(
+                pts,
+                [(1 - t)^2 * b0 + 2t * (1 - t) * b1 + t^2 * b2 for t in (0:(n - 1)) ./ n]
+            )
+        end
+        push!(pts, (r.ctrl[end - 1] + r.ctrl[end]) / 2)
+        push!(pts, Point(pts[end].x, r.top), Point(pts[1].x, r.top))
+        return Polygon(pts)
+    end
+    DeviceLayout.transform(r::SplineSide, f::DeviceLayout.Transformation) =
+        SplineSide(f.(r.ctrl), r.top)
+    Base.convert(::Type{DeviceLayout.GeometryEntity{T}}, r::SplineSide) where {T} =
+        SplineSide{T}(convert.(Point{T}, r.ctrl), convert(T, r.top))
+    # The height h of the middle control point raises the side by its basis function: 0.5 at
+    # x = 60 and 100 μm, the ends of the middle part, and 0.75 in its middle.
+    function region(p)
+        cs = CoordinateSystem("region", nm)
+        ctrl = [Point(40.0μm * j, j == 2 ? p.h : 0.0μm) for j = 0:4]
+        place!(cs, SplineSide(ctrl, 30.0μm), SemanticMeta(:region))
+        return cs
+    end
+    zlimits = (-10μm, 10μm)
+    # Its curves are taken to be sampled by shape, so h may not change their shape...
+    @test_throws r"has_adaptive_curves" SM.design_velocities(region, (h=0.0μm,); zlimits)
+    # ...nor when it says so, while with a fixed number of steps the field follows the spline.
+    SM.has_adaptive_curves(::SplineSide; pieces=nothing, kwargs...) = isnothing(pieces)
+    @test_throws r"has_adaptive_curves" SM.design_velocities(region, (h=0.0μm,); zlimits)
+    dv = SM.design_velocities(region, (h=0.0μm,); zlimits, pieces=16)
+    @test dv.h(60.0, 0.0, 0.0) ≈ [0, 0.5, 0] atol = 1e-9
+    @test dv.h(80.0, 0.0, 0.0) ≈ [0, 0.75, 0] atol = 1e-3
+    # Entities in a vector take the keywords too.
+    ellipse = Ellipse(Point(0.0μm, 0.0μm), (10.0μm, 5.0μm), 0.0°)
+    @test SM.has_adaptive_curves([ellipse])
+    @test !SM.has_adaptive_curves([ellipse]; Δθ=1°)
+end
+
 @testitem "Design velocities of extrusions that touch other geometry" setup =
     [CommonTestSetup, DesignVelocitySetup] begin
     # A flip chip, as with ExamplePDK's bumps: a bump extruded from the bottom chip at z = 0

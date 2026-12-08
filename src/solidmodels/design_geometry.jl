@@ -13,10 +13,11 @@ struct _LayoutEntity
     z::Float64
     thickness::Float64
     loops::Vector{Matrix{Float64}} # 2 × n vertices of each boundary loop, in STP_UNIT
-    # Whether the entity has curves other than lines and arcs. These, such as B-splines, are
-    # discretized adaptively, so their vertices follow points of the curve only when it
-    # moves rigidly.
+    # Whether `to_polygons` places the vertices of the entity's curves by their shape, as for
+    # B-splines, so that its vertices follow points of its curves only when it moves rigidly
+    # (`has_adaptive_curves`), and the type of the entity.
     adaptive::Bool
+    type::Type
 end
 
 function _layout_entities(cs, map_meta, zmap, thickness; kwargs...)
@@ -39,7 +40,8 @@ function _layout_entities(cs, map_meta, zmap, thickness; kwargs...)
                 _stp_float(zmap(m)),
                 _stp_float(thickness(m)),
                 loops,
-                _has_adaptive_curves(e; kwargs...)
+                has_adaptive_curves(e; kwargs...),
+                _entity_type(e)
             )
         )
     end
@@ -81,19 +83,52 @@ function _boundary_loops(e::GeometryEntity; kwargs...)
     return loops
 end
 
-# Whether `e` has curves that `to_polygons` discretizes adaptively: all but lines and arcs.
-_has_adaptive_curves(e; kwargs...) = false
-_has_adaptive_curves(e::StyledEntity; kwargs...) = _has_adaptive_curves(e.ent; kwargs...)
-_has_adaptive_curves(e::AbstractVector; kwargs...) = any(_has_adaptive_curves, e)
+"""
+    has_adaptive_curves(entity; kwargs...)
+
+Whether `to_polygons(entity; kwargs...)` places the vertices of the curves of `entity` by
+their shape, so that a vertex is not the same point of a curve once a parameter changes the
+curve's shape. [`SolidModels.design_velocities`](@ref) then lets parameters move the entity
+only rigidly: the central difference of a vertex would slide along its curve, and the field,
+which is linear between vertices, could miss how the curve bends between them.
+
+DeviceLayout answers for its own entity types: `true` for B-splines, tapered offsets, and
+ellipses that are not circles unless `Δθ` is given, and `false` for polygons, lines and arcs.
+Entity types from other packages are taken to place their vertices by shape. One that has no
+curves, or whose `to_polygons` samples them at values of their parameters that do not depend
+on the design, such as a fixed number of steps per segment, declares it with a method that
+returns `false`. The method may depend on the keyword arguments that `design_velocities`
+passes on to `to_polygons`:
+
+```julia
+SolidModels.has_adaptive_curves(::MyEntity; steps=nothing, kwargs...) = isnothing(steps)
+```
+
+Between vertices the field is linear, so the error of such a fixed sampling falls as the square
+of the number of steps.
+"""
+has_adaptive_curves(e; kwargs...) = !_devicelayout_type(typeof(e))
+has_adaptive_curves(e::StyledEntity; kwargs...) = has_adaptive_curves(e.ent; kwargs...)
+has_adaptive_curves(e::AbstractVector; kwargs...) =
+    any(x -> has_adaptive_curves(x; kwargs...), e)
 # A path node's edges are the curves of `pathtopolys`: the offsets of a turn, for example, are
 # arcs for a constant width but not for a taper.
-_has_adaptive_curves(e::Paths.Node; kwargs...) =
-    _has_adaptive_curves(DeviceLayout.pathtopolys(e))
-_has_adaptive_curves(e::CurvilinearPolygon; kwargs...) = any(_is_adaptive, e.curves)
-_has_adaptive_curves(e::CurvilinearRegion; kwargs...) =
-    _has_adaptive_curves(e.exterior) || any(_has_adaptive_curves, e.holes)
-_has_adaptive_curves(e::Ellipse; Δθ=nothing, kwargs...) =
+has_adaptive_curves(e::Paths.Node; kwargs...) =
+    has_adaptive_curves(DeviceLayout.pathtopolys(e); kwargs...)
+has_adaptive_curves(e::CurvilinearPolygon; kwargs...) = any(_is_adaptive, e.curves)
+has_adaptive_curves(e::CurvilinearRegion; kwargs...) =
+    has_adaptive_curves(e.exterior; kwargs...) ||
+    any(h -> has_adaptive_curves(h; kwargs...), e.holes)
+has_adaptive_curves(e::Ellipse; Δθ=nothing, kwargs...) =
     isnothing(Δθ) && !DeviceLayout.Polygons.iscircle(e)
+
+# Whether an entity type is DeviceLayout's own, whose discretization DeviceLayout knows.
+_devicelayout_type(T::Type) = Base.moduleroot(parentmodule(T)) === DeviceLayout
+
+# The type of an entity, inside its styles.
+_entity_type(e) = typeof(e)
+_entity_type(e::StyledEntity) = _entity_type(e.ent)
+
 _is_adaptive(::Paths.Segment) = true
 _is_adaptive(::Paths.Straight) = false
 _is_adaptive(::Paths.Turn) = false

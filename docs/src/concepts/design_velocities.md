@@ -72,10 +72,17 @@ The construction has three steps:
     parameters, and second order in `h` otherwise, as long as each vertex is the same point
     of the geometry at `p0 ± h`. Curves are discretized as by `to_polygons`: arcs uniformly
     in angle, so their vertices are the same points while their number is unchanged, and
-    other curves, such as B-splines, adaptively, so they may only move rigidly. With the
-    OpenCASCADE kernel, the solid model's curves are exact, and their velocities differ
-    from those of their discretization by about the discretization tolerance (`atol`, 1 nm
-    by default) over the radius of curvature.
+    other curves, such as B-splines, adaptively, so they may only move rigidly.
+    [`SolidModels.has_adaptive_curves`](@ref) says which entities sample their curves by
+    shape. Entity types from other packages are taken to, unless they declare a sampling
+    that does not depend on the design, such as a fixed number of steps per segment.
+    Between vertices the field is linear. With the OpenCASCADE kernel, the solid model's
+    curves are exact, and the velocities of arcs differ from those of their discretization
+    by about the discretization tolerance (`atol`, 1 nm by default) over the radius of
+    curvature, since an arc's velocity turns as its points do. A curve that a parameter
+    bends needs more vertices than its shape does: one edge is within `atol` of a straight
+    curve, but not of its velocity. With a fixed number of steps, the error falls as its
+    square.
  2. **In-plane fields.** The rendered geometry lies on planes: those of its sheets and of
     both ends of its extrusions. On each plane where geometry moves, the edges present on
     the plane in a rectangular window around the moving geometry, those of its sheets and
@@ -102,7 +109,8 @@ Rather than return a field that is not the derivative of the rendered geometry,
   - a step changes the layout's topology: the number of entities, boundary loops or
     vertices, or whether features touch;
   - a parameter changes the shape of a curve other than a line or an arc, such as a
-    B-spline;
+    B-spline, or of an entity type from another package that does not declare a sampling of
+    its curves that does not depend on the design;
   - a moving edge crosses the window boundary;
   - a parameter changes the z or thickness of an entity (only in-plane velocities are
     supported);

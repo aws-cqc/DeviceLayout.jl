@@ -119,9 +119,14 @@ function _vertex_velocities(base, plus, minus, h, k)
     return velocities
 end
 
-_adaptive_error(k, b) = error(
-    "Cannot compute the design velocity of :$k: it changes the shape of a curve on layer $(layer(b.meta)) that is not a line or an arc. Such curves, like B-splines, are discretized adaptively, so their vertices are not the same points of the curve at p0 ± step, and they may only move rigidly."
-)
+function _adaptive_error(k, b)
+    _devicelayout_type(b.type) && error(
+        "Cannot compute the design velocity of :$k: it changes the shape of a curve on layer $(layer(b.meta)) that is not a line or an arc. Such curves, like B-splines, are discretized adaptively, so their vertices are not the same points of the curve at p0 ± step, and they may only move rigidly."
+    )
+    return error(
+        "Cannot compute the design velocity of :$k: it changes the shape of an entity of type $(nameof(b.type)) on layer $(layer(b.meta)), from another package, whose curves are taken to be discretized adaptively, so that their vertices are not the same points of the curves at p0 ± step. If `to_polygons` samples its curves at values of their parameters that do not depend on the design, or it has none, declare it with a method of `SolidModels.has_adaptive_curves` that returns `false`."
+    )
+end
 
 # Whether the vertex velocities `vel` of the loops `loops` are a rigid motion: a translation
 # and a rotation, fitted by least squares about the centroid. The tolerance is far above the
