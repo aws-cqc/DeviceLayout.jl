@@ -47,10 +47,8 @@ imported entities are positioned by:
     magnification / (x, y) translation) — the same transform produced by mating two `Hook`s;
  4. lifting by `z` in the out-of-plane direction (typically the target layer's top surface).
 
-The steps apply in this order, so `transform` and `z` place the flipped part exactly as they
-would place an unflipped one: the file's z = 0 plane lands at `z`, with the part's former top
-now facing down, and a point `(x, y)` of that plane, after scaling, goes to
-`transform(Point(x, -y))`. To flip about the y axis instead, `(x, y, z) -> (-x, y, -z)`,
+Because the flip comes first, `transform` and `z` place a flipped part as they would an
+unflipped one: the file's z = 0 plane lands at `z`. To flip about the y axis instead,
 combine `flip=true` with a 180° rotation in `transform`.
 
 The result is registered as a physical group named `groupname` (pass `groupname=nothing` to
@@ -530,10 +528,9 @@ The map is applied as separate OCC operations, each skipped when it is the ident
 OCC's general affine transform converts every surface to a BSpline. Rotation and translation
 keep analytic surfaces; reflection and scaling do not.
 
-`F` has determinant +1, so it is applied as `occ.rotate` by π about the x axis. Written as
-`occ.affineTransform` with diag(1, -1, -1), or as two `occ.mirror` calls, the same map goes
-through OCC's general transform, which turns cylinders and planes into BSplines and perturbs
-the volume (by about 1% for a cylinder).
+`F` is a rotation, so it is applied with `occ.rotate`: the same map through
+`occ.affineTransform` or two `occ.mirror` calls would turn planes and cylinders into
+BSplines.
 """
 function _place_imported!(
     dimtags,
@@ -548,9 +545,9 @@ function _place_imported!(
     DeviceLayout.xrefl(transform) && occ.mirror(dimtags, 0, 1, 0, 0)   # y -> -y
     m = DeviceLayout.mag(transform) * scale
     (m != 1 || scale != 1) && occ.dilate(dimtags, 0, 0, 0, m, m, scale)
-    # Upside down: (x, y, z) -> (x, -y, -z), a proper rotation, so OCC keeps the surfaces'
-    # analytic types. It acts in the part's own frame, before the in-plane rotation, so that
-    # `transform` places a flipped part the same way as an unflipped one.
+    # (x, y, z) -> (x, -y, -z) as a rotation, which keeps analytic surfaces. It acts in the
+    # part's own frame, before `R(φ)`, so `transform` places a flipped part like an
+    # unflipped one.
     flip && occ.rotate(dimtags, 0, 0, 0, 1, 0, 0, π)
     φ = ustrip(°, DeviceLayout.rotation(transform))
     iszero(mod(φ, 360)) || occ.rotate(dimtags, 0, 0, 0, 0, 0, 1, deg2rad(φ))
