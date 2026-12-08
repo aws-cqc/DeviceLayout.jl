@@ -10,6 +10,7 @@ together.
     SolidModels.DesignVelocity
     SolidModels.parameter_unit
     SolidModels.design_displacement
+    SolidModels.design_gradient
     SolidModels.DesignDisplacement
 ```
 

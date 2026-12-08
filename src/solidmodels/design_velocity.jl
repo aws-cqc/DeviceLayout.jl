@@ -169,6 +169,72 @@ function design_displacement(velocities, δp::NamedTuple)
     return DesignDisplacement([combined[m] for m in order])
 end
 
+"""
+    design_gradient(velocities, X, G)
+
+The derivatives ``dJ/dp = Σₖ gₖ ⋅ V(xₖ)`` of a quantity ``J`` with respect to the design
+parameters, from its gradient `G` with respect to the positions `X` of the nodes of a mesh:
+the transpose of evaluating the design velocities at the nodes, for solvers that return
+such a gradient instead of taking velocities.
+
+`velocities` is the `NamedTuple` of [`SolidModels.DesignVelocity`](@ref) returned by
+[`SolidModels.design_velocities`](@ref), or one `DesignVelocity`. `X` is a `3 × N` matrix of
+positions, in `STP_UNIT` unless they are `Unitful` lengths, and `G` the `3 × N` matrix of
+the gradient, in units of ``J`` per `STP_UNIT`, or a `3 × N × K` array of the gradients of
+`K` quantities. The result has the keys of `velocities`, or is a number for one
+`DesignVelocity`: the derivatives in units of ``J`` per
+[`SolidModels.parameter_unit`](@ref), or vectors of `K` of them.
+
+Each node is located once on the triangulation of each plane, so that the cost grows with
+the number of nodes plus the number of parameters times the size of the triangulations,
+rather than with their product as for `sum(G .* dv(X))` for each parameter `dv`.
+"""
+function design_gradient(velocities::NamedTuple, X::AbstractMatrix, G::AbstractArray)
+    return NamedTuple{keys(velocities)}(_design_gradient(values(velocities), X, G))
+end
+design_gradient(dv::DesignVelocity, X::AbstractMatrix, G::AbstractArray) =
+    only(_design_gradient((dv,), X, G))
+
+function _design_gradient(dvs, X, G)
+    size(X, 1) == 3 || throw(ArgumentError("expected a 3 × N matrix of points"))
+    (ndims(G) in (2, 3) && size(G, 1) == 3 && size(G, 2) == size(X, 2)) ||
+        throw(ArgumentError("expected a 3 × N or 3 × N × K gradient at the 3 × N points"))
+    K = size(G, 3)
+    # The gradient accumulated on the vertices of each triangulation, for each profile: at
+    # vertex i, the in-plane part of Σₖ ψ(zₖ) λᵢ(xₖ) gₖ.
+    H = IdDict{_PlaneMesh, Dict{NTuple{4, Float64}, Array{Float64, 3}}}()
+    for dv in dvs, pf in dv.planes
+        profiles = get!(Dict{NTuple{4, Float64}, Array{Float64, 3}}, H, pf.mesh)
+        key = (pf.slab..., pf.support...)
+        haskey(profiles, key) && continue
+        h = zeros(2, size(pf.mesh.points, 2), K)
+        for j in axes(X, 2)
+            ψ = _profile(pf, _stp_float(X[3, j]))
+            iszero(ψ) && continue
+            t, λ = _locate(pf.mesh, _stp_float(X[1, j]), _stp_float(X[2, j]))
+            iszero(t) && continue
+            for c = 1:3
+                i, w = pf.mesh.triangles[c, t], ψ * λ[c]
+                for q = 1:K
+                    h[1, i, q] += w * G[1, j, q]
+                    h[2, i, q] += w * G[2, j, q]
+                end
+            end
+        end
+        profiles[key] = h
+    end
+    return map(dvs) do dv
+        d = zeros(K)
+        for pf in dv.planes
+            h = H[pf.mesh][(pf.slab..., pf.support...)]
+            for q = 1:K, i in axes(pf.values, 2)
+                d[q] += pf.values[1, i] * h[1, i, q] + pf.values[2, i] * h[2, i, q]
+            end
+        end
+        return ndims(G) == 2 ? d[1] : d
+    end
+end
+
 ######## Construction
 
 """

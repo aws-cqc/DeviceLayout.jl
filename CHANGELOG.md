@@ -33,6 +33,10 @@ The format of this changelog is based on
   - `SolidModels.write_velocities` writes the design velocities at the nodes of a Gmsh mesh
     file as a CSV table, the input of solvers that compute shape sensitivities, such as the
     `"Velocities"` of Palace's `"Sensitivity"` configuration.
+  - `SolidModels.design_gradient` gives the derivatives with respect to the design
+    parameters from the gradient of a quantity at the nodes of a mesh, the output of solvers
+    such as Palace with `"Gradient"`, as the transpose of evaluating the design velocities
+    there, at a cost that grows with the number of nodes plus that of parameters.
 
 ## 1.22.0 (2026-11-16)
 

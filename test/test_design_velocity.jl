@@ -104,6 +104,29 @@ end
     @test isnothing(SM._align_loops([loop(100.0)], [loop(50.0)]))
 end
 
+@testitem "Design gradients" setup = [CommonTestSetup, DesignVelocitySetup] begin
+    import Random
+    # The derivatives from a gradient at the nodes of a mesh are those from the velocities
+    # at the nodes, for one plane and for the two planes of an extruded pad.
+    rng = Random.Xoshiro(1)
+    X = [800 .* rand(rng, 2, 2000) .- 400; 400 .* rand(rng, 1, 2000) .- 200]
+    G = randn(rng, 3, 2000, 2)
+    for thickness in (m -> 0μm, m -> layer(m) == :pad ? 50μm : 0μm)
+        dv = SM.design_velocities(pad_in_cutout, PAD_P0; thickness, zlimits=(-150μm, 150μm))
+        d = SM.design_gradient(dv, X, G)
+        @test keys(d) == keys(dv)
+        for k in keys(dv), q = 1:2
+            @test d[k][q] ≈ sum(G[:, :, q] .* dv[k](X)) rtol = 1e-12
+        end
+    end
+    # One velocity and one quantity, at positions with units.
+    dv = SM.design_velocities(pad_in_cutout, PAD_P0; zlimits=(-150μm, 150μm))
+    @test SM.design_gradient(dv.w, X .* μm, G[:, :, 1]) ≈ sum(G[:, :, 1] .* dv.w(X)) rtol =
+        1e-12
+    @test_throws ArgumentError SM.design_gradient(dv, X[1:2, :], G)
+    @test_throws ArgumentError SM.design_gradient(dv, X, G[:, 1:10, :])
+end
+
 @testitem "Design velocities of overlapping and touching geometry" setup =
     [CommonTestSetup, DesignVelocitySetup] begin
     # A rectangle moving diagonally across a fixed one: where their edges cross, the

@@ -154,6 +154,25 @@ with respect to each parameter. Palace evaluates the interpolant of the table at
 of the mesh it solves on, which move with it when the mesh file is morphed, so the
 derivatives are those of simulations on morphed meshes.
 
+## Gradients from a solver
+
+With many parameters, such as the control points of curves, a table holds three values per
+node for each parameter. A solver may instead return the gradient of each quantity at the
+nodes of its mesh, and [`SolidModels.design_gradient`](@ref) gives the derivatives from it,
+as the transpose of evaluating the velocities at the nodes:
+
+```julia
+# X: the 3 × N positions of the nodes, and G: the 3 × N gradient of a quantity there (or
+# 3 × N × K for K quantities), as the solver writes them
+dJ = SolidModels.design_gradient(dv, X, G) # (gap = ..., width = ...)
+```
+
+Each node is located once on the triangulation of each plane, so the cost grows with the
+number of nodes plus the number of parameters, rather than with their product. Palace writes
+such gradients with `"Gradient"` in its `"Sensitivity"` configuration. Its documentation
+gives the terms that the gradients leave out, from the geometry of its lumped ports and
+current sources.
+
 ## See also
 
   - [Solid Models](@ref concept-solidmodels) for the 2D-to-3D pipeline
