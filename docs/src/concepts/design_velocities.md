@@ -76,15 +76,19 @@ The construction has three steps:
     OpenCASCADE kernel, the solid model's curves are exact, and their velocities differ
     from those of their discretization by about the discretization tolerance (`atol`, 1 nm
     by default) over the radius of curvature.
- 2. **In-plane field.** All rendered edges in a rectangular window around the moving
-    geometry form a planar arrangement, like the fragmentation of the solid model: edges
-    are split where they cross or touch, and each crossing moves with the derivative of
-    the crossing point. A constrained triangulation of the window interpolates the edge
-    velocities harmonically. The field is zero on fixed edges and on the window boundary.
- 3. **Extrusion profile.** The in-plane field is extended in z by a profile that is 1 across
-    the moving geometry (and its extrusion, if any) and decreases linearly to 0 at the
-    nearest other plane of rendered geometry above and below, for example the bottom of the
-    substrate and the top of the simulation box. `zlimits` bounds it further.
+ 2. **In-plane fields.** The rendered geometry lies on planes: those of its sheets and of
+    both ends of its extrusions. On each plane where geometry moves, the edges present on
+    the plane in a rectangular window around the moving geometry, those of its sheets and
+    of the extrusions that start, end or pass through it, form a planar arrangement, like
+    the fragmentation of the solid model: edges are split where they cross or touch, and
+    each crossing moves with the derivative of the crossing point. A constrained
+    triangulation of the window interpolates the edge velocities harmonically. The field
+    is zero on fixed edges and on the window boundary.
+ 3. **Profile in z.** The fields of the planes are interpolated linearly in z between them:
+    each decreases linearly to 0 at the planes above and below it, for example the top of
+    the other chip, the bottom of the substrate or the top of the simulation box, and
+    `zlimits` bounds it further. An extrusion moves with its vertices on every plane it
+    meets, so that it moves rigidly, as a flip-chip bump between moving and fixed pads.
 
 The result is continuous, moves every rendered edge with the velocities of its vertices,
 and keeps planar interfaces planar. It is zero wherever the geometry is fixed: on fixed edges,
@@ -102,7 +106,7 @@ Rather than return a field that is not the derivative of the rendered geometry,
   - a moving edge crosses the window boundary;
   - a parameter changes the z or thickness of an entity (only in-plane velocities are
     supported);
-  - other rendered geometry lies inside a moving extrusion, for example because a
+  - other rendered geometry lies strictly inside a moving extrusion, for example because a
     simulation area centered on the layout's bounding box moves with its extent: center it
     on a fixed point instead;
   - nothing bounds the profile in z, in which case `zlimits` must be given.

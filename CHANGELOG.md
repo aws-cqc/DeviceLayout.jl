@@ -16,9 +16,9 @@ The format of this changelog is based on
     derivative of the rendered solid model's geometry with respect to the parameter as a
     `SolidModels.DesignVelocity`: a field over 3D space that can be evaluated at the nodes of
     any mesh of the model. It is built from the 2D layout by central differences of the
-    rendered vertices, a harmonic in-plane interpolation of the edge velocities on a
-    constrained triangulation of a window around the moving geometry, and an extrusion
-    profile in z. It fails rather than return a field that is not the derivative, for
+    rendered vertices, and harmonic interpolations of the edge velocities on each plane of
+    the geometry, on constrained triangulations of a window around the moving geometry,
+    interpolated linearly in z between the planes. It fails rather than return a field that is not the derivative, for
     example when a parameter changes the layout's topology or the shape of a curve other
     than a line or an arc, such as a B-spline. A method taking a
     `SolidModelTarget` uses the target's layer mapping, z positions and extrusions, as

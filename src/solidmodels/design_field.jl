@@ -142,13 +142,15 @@ function _on_window_boundary(win, p)
            abs(p[2] - ymax) <= tol
 end
 
+# The arrangement of the edges in the window of the entities present on the plane `z`, with
+# the velocities of their vertices.
 function _arrangement(base, vel, z, win)
     xmin, xmax, ymin, ymax = win
     arr = _Arrangement(win, max(xmax - xmin, ymax - ymin) / 1e4)
     np = length(vel)
     vertex_velocity(i, l, k) = vcat((v[i][l][:, k] for v in vel)...)
     for (i, e) in enumerate(base)
-        (_onplane(e, z) && _bbox_overlaps(e.loops, win)) || continue
+        (_present(e, z) && _bbox_overlaps(e.loops, win)) || continue
         for (l, loop) in enumerate(e.loops)
             n = size(loop, 2)
             for k = 1:n
@@ -297,6 +299,8 @@ function _on_segment(E, P, Q)
     return t
 end
 
+# The triangulation of the window and the in-plane field of each parameter on it that moves
+# the geometry present on the plane `z`.
 function _plane_velocity(base, vel, z, win, triangle_size, min_angle)
     np = length(vel)
     arr = _arrangement(base, vel, z, win)

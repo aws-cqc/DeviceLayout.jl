@@ -8,14 +8,14 @@
 #   - boundary derivatives (design_derivatives.jl): the velocities of their vertices;
 #   - the in-plane field (design_field.jl): a harmonic interpolation of the vertex
 #     velocities on a constrained triangulation of a window around the moving geometry;
-#   - the design velocity (this file): the in-plane field of each moving plane, extended
-#     into 3D by an extrusion profile in z.
+#   - the design velocity (this file): the in-plane fields of the planes of the geometry,
+#     interpolated linearly in z between them.
 
 import Unitful
 import DeviceLayout: Rectangle, lowerleft, upperright
 
-# The in-plane field of one parameter on one plane, and its extrusion profile: 1 for z in
-# `slab`, linear to 0 at `support`, 0 beyond.
+# The in-plane field of one parameter on one plane, and its profile in z: 1 for z in `slab`
+# (the plane), linear to 0 at `support` (the planes next to it), 0 beyond.
 struct _PlaneField
     mesh::_PlaneMesh
     slab::NTuple{2, Float64}
@@ -39,10 +39,11 @@ Coordinates are in `SolidModels.STP_UNIT` (μm), the units of meshes exported by
 `SolidModel`, unless they are `Unitful` lengths. ``V`` is dimensionless for a length
 parameter and in `STP_UNIT` per `SolidModels.parameter_unit(dv)` otherwise.
 
-``V`` is the harmonic interpolation, in the plane of the moving geometry, of the velocities
-of all rendered edges in a rectangular window around it, times an extrusion profile in z. It
-is zero on fixed edges, on the window boundary, outside the window and beyond the profile's
-support. It has no z component, so planar interfaces stay planar.
+On each plane of the rendered geometry where it moves, ``V`` is the harmonic interpolation
+of the velocities of the edges on the plane in a rectangular window around the moving
+geometry, and it is interpolated linearly in z between the planes. It is zero on fixed
+edges, on the window boundary, outside the window and beyond the planes next to the moving
+geometry. It has no z component, so planar interfaces stay planar.
 """
 struct DesignVelocity
     parameter::Symbol
@@ -206,11 +207,12 @@ simulation-only geometry). `thickness(m)` is the signed distance by which entiti
 metadata `m` are extruded in z (zero for sheets).
 
 The velocity of every vertex of the rendered geometry is computed by central differences.
-Every rendered edge in a window around the moving geometry constrains an in-plane field,
-which interpolates the edge velocities harmonically and vanishes on the window boundary.
-The field is extended in z by a profile that is 1 across the moving entities (and their
-extrusion) and decreases linearly to 0 at the nearest other plane of rendered geometry above
-and below, or at `zlimits` if nearer.
+The rendered geometry lies on planes, those of its sheets and of both ends of its
+extrusions. On each plane where geometry moves, the edges on the plane in a window around
+the moving geometry constrain an in-plane field, which interpolates their velocities
+harmonically and vanishes on the window boundary. The fields are interpolated linearly in z
+between the planes: each decreases to 0 at the planes above and below it, or at `zlimits`
+if nearer.
 
 # Keywords
 
@@ -269,7 +271,8 @@ function design_velocities(
 end
 
 # The design velocities of the parameters `names` that extend the vertex velocities of the
-# geometry `base`: the in-plane field of each moving plane, and its extrusion profile.
+# geometry `base`: the in-plane field of each plane of the geometry where it moves, and its
+# profile in z.
 function _design_velocities(
     names,
     units,
@@ -284,15 +287,17 @@ function _design_velocities(
     win = _velocity_window(base, velocities, window, margin)
     zlo, zhi = _stp_float(zlimits[1]), _stp_float(zlimits[2])
     zlo < zhi || throw(ArgumentError("zlimits must be increasing, got $zlimits"))
-    planes = _moving_planes(base, velocities)
+    moves = [_entity_moves(velocities, i) for i in eachindex(base)]
+    _check_moving_extrusions(base, moves, win)
+    levels = _levels(base, win)
     fields = [_PlaneField[] for _ in names]
-    for plane in planes
-        slab, support = _plane_profile(base, velocities, plane, win, zlo, zhi)
-        mesh, values =
-            _plane_velocity(base, velocities, plane, win, triangle_size, min_angle)
+    for (k, z) in enumerate(levels)
+        any(i -> moves[i] && _present(base[i], z), eachindex(base)) || continue
+        support = _level_support(levels, k, zlo, zhi)
+        mesh, values = _plane_velocity(base, velocities, z, win, triangle_size, min_angle)
         for j in eachindex(names)
             any(!iszero, values[j]) || continue
-            push!(fields[j], _PlaneField(mesh, slab, support, values[j]))
+            push!(fields[j], _PlaneField(mesh, (z, z), support, values[j]))
         end
     end
     return NamedTuple{names}(
@@ -354,39 +359,58 @@ end
 
 _entity_moves(vel, i) = any(any(!iszero, l) for v in vel for l in v[i])
 
-# The planes (z values) of entities with moving vertices.
-function _moving_planes(base, vel)
-    planes = Float64[]
-    for (i, e) in enumerate(base)
-        _entity_moves(vel, i) || continue
-        any(z -> abs(z - e.z) <= VELOCITY_MERGE_ATOL, planes) || push!(planes, e.z)
-    end
-    return sort!(planes)
-end
-
-_onplane(e::_LayoutEntity, z) = abs(e.z - z) <= VELOCITY_MERGE_ATOL
-
-function _plane_profile(base, vel, z, win, zlo, zhi)
-    # The profile is 1 across the extrusions of the moving entities on the plane.
-    a, b = z, z
-    moving = Symbol[]
-    for (i, e) in enumerate(base)
-        (_onplane(e, z) && _entity_moves(vel, i)) || continue
-        a, b = min(a, e.z + e.thickness), max(b, e.z + e.thickness)
-        layer(e.meta) in moving || push!(moving, layer(e.meta))
-    end
-    below, above = zlo, zhi
+# The planes (z values) of the rendered geometry in the window: those of the sheets and of
+# both ends of the extrusions.
+function _levels(base, win)
+    levels = Float64[]
     for e in base
         _bbox_overlaps(e.loops, win) || continue
         for w in (e.z, e.z + e.thickness)
-            if w < a - VELOCITY_MERGE_ATOL
-                below = max(below, w)
-            elseif w > b + VELOCITY_MERGE_ATOL
-                above = min(above, w)
-            elseif !_onplane(e, z) && a + VELOCITY_MERGE_ATOL < w < b - VELOCITY_MERGE_ATOL
+            any(z -> abs(z - w) <= VELOCITY_MERGE_ATOL, levels) || push!(levels, w)
+        end
+    end
+    return sort!(levels)
+end
+
+# Whether an entity is present on the plane `z`: a sheet on it, or an extrusion that starts,
+# ends or passes through it.
+_present(e::_LayoutEntity, z) =
+    min(e.z, e.z + e.thickness) - VELOCITY_MERGE_ATOL <=
+    z <=
+    max(e.z, e.z + e.thickness) + VELOCITY_MERGE_ATOL
+
+# The support of the profile of the plane `levels[k]`, which decreases linearly to 0 at the
+# planes below and above it, within `zlimits`, so that the fields of the planes are
+# interpolated linearly in z between them.
+function _level_support(levels, k, zlo, zhi)
+    z = levels[k]
+    (zlo <= z <= zhi) ||
+        error("The moving geometry at z = $z is outside zlimits = ($zlo, $zhi)")
+    below = k > 1 ? max(zlo, levels[k - 1]) : zlo
+    above = k < length(levels) ? min(zhi, levels[k + 1]) : zhi
+    (isfinite(below) && isfinite(above)) || error(
+        "No rendered geometry bounds the design velocity of the plane z = $z " *
+        (isfinite(below) ? "above" : "below") *
+        "; pass `zlimits`."
+    )
+    return below, above
+end
+
+# Moving extrusions may contain no rendered geometry other than that on their own plane: such
+# an extrusion is most often an area centered on the layout's bounding box, which moves with
+# its extent. `moves[i]` is whether entity `i` moves.
+function _check_moving_extrusions(base, moves, win)
+    for (i, e) in enumerate(base)
+        (moves[i] && !iszero(e.thickness)) || continue
+        a, b = minmax(e.z, e.z + e.thickness)
+        for o in base
+            (abs(o.z - e.z) <= VELOCITY_MERGE_ATOL || !_bbox_overlaps(o.loops, win)) &&
+                continue
+            for w in (o.z, o.z + o.thickness)
+                a + VELOCITY_MERGE_ATOL < w < b - VELOCITY_MERGE_ATOL || continue
                 error(
-                    "Rendered geometry on layer $(layer(e.meta)) at z = $w lies within the " *
-                    "extrusion from z = $a to $b of moving geometry on layers $(join(moving, ", ")); " *
+                    "Rendered geometry on layer $(layer(o.meta)) at z = $w lies within the " *
+                    "extrusion from z = $a to $b of moving geometry on layer $(layer(e.meta)); " *
                     "only sheets and extrusions that contain no other geometry can move. " *
                     "Should these layers move with the parameter? An area centered on the " *
                     "layout's bounding box, for example, moves with its extent."
@@ -394,12 +418,4 @@ function _plane_profile(base, vel, z, win, zlo, zhi)
             end
         end
     end
-    (zlo <= a && b <= zhi) ||
-        error("The moving geometry at z = $z is outside zlimits = ($zlo, $zhi)")
-    (isfinite(below) && isfinite(above)) || error(
-        "No rendered geometry bounds the design velocity of the plane z = $z " *
-        (isfinite(below) ? "above" : "below") *
-        "; pass `zlimits`."
-    )
-    return (a, b), (below, above)
 end

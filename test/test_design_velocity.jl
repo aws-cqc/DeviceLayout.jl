@@ -158,6 +158,75 @@ end
     @test iszero(dv.r(0.0, 0.0, 0.0))
 end
 
+@testitem "Design velocities of extrusions that touch other geometry" setup =
+    [CommonTestSetup, DesignVelocitySetup] begin
+    # A flip chip, as with ExamplePDK's bumps: a bump extruded from the bottom chip at z = 0
+    # to the top chip at z = 10 μm, and a pad on each chip. `t` widens the top pad, `x` moves
+    # the bump, and `s` moves the bump and the top pad's right edge together. The bump moves
+    # with its vertices on both planes, so it moves rigidly, and the geometry of each plane
+    # constrains only its own field.
+    function flipchip(p)
+        cs = CoordinateSystem("flipchip", nm)
+        render!(cs, centered(Rectangle(600μm, 400μm)), SemanticMeta(:cutout))
+        render!(cs, centered(Rectangle(600μm, 400μm)), SemanticMeta(:topcutout))
+        render!(cs, centered(Rectangle(100μm, 100μm)), SemanticMeta(:pad))
+        render!(
+            cs,
+            Rectangle(Point(-20μm + p.x + p.s, -20μm), Point(20μm + p.x + p.s, 20μm)),
+            SemanticMeta(:bump)
+        )
+        render!(
+            cs,
+            Rectangle(Point(-30μm - p.t / 2, -30μm), Point(30μm + p.t / 2 + p.s, 30μm)),
+            SemanticMeta(:toppad)
+        )
+        return cs
+    end
+    chips = (
+        zmap=m -> layer(m) in (:toppad, :topcutout) ? 10μm : 0μm,
+        thickness=m -> layer(m) == :bump ? 10μm : 0μm,
+        zlimits=(-100μm, 110μm)
+    )
+    dv = SM.design_velocities(flipchip, (x=0.0μm, t=0.0μm, s=0.0μm); chips...)
+    for z in (0.0, 5.0, 10.0)
+        # The fixed bump that lands on the moving top pad's plane stays fixed.
+        @test dv.t(20.0, 0.0, z) ≈ zeros(3) atol = 1e-9
+        # The moving bump moves rigidly, and the fixed pads that it touches stay fixed.
+        @test dv.x(20.0, 0.0, z) ≈ [1, 0, 0] atol = 1e-9
+        # The bump and the top pad's edge that move together.
+        @test dv.s(20.0, 0.0, z) ≈ [1, 0, 0] atol = 1e-9
+    end
+    @test dv.t(30.0, 0.0, 10.0) ≈ [0.5, 0, 0] atol = 1e-9
+    @test dv.x(30.0, 0.0, 10.0) ≈ zeros(3) atol = 1e-9
+    @test dv.x(50.0, 0.0, 0.0) ≈ zeros(3) atol = 1e-9
+    @test dv.s(30.0, 0.0, 10.0) ≈ [1, 0, 0] atol = 1e-9
+    @test dv.s(50.0, 0.0, 0.0) ≈ zeros(3) atol = 1e-9
+    # Each plane where geometry moves has its field, interpolated linearly in z between the
+    # planes.
+    @test [pf.slab for pf in dv.s.planes] == [(0.0, 0.0), (10.0, 10.0)]
+    @test [pf.support for pf in dv.s.planes] == [(-100.0, 10.0), (0.0, 110.0)]
+    @test only(dv.t.planes).support == (0.0, 110.0)
+    # Pads aligned on both chips, which touch only in projection.
+    function aligned(p)
+        cs = CoordinateSystem("aligned", nm)
+        render!(cs, centered(Rectangle(600μm, 400μm)), SemanticMeta(:cutout))
+        render!(cs, centered(Rectangle(600μm, 400μm)), SemanticMeta(:topcutout))
+        render!(cs, centered(Rectangle(60μm, 60μm)), SemanticMeta(:pad))
+        render!(
+            cs,
+            Rectangle(Point(-20μm + p.x, -20μm), Point(20μm + p.x, 20μm)),
+            SemanticMeta(:bump)
+        )
+        render!(cs, centered(Rectangle(60μm + p.t, 60μm)), SemanticMeta(:toppad))
+        return cs
+    end
+    da = SM.design_velocities(aligned, (x=0.0μm, t=0.0μm); chips...)
+    @test da.t(30.0, 0.0, 10.0) ≈ [0.5, 0, 0] atol = 1e-9
+    @test da.t(30.0, 0.0, 0.0) ≈ zeros(3) atol = 1e-9
+    @test da.x(20.0, 0.0, 5.0) ≈ [1, 0, 0] atol = 1e-9
+    @test da.x(30.0, 0.0, 10.0) ≈ zeros(3) atol = 1e-9
+end
+
 @testitem "Design velocities of curves" setup = [CommonTestSetup, DesignVelocitySetup] begin
     # A B-spline trace, which `x0` translates and `y1` reshapes.
     function trace(p)
@@ -363,6 +432,57 @@ end
     dz =
         SM.design_velocities(qubit, p0, target; parameters=(:gap,), zlimits=(-150μm, 150μm))
     @test only(dz.gap.planes).support == (-150.0, 150.0)
+end
+
+@testitem "Design velocities from a flip-chip SolidModelTarget" setup = [CommonTestSetup] begin
+    using .SchematicDrivenLayout
+    import .SchematicDrivenLayout.ExamplePDK
+    import .SchematicDrivenLayout.ExamplePDK: LayerVocabulary
+    const SM = DeviceLayout.SolidModels
+    # A bump from a pad on the bottom chip to a pad on the top chip of ExamplePDK's flip-chip
+    # target. `x` moves the bump, and `t` widens the top pad.
+    function chips(p)
+        g = SchematicGraph("flipchip")
+        floorplan = plan(g)
+        cs = floorplan.coordinate_system
+        render!(cs, centered(Rectangle(600μm, 400μm)), LayerVocabulary.METAL_NEGATIVE)
+        render!(cs, centered(Rectangle(100μm, 100μm)), LayerVocabulary.METAL_POSITIVE)
+        render!(
+            cs,
+            centered(Rectangle(600μm, 400μm)),
+            facing(LayerVocabulary.METAL_NEGATIVE)
+        )
+        render!(
+            cs,
+            centered(Rectangle(60μm + p.t, 60μm)),
+            facing(LayerVocabulary.METAL_POSITIVE)
+        )
+        render!(
+            cs,
+            Rectangle(Point(-20μm + p.x, -20μm), Point(20μm + p.x, 20μm)),
+            SemanticMeta(:bump)
+        )
+        area = centered(Rectangle(2mm, 2mm))
+        render!(cs, area, LayerVocabulary.SIMULATED_AREA)
+        for m in (LayerVocabulary.WRITEABLE_AREA, LayerVocabulary.CHIP_AREA)
+            render!(cs, area, m)
+            render!(cs, area, facing(m))
+        end
+        check!(floorplan)
+        return floorplan
+    end
+    target = ExamplePDK.flipchip_solidmodel_target()
+    dv = SM.design_velocities(chips, (x=0.0μm, t=0.0μm), target)
+    # The bump's planes are the bottom chip's at z = 0 and the top chip's at z = 80 μm.
+    @test [pf.slab for pf in dv.x.planes] == [(0.0, 0.0), (80.0, 80.0)]
+    @test only(dv.t.planes).slab == (80.0, 80.0)
+    for z in (0.0, 40.0, 80.0)
+        @test dv.x(20.0, 0.0, z) ≈ [1, 0, 0] atol = 1e-9
+        @test dv.t(20.0, 0.0, z) ≈ zeros(3) atol = 1e-9
+    end
+    @test dv.x(30.0, 0.0, 80.0) ≈ zeros(3) atol = 1e-9
+    @test dv.t(30.0, 0.0, 80.0) ≈ [0.5, 0, 0] atol = 1e-9
+    @test dv.x(50.0, 0.0, 0.0) ≈ zeros(3) atol = 1e-9
 end
 
 @testitem "Mesh morphing" setup = [CommonTestSetup, QuietGmshSetup, DesignVelocitySetup] begin
