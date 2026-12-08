@@ -334,11 +334,9 @@ end
 _group_is_live(sm::SolidModel, nm, d) =
     (d, dimgroupdict(sm, d)[nm].grouptag) in gmsh.model.getPhysicalGroups(d)
 
-# Re-register `groups` (from `_groups_holding`, taken before a translation by `shift`) on the
-# moved entities. `before` and `after` are the boundary closures of the moved entities before
-# and after the move. A translation keeps the topology, so the two walks visit the same
-# entities in the same order and pair them by position; each moved group member is checked
-# to have the bounding box of its partner, shifted (`boxes` holds the members' boxes before).
+# Re-register `groups` on the moved entities. A translation keeps the topology, so the
+# boundary walks `before` and `after` the move pair up by position; each moved member is
+# checked against its partner's bounding box, shifted.
 function _follow_moved!(sm::SolidModel, groups, before, after, boxes, shift)
     length(before) == length(after) && all(b[1] == a[1] for (b, a) in zip(before, after)) ||
         error("translate!: the moved entities' boundaries changed, cannot update groups")

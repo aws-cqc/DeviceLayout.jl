@@ -319,22 +319,9 @@ end
 """
     _check_groups_current(sm::SolidModel)
 
-Throw an error if a physical group listed in `sm` no longer exists in gmsh.
-
-At a synchronize, gmsh deletes every physical group that contains an entity that was moved or
-removed since the last one, for example by a raw `gmsh.model.occ.translate`, `rotate`, or
-`remove`. `sm` still lists such a group by its old tag, so `hasgroup` stays `true` while the
-group is empty, and the group's name stays in gmsh's name registry under the old tag. An
-import would then drop the group when it re-registers the model's groups, and a `.xao` group
-that the file gives the same tag would come back with the stale name. The group's members
-cannot be recovered from tags at this point (moving an entity renumbers its boundary), so the
-import stops with an error that lists the groups instead.
-
-Operations that register their results as groups, such as `setindex!`, the boolean
-operations, and `render!`, keep every listed group in gmsh, so the check does not fire for
-them. It costs one synchronize and one `getPhysicalGroups` call per dimension. Only existence
-is checked, not names: gmsh refuses to give a deleted group's tag to a new group, so a tag
-it still has is the group `sm` registered.
+Throw an error if a physical group listed in `sm` no longer exists in gmsh. Gmsh deletes a
+group when an entity in it is moved or removed outside the `SolidModel` API, and an import
+would then drop the group or give its name to one of the file's groups.
 """
 function _check_groups_current(sm::SolidModel)
     # Synchronize first: gmsh deletes the affected groups only at the next synchronize.
@@ -351,16 +338,10 @@ function _check_groups_current(sm::SolidModel)
     sort!(stale)   # `Dict` order is arbitrary; a sorted list reads and tests reproducibly
     return error(
         "import_solid!: physical groups $(join(stale, ", ")) of SolidModel " *
-        "$(repr(name(sm))) no longer exist in gmsh. Gmsh deletes a group when an entity in " *
-        "it is moved or removed without re-registering the group, for example by a raw " *
-        "`gmsh.model.occ` transform (`translate`, `rotate`, `mirror`, `dilate`, " *
-        "`affineTransform`) or `remove`. " *
-        "Importing now would drop these groups and could give their names to the file's " *
-        "groups. Before importing, re-register each group with `sm[name] = dimtags` (look " *
-        "the entities up again, since moving an entity renumbers its boundary), or drop it " *
-        "with `remove_group!(sm, name, dim; remove_entities=false)`. To place an imported " *
-        "part, prefer the `transform` and `z` keywords of `import_solid!`, which keep the " *
-        "groups."
+        "$(repr(name(sm))) no longer exist in gmsh, probably because their entities were " *
+        "moved or removed by a raw `gmsh.model.occ` call. Re-register them with " *
+        "`sm[name] = dimtags`, or drop them with `remove_group!(sm, name, dim; " *
+        "remove_entities=false)`, before importing."
     )
 end
 
