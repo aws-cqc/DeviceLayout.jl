@@ -112,7 +112,7 @@ render_conformal!(sm, schematic, target)
 !!! warning "Experimental API"
     The schematic-level method, the target's `prerender_ops` and their operations are experimental and may change in minor versions, for example as they are harmonized with the [experimental solid-model pipeline](solidmodels_experimental.md). Current limitations:
 
-      - Each emitted 2D group and the inputs of each 2D prerender operation lie in one plane, at their layer's height.
+      - Each emitted 2D group of regions and the inputs of each 2D prerender operation lie in one plane, at their layer's height. The boundary of a 3D group lies in several planes, so it is a group of its own, which the 2D operations don't take.
       - `postrender_ops`, `post_fragment_ops` and bridges are not run.
       - 1D elements such as wave ports are skipped.
       - `SolidModelComponent` parts are not imported.
@@ -137,16 +137,17 @@ The operations and the groups they act on, before emission:
   - Each group that the technology gives a thickness is available as a 3D group `"<group>_extrusion"`, as `render!` names its extrusions, extruded from the plane of each of its elements.
   - `SolidModels.extrude_z!` as a prerender operation, `("metal_extrusion", SolidModels.extrude_z!, ("metal", 2μm))`, extrudes any 2D group, including one that operations form, such as the metal. It extrudes the group from the plane of each of its elements to a 3D group named after the destination, as `extrude_z!` does in `postrender_ops`.
   - A 3D group is a set of the pieces into which the model is cut, described below, so the 3D operations form no geometry: `combine_groups` takes the pieces in any of its groups, and [`SolidModels.exclude_groups`](@ref) removes the pieces of other groups, as it removes entities after the fragment pass of `render!`. So [`SolidModels.apply_precedence`](@ref) gives prerender operations too.
+  - `SolidModels.get_boundary` as a prerender operation, `("bump_surface", SolidModels.get_boundary, ("bump_extrusion", 3))`, gives the boundary of a 3D group as a 2D group, as it does in `postrender_ops`: the faces and walls between the group's pieces and the other pieces or the outside of the domain, where they bound a volume. So the surface of a conductor left empty, such as a bump between the chips of a flipchip, can be a group, for a boundary condition.
 
 The model is built from the 3D and 2D groups without 3D Booleans:
 
-  - The domain is the union of the extrusions of the target's `bounding_layers`, or of the extrusions the emitted 3D groups are made of if there are none. It is cut into slabs at the heights of the 2D groups and wherever the domain or an extrusion that an emitted 3D group refers to starts, ends or changes cross-section, and each slab into pieces by the cross-sections of those extrusions. Each emitted 3D group is the set of pieces its operations choose.
+  - The domain is the union of the extrusions of the target's `bounding_layers`, or of the extrusions the emitted 3D groups are made of if there are none. It is cut into slabs at the heights of the 2D groups and wherever the domain or an extrusion that an emitted 3D group or boundary refers to starts, ends or changes cross-section, and each slab into pieces by the cross-sections of those extrusions. Each emitted 3D group is the set of pieces its operations choose.
   - In each plane between slabs, the pieces below and above and the 2D groups in that plane divide the plane into faces, which are emitted through the edge cache. Shared boundaries are noded with [`split_t_junctions!`](@ref), and self-touching contours are split with [`split_pinches`](@ref), both at the edge cache's vertex merge tolerance.
   - Each wall between two pieces of a slab is a plane, or a ruled surface over a curve, built on the curves that the faces at its bottom and top already have, so a vertex on a wall in one of those planes is added to the other too. Each piece's volume is bounded by the faces and walls it shares with its neighbors.
 
 Which parts of the model are emitted:
 
-  - A piece in no emitted 3D group is left empty if it lies in an extrusion that an emitted 3D group refers to, other than those of the bounding layers, such as a conductor excluded from the vacuum; the faces and walls around it bound its neighbors only. Any other piece in no emitted 3D group, such as one of a vacuum that no operation forms, is an error, unless no 3D group is emitted.
+  - A piece in no emitted 3D group is left empty if it lies in an extrusion that an emitted 3D group refers to, other than those of the bounding layers, such as a conductor excluded from the vacuum; the faces and walls around it bound its neighbors only, and are in a group only where a 2D group covers them or the boundary of a 3D group, such as the conductor's, includes them. Any other piece in no emitted 3D group, such as one of a vacuum that no operation forms, is an error, unless no 3D group is emitted.
   - With `bounding_layers`, the 2D groups are clipped to the domain, as `render!` restricts the model to the rendered volume, so a 2D group outside the domain is not emitted. Without them, a 2D group may extend outside the domain, as faces that bound no volume.
   - The 3D groups may overlap, and so may the 2D groups in one plane. A 2D and a 3D group may have the same name, as physical groups of different dimensions may in `render!`.
   - With `bounding_layers`, the faces on the boundary of the domain form `"exterior_boundary"` and the domain forms `"rendered_volume"` if they are emitted, as in `render!`.
