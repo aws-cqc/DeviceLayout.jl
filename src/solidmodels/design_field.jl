@@ -451,7 +451,7 @@ function _conjugate_gradient(A, b; rtol=1e-13)
     x = zeros(length(b))
     nb = LinearAlgebra.norm(b)
     iszero(nb) && return x
-    d = LinearAlgebra.diag(A)
+    d = collect(LinearAlgebra.diag(A)) # dense: the diagonal of a sparse matrix is sparse
     r = copy(b)
     z = r ./ d
     p = copy(z)
