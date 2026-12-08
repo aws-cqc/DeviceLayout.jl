@@ -143,11 +143,9 @@ function import_solid!(
     gmsh.model.set_current(name(sm))
     is_xao = lowercase(splitext(filename)[2]) == ".xao"
     if is_xao && any(i -> _moves(transforms[i], zs[i], scale), 1:n)
-        # Moving entities in gmsh's OCC kernel takes time in proportion to the number of
-        # entities in the whole model, not only those moved: each moved entity is unbound and
-        # rebound under its tag, and every unbind rescans the model's tag table. Placing the
-        # part in an empty scratch model and merging the result costs the same whatever `sm`
-        # holds. `sm` is untouched until that merge, which is the same `.xao` merge as below.
+        # A transform in gmsh rescans the whole model's tag table for each moved entity, so
+        # the part is placed in an empty scratch model and merged in already placed. `sm` is
+        # untouched until that merge.
         placed, placement_groups, own_groups = _place_in_scratch!(
             sm,
             filename,
@@ -291,18 +289,10 @@ end
     _place_in_scratch!(sm, filename, transforms, zs, scale; map_copies)
         -> (placed, placement_groups, own_groups)
 
-Read the `.xao` file `filename` into an empty scratch gmsh model, place its copies there with
-`_place_copies!`, and merge the placed result into `sm`. Returns what `_place_copies!` returns,
-in terms of `sm`'s entities, and the groups of `sm` that the merge stripped (see
-`_merge_xao!`), which the caller restores. `map_copies` says whether the file's groups are
-needed for copies other than the last.
-
-The placed part travels to `sm` as a temporary `.xao` file. Each placement's solids, and each
-of the file's groups as it applies to each placement, are a physical group there, named by
-their index in a table of `(placement, dim, group name)`, so they can be found among `sm`'s
-entities after the merge. The geometry is written to and read from that file without loss,
-so the result in `sm` is the same as placing the part in `sm` directly, up to entity tags, and
-the groups are registered in the same order.
+Place the copies of the `.xao` file `filename` in an empty scratch model with
+`_place_copies!`, then merge them into `sm` through a temporary `.xao` file. Returns what
+`_place_copies!` returns, in `sm`'s tags, and the groups of `sm` the merge stripped. Each
+placement's solids and groups travel as physical groups named by their index in `records`.
 """
 function _place_in_scratch!(sm, filename, transforms, zs, scale; map_copies)
     n = length(transforms)
@@ -354,9 +344,7 @@ function _place_in_scratch!(sm, filename, transforms, zs, scale; map_copies)
             gmsh.model.set_current(name(sm))
         end
 
-        # Merging needs no transform, so its cost hardly grows with what `sm` holds. Placing
-        # in the scratch model still costs about (entities moved)², but no longer depends on
-        # `sm`.
+        # The merge needs no transform, so its cost hardly depends on what `sm` holds.
         _, merged, own_groups = _merge_xao!(sm, placed_file)
         tags_by_record = Dict(parse(Int, nm) => tags for (_, nm, tags) in merged)
         placed = [Tuple{Int32, Int32}[] for _ = 1:n]
@@ -374,7 +362,8 @@ function _place_in_scratch!(sm, filename, transforms, zs, scale; map_copies)
     end
 end
 
-# Whether `_place_imported!` moves anything for this placement; it skips each identity step.
+# Whether `_place_imported!` moves anything for this placement. Keep in step with the
+# identity checks there, which skip each step that does nothing.
 function _moves(transform::DeviceLayout.ScaledIsometry, z, scale)
     o = DeviceLayout.origin(transform)
     return DeviceLayout.xrefl(transform) ||
