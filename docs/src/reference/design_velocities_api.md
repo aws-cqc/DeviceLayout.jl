@@ -22,6 +22,7 @@ together.
     SolidModels.morph_mesh
     SolidModels.morph_quality
     SolidModels.MorphQuality
+    SolidModels.needs_remesh
     SolidModels.write_velocities
     SolidModels.parametric_edge_nodes!
 ```

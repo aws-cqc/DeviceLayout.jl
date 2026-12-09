@@ -1282,6 +1282,87 @@ end
     SM.mesh_order(order0, optimize0)
 end
 
+@testitem "Targeting through a re-mesh" setup =
+    [CommonTestSetup, QuietGmshSetup, DesignVelocitySetup] begin
+    import .SolidModels.gmsh
+    # A driver that targets the pad's area, which it computes on a mesh with its gradient at
+    # the nodes, as a solver would, takes steps of the pad's width by morphing the mesh, and
+    # re-meshes when the morphs since the last mesh have degraded it.
+    # A pad of width `w` centered in a large cutout, meshed finely.
+    function pad(p)
+        cs = CoordinateSystem("pad", nm)
+        render!(cs, centered(Rectangle(1200μm, 800μm)), SemanticMeta(:cutout))
+        render!(cs, MeshSized(10μm)(centered(Rectangle(p.w, 150μm))), SemanticMeta(:pad))
+        return cs
+    end
+    mesh_count = Ref(0)
+    function mesh_at(w)
+        mesh_count[] += 1
+        sm = SolidModel("targeting"; overwrite=true)
+        render!(sm, pad((w=w,)); zmap=m -> 0μm)
+        gmsh.model.mesh.generate(2)
+        path = joinpath(tdir, "targeting_$(mesh_count[]).msh2")
+        save(path, sm)
+        return path
+    end
+    # The area of the pad's triangles, and its gradient with respect to their nodes.
+    function area(path)
+        return SM._with_mesh(path, 2.2) do m
+            surfaces = Int[]
+            for (dim, tag) in gmsh.model.get_physical_groups(2)
+                gmsh.model.get_physical_name(dim, tag) == "pad" &&
+                    append!(surfaces, gmsh.model.get_entities_for_physical_group(dim, tag))
+            end
+            A, G = 0.0, zeros(size(m.nodes))
+            for b in m.blocks
+                (b.dim == 2 && b.entity in surfaces) || continue
+                for e in axes(b.nodes, 2)
+                    i, j, k = b.nodes[1:3, e]
+                    p, q, r = m.nodes[1:2, i], m.nodes[1:2, j], m.nodes[1:2, k]
+                    s = sign((q - p)[1] * (r - p)[2] - (q - p)[2] * (r - p)[1])
+                    A += s * ((q - p)[1] * (r - p)[2] - (q - p)[2] * (r - p)[1]) / 2
+                    for (a, (u, v)) in ((i, (q, r)), (j, (r, p)), (k, (p, q)))
+                        G[1, a] += s * (u[2] - v[2]) / 2
+                        G[2, a] += s * (v[1] - u[1]) / 2
+                    end
+                end
+            end
+            return A, G, copy(m.nodes)
+        end
+    end
+    target = 120.0 * 150.0 # μm²: a width of 120 μm
+    function drive()
+        w, path = 240.0, mesh_at(240.0μm)
+        reference, remeshes, morphs = path, 0, 0
+        for step = 1:20
+            A, G, X = area(path)
+            abs(A - target) < 1e-6 * target && break
+            dv = SM.design_velocities(pad, (w=w * μm,); margin=400μm, zlimits=(-10μm, 10μm))
+            dA = SM.design_gradient(dv.w, X, G) # μm² per μm
+            @test dA ≈ 150 rtol = 1e-9
+            δw = clamp((target - A) / dA, -20.0, 20.0) # a trust region of 20 μm
+            next = joinpath(tdir, "targeting_step_$step.msh2")
+            SM.morph_mesh(path, next, dv, (w=δw * μm,))
+            w += δw
+            if SM.needs_remesh(SM.morph_quality(reference, next))
+                path = reference = mesh_at(w * μm)
+                remeshes += 1
+            else
+                path = next
+                morphs += 1
+            end
+        end
+        return w, path, reference, morphs, remeshes
+    end
+    w, path, reference, morphs, remeshes = drive()
+    @test w ≈ 120 atol = 1e-9
+    @test first(area(path)) ≈ target rtol = 1e-9
+    # Each step strains the mesh by about 0.2, most at the pad's corners, so the driver
+    # morphs once from each mesh and re-meshes at the next step.
+    @test morphs >= 2 && remeshes >= 2
+    @test !SM.needs_remesh(SM.morph_quality(reference, path))
+end
+
 @testitem "Velocity tables" setup = [CommonTestSetup, QuietGmshSetup, DesignVelocitySetup] begin
     import .SolidModels.gmsh
     # The table of the velocities at the nodes of a mesh file, as a solver reads it.

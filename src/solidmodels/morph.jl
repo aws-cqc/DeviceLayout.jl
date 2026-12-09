@@ -30,7 +30,8 @@ The change in element quality from a [`SolidModels.morph_mesh`](@ref).
   - `max_displacement`: The largest node displacement, in the mesh file's units.
 
 A small `min_jacobian_ratio` (below about 0.3) or a large `max_strain` (above about 0.3)
-indicates that the morphed mesh has degraded and the design should be re-meshed.
+indicates that the morphed mesh has degraded and the design should be re-meshed: see
+[`SolidModels.needs_remesh`](@ref).
 """
 struct MorphQuality
     num_elements::Int
@@ -40,6 +41,24 @@ struct MorphQuality
     max_strain::Float64
     max_displacement::Float64
 end
+
+"""
+    needs_remesh(q::MorphQuality; min_jacobian_ratio=0.3, max_strain=0.3)
+
+Whether a morph, or a sequence of morphs (`morph_quality(reference, mesh)`), has degraded the
+mesh so far that the design should be re-meshed: it inverted an element, its smallest
+Jacobian ratio is below `min_jacobian_ratio`, or its largest strain is above `max_strain`.
+
+A driver that morphs a mesh from step to step of an optimization re-meshes then: it
+renders and meshes the solid model at the current design, takes it as the reference for
+later morphs, and builds the design velocities there. Expect the simulated quantities to
+jump by the discretization error, a percent or so, between the two meshes, and restart
+the step control, such as a trust region, on the new mesh.
+"""
+needs_remesh(q::MorphQuality; min_jacobian_ratio=0.3, max_strain=0.3) =
+    q.num_inverted > 0 ||
+    q.min_jacobian_ratio < min_jacobian_ratio ||
+    q.max_strain > max_strain
 
 """
     morph_mesh(src, dst, displacement; unit=STP_UNIT, check=true)
