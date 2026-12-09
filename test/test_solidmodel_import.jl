@@ -756,6 +756,22 @@ end
         @test model_sig(ss) == before
         @test sort(gmsh.model.list()) == sort(models_before)
     end
+
+    @testset "a model already named like the scratch model is left alone" begin
+        ss = destination("scratch_taken")
+        # The scratch model would be "scratch_taken_import"; a model with that name exists.
+        gmsh.model.add("scratch_taken_import")
+        gmsh.model.occ.addBox(0, 0, 0, 1, 1, 1)
+        gmsh.model.occ.synchronize()
+        models_before = gmsh.model.list()
+        ps = import_solid!(ss, xao, trs[1:1]; z=5μm)
+        @test gmsh.model.getCurrent() == "scratch_taken"
+        @test sort(gmsh.model.list()) == sort(models_before)
+        @test length(only(ps)) == 3
+        gmsh.model.set_current("scratch_taken_import")
+        @test length(gmsh.model.getEntities(3)) == 1
+        gmsh.model.remove()
+    end
 end
 
 @testitem "SolidModel CAD import conformal fusion" setup = [CommonTestSetup, QuietGmshSetup] begin
