@@ -148,6 +148,62 @@ function _evaluate_point(planes, x::Float64, y::Float64, z::Float64)
     return SVector(vx, vy, 0.0)
 end
 
+# The values of the velocities or displacements `vs` (and of any other functions of `X`
+# among them) at the columns of `X`, as `[v(X) for v in vs]` gives them, locating each point
+# on the triangulation of each plane once for all of `vs` instead of once for each.
+_evaluate_all(vs, X::AbstractMatrix) =
+    _evaluate_all!([zeros(3, size(X, 2)) for _ in vs], vs, X)
+
+# The same into the `3 × N` matrices `out`, one for each of `vs`. The fields are taken one
+# at a time, so that each one's values stay in cache over the points, and each point is
+# located on each plane when first needed.
+function _evaluate_all!(out, vs, X::AbstractMatrix)
+    size(X, 1) == 3 || throw(ArgumentError("expected a 3 × N matrix of points"))
+    fields = Int[]
+    for (k, v) in enumerate(vs)
+        v isa Union{DesignVelocity, DesignDisplacement} ? push!(fields, k) :
+        (out[k] .= v(X))
+    end
+    isempty(fields) && return out
+    n = size(X, 2)
+    x = [_stp_float(X[1, j]) for j = 1:n]
+    y = [_stp_float(X[2, j]) for j = 1:n]
+    z = [_stp_float(X[3, j]) for j = 1:n]
+    slot = IdDict{_PlaneMesh, Int}()
+    for k in fields, pf in vs[k].planes
+        get!(slot, pf.mesh, length(slot) + 1)
+    end
+    triangle = zeros(Int, length(slot), n)
+    weights = zeros(SVector{3, Float64}, length(slot), n)
+    done = falses(length(slot), n)
+    for k in fields
+        o = out[k]
+        fill!(o, 0.0)
+        for pf in vs[k].planes
+            m = slot[pf.mesh]
+            values = nothing
+            for j = 1:n
+                ψ = _profile(pf, z[j])
+                iszero(ψ) && continue
+                if !done[m, j]
+                    triangle[m, j], weights[m, j] = _locate(pf.mesh, x[j], y[j])
+                    done[m, j] = true
+                end
+                t = triangle[m, j]
+                iszero(t) && continue
+                λ = weights[m, j]
+                values = something(values, _values!(pf))
+                for c = 1:3
+                    v = pf.mesh.triangles[c, t]
+                    o[1, j] += ψ * λ[c] * values[1, v]
+                    o[2, j] += ψ * λ[c] * values[2, v]
+                end
+            end
+        end
+    end
+    return out
+end
+
 function _profile(pf::_PlaneField, z::Float64)
     (a, b), (lo, hi) = pf.slab, pf.support
     a <= z <= b && return 1.0

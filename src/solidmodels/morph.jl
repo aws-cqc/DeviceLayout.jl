@@ -143,21 +143,32 @@ function write_velocities(
     scale = Float64(ustrip(STP_UNIT, 1.0 * unit))
     X = _with_mesh(m -> m.nodes, mesh, version)
     names = collect(keys(velocities))
-    V = [velocities[k](X .* scale) ./ scale for k in names]
+    vs = [velocities[k] for k in names]
     open(path, "w") do io
         print(io, "x, y, z")
         for k in names
             print(io, ", $k.x, $k.y, $k.z")
         end
         println(io)
-        for j in axes(X, 2)
-            any(v -> any(!iszero, view(v, :, j)), V) || continue
-            join(io, view(X, :, j), ", ")
-            for v in V
-                print(io, ", ")
-                join(io, view(v, :, j), ", ")
+        # The rows are written a chunk of nodes at a time, so that memory does not grow with
+        # the number of nodes times that of parameters.
+        chunk = 1024
+        buffers = [zeros(3, chunk) for _ in vs]
+        for js in Iterators.partition(axes(X, 2), chunk)
+            V = _evaluate_all!(
+                [view(b, :, 1:length(js)) for b in buffers],
+                vs,
+                X[:, js] .* scale
+            )
+            for (c, j) in enumerate(js)
+                any(v -> any(!iszero, view(v, :, c)), V) || continue
+                join(io, view(X, :, j), ", ")
+                for v in V
+                    print(io, ", ")
+                    join(io, view(v, :, c) ./ scale, ", ")
+                end
+                println(io)
             end
-            println(io)
         end
     end
     return path
