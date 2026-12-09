@@ -25,18 +25,25 @@ function _boundary_velocities(prepare, p0, names, steps; check=true)
     curves = _curve_velocity_lists(base)
     # The velocities in z of the two planes of each entity (its z, and z + thickness).
     vertical = Vector{Union{Nothing, Vector{NTuple{2, Float64}}}}(nothing, length(names))
-    # Parameters with declared velocities (`WithVelocities`) need no layouts.
-    declared = Set{Symbol}()
-    for e in base
+    # Parameters with declared velocities (`WithVelocities`) need no layouts: the pieces
+    # that each moves, and their control points' velocities.
+    declared = Dict{Symbol, Vector{Tuple{Int, Int, Int, Vector{Point}}}}()
+    for (i, e) in enumerate(base)
         isnothing(e.declared) && continue
-        for loop in e.declared, piece in loop, (k, _) in piece
-            k in names && push!(declared, k)
+        for (l, loop) in enumerate(e.declared),
+            (q, piece) in enumerate(loop),
+            (k, vs) in piece
+
+            k in names && push!(
+                get!(Vector{Tuple{Int, Int, Int, Vector{Point}}}, declared, k),
+                (i, l, q, vs)
+            )
         end
     end
     step(j) = _parameter_step(p0[names[j]], get(steps, names[j], nothing), names[j])
     for (j, k) in enumerate(names)
-        if k in declared
-            _add_declared_velocities!(curves, base, j, k, p0[k], units[j]) ||
+        if haskey(declared, k)
+            _add_declared_velocities!(curves, declared[k], j, k, p0[k], units[j]) ||
                 @warn "Parameter :$k does not move any rendered geometry; its design velocity is zero."
             continue
         end
@@ -55,7 +62,7 @@ function _boundary_velocities(prepare, p0, names, steps; check=true)
             @warn "Parameter :$k does not move any rendered geometry; its design velocity is zero."
         _add_entries!(entries, v, j)
     end
-    js = [j for (j, k) in enumerate(names) if k in declared]
+    js = [j for (j, k) in enumerate(names) if haskey(declared, k)]
     check &&
         !isempty(js) &&
         _check_declared(prepare, p, base, curves, names, js, step, units)
@@ -63,21 +70,16 @@ function _boundary_velocities(prepare, p0, names, steps; check=true)
     return base, _velocity_matrices(base, entries, length(names)), units, curves, vertical
 end
 
-# Add the declared velocities of parameter `j` (`k`) as the data derivatives of the pieces of
-# the entities that declare them; return whether any piece moves.
-function _add_declared_velocities!(curves, base, j, k, pk, u)
+# Add the declared velocities of parameter `j` (`k`), for the pieces `(i, l, q)` with
+# control-point velocities `vs` in `pieces`, as their data derivatives; return whether any
+# piece moves.
+function _add_declared_velocities!(curves, pieces, j, k, pk, u)
     moved = false
-    for (i, e) in enumerate(base)
-        isnothing(e.declared) && continue
-        for (l, loop) in enumerate(e.declared), (q, piece) in enumerate(loop)
-            for (name, vs) in piece
-                name == k || continue
-                d = reduce(vcat, [_velocity_floats(v, pk, u, k) for v in vs])
-                any(!iszero, d) || continue
-                push!(curves[i][l][q], j => d)
-                moved = true
-            end
-        end
+    for (i, l, q, vs) in pieces
+        d = reduce(vcat, [_velocity_floats(v, pk, u, k) for v in vs])
+        any(!iszero, d) || continue
+        push!(curves[i][l][q], j => d)
+        moved = true
     end
     return moved
 end
@@ -105,12 +107,19 @@ end
 # nothing must not move.
 function _check_declared(prepare, p, base, curves, names, js, step, units)
     rng = Random.Xoshiro(0x6465636c)
-    plus, minus, steps = p, p, Dict{Int, Float64}()
+    # The parameters at p ± h r, built in one pass: one `_with` for each would cost the
+    # square of their number.
+    ks = keys(p)
+    vplus, vminus = Any[values(p)...], Any[values(p)...]
+    steps = Dict{Int, Float64}()
     for j in js
-        k, s = names[j], rand(rng, (-1, 1)) * step(j)
-        plus, minus = _with(plus, k, plus[k] + s), _with(minus, k, minus[k] - s)
-        steps[j] = _parameter_float((plus[k] - minus[k]) / 2, units[j], k)
+        i = findfirst(==(names[j]), ks)
+        s = rand(rng, (-1, 1)) * step(j)
+        vplus[i] = convert(typeof(p[i]), p[i] + s)
+        vminus[i] = convert(typeof(p[i]), p[i] - s)
+        steps[j] = _parameter_float((vplus[i] - vminus[i]) / 2, units[j], names[j])
     end
+    plus, minus = typeof(p)(Tuple(vplus)), typeof(p)(Tuple(vminus))
     lp, lm = prepare(plus), prepare(minus)
     (length(lp) == length(base) && length(lm) == length(base)) || error(
         "The number of rendered entities changes with the declared parameters, at p0 ± step"

@@ -266,7 +266,7 @@ function _intersect_segments!(arr, splits, s1, s2)
     end
     # Proper crossings, of segments that do not already touch: a vertex within the merge
     # tolerance of the other segment is a T-junction, not a crossing.
-    (touching || length(intersect((a, b), (c, d))) > 0) && return
+    (touching || a == c || a == d || b == c || b == d) && return
     o1 = orientation(Point(A...), Point(B...), Point(C...))
     o2 = orientation(Point(A...), Point(B...), Point(D...))
     o3 = orientation(Point(C...), Point(D...), Point(A...))

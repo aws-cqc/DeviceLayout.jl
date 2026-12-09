@@ -68,6 +68,14 @@ function _declared_pieces(e)
     isnothing(edges) && return nothing
     exterior, holes = _curvilinear_loops(DeviceLayout.unstyled(e))
     declared = [(_stp_point.(d.ends), d) for d in edges]
+    # The declared edges by the cell of their first end, to find them in time that grows
+    # with their number.
+    cell(x) = (round(Int, x[1] / _END_CELL), round(Int, x[2] / _END_CELL))
+    byend = Dict{NTuple{2, Int}, Vector{Int}}()
+    for (m, (key, _)) in enumerate(declared)
+        push!(get!(Vector{Int}, byend, cell(key[1])), m)
+    end
+    near(x) = (m for dx = -1:1, dy = -1:1 for m in get(byend, cell(x) .+ (dx, dy), Int[]))
     used = falses(length(declared))
     out = Vector{Vector{Pair{Symbol, Vector{Point}}}}[]
     for cp in (exterior, holes...)
@@ -77,7 +85,8 @@ function _declared_pieces(e)
         for i = 1:n
             c = findfirst(==(i), cp.curve_start_idx)
             ends = _stp_point.(_edge_ends(cp, i))
-            for (m, (key, d)) in enumerate(declared)
+            for m in Iterators.flatten((near(ends[1]), near(ends[3])))
+                key, d = declared[m]
                 forward = all(_close.(key, ends))
                 backward = all(_close.(key, reverse(ends)))
                 (forward || backward) || continue
@@ -108,6 +117,7 @@ function _edge_ends(cp, i)
 end
 
 _close(p, q) = hypot((p - q)...) <= VELOCITY_MERGE_ATOL
+const _END_CELL = 1e-3 # μm, far above the merge tolerance
 
 # The control-point velocities of the spans of edge `i` of `cp`, curve `c` (or nothing for a
 # straight edge), from its declared velocities `vs`.
