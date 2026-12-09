@@ -1460,6 +1460,43 @@ end
         @test com(sm["top", 2])[3] ≈ 1
         @test length(dimtags(sm["sq", 2])) == 2
     end
+
+    @testset "a group that loses some of its entities is caught" begin
+        # A raw move of an ungrouped box takes its face out of a group that also holds a
+        # face of another box, so the group survives with one member. With or without a raw
+        # synchronize after the move, the import compares with the record from before it.
+        for raw_sync in (true, false)
+            sm = SolidModel("stale_partial"; overwrite=true)
+            a = occ.addBox(0, 0, 0, 1, 1, 1)
+            b = occ.addBox(3, 0, 0, 1, 1, 1)
+            occ.synchronize()
+            sm["b"] = [(3, b)]
+            sm["two_faces"] = [topface(a, 1); topface(b, 1)]
+            occ.translate([(3, a)], 0, 0, 5)
+            raw_sync && occ.synchronize()
+            err = caught(() -> import_solid!(sm, xao; groupname=nothing))
+            @test err isa ErrorException
+            msg = sprint(showerror, err)
+            @test occursin("\"two_faces\" (dim 2) lost entities", msg)
+            @test !occursin("\"b\"", msg)
+            @test length(dimtags(sm["two_faces", 2])) == 1
+            sm["two_faces"] = [topface(a, 6); topface(b, 1)]
+            import_solid!(sm, xao; groupname=nothing)
+            @test length(dimtags(sm["two_faces", 2])) == 2
+        end
+    end
+
+    @testset "entities removed through the API are not lost entities" begin
+        sm, b1, b2 = boxes("stale_consumed")
+        sm["both"] = [(3, b1), (3, b2)]
+        sm["faces"] = [topface(b1, 1); topface(b2, 1)]
+        # The cut consumes `b1`, which "both" also held, and `remove_group!` removes `b2`
+        # with its faces, one of which "faces" held.
+        SolidModels.difference_geom!(sm, "vac", "sol", 3, 3; remove_object=true)
+        remove_group!(sm, "sol", 3)
+        import_solid!(sm, xao; groupname=nothing)
+        @test hasgroup(sm, "b1", 2)
+    end
 end
 
 @testitem "SolidModelComponent on an ignored layer is skipped" setup =

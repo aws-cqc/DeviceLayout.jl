@@ -50,7 +50,8 @@ The format of this changelog is based on
     when an entity in it is moved or removed outside the `SolidModel`, for example by a raw
     `gmsh.model.occ.translate` or `rotate`. Importing then silently dropped those groups,
     and a `.xao` import could give a stale group's name to one of the file's groups.
-    Re-register or remove such groups before importing.
+    Re-register or remove such groups before importing. It also names groups that still
+    exist but lost entities that way, such as a face group holding a face of a moved solid.
 
 ### Fixed
 
