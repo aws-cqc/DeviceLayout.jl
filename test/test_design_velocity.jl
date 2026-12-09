@@ -712,6 +712,72 @@ end
     end
 end
 
+@testitem "Design velocities in z" setup = [CommonTestSetup, DesignVelocitySetup] begin
+    using .SchematicDrivenLayout
+    import .SchematicDrivenLayout.ExamplePDK
+    import .SchematicDrivenLayout.ExamplePDK: LayerVocabulary
+    import Random
+    # The pad's thickness `t` moves its top plane, everywhere in x and y, and `w` its edge:
+    # the vertical field is the plane's velocity, interpolated linearly in z between planes.
+    pad(p) = pad_in_cutout((x0=20.0μm, w=p.w))
+    dv = SM.design_velocities(
+        pad,
+        (t=50.0μm, w=240.0μm);
+        thickness=(m, p) -> layer(m) == :pad ? p.t : 0μm,
+        zlimits=(-150μm, 150μm)
+    )
+    @test dv.t(100.0, 0.0, 50.0) ≈ [0, 0, 1] atol = 1e-12
+    @test dv.t(100.0, 0.0, 25.0) ≈ [0, 0, 0.5] atol = 1e-12
+    @test dv.t(300.0, 300.0, 100.0) ≈ [0, 0, 0.5] atol = 1e-12
+    @test iszero(dv.t(100.0, 0.0, 0.0)) && iszero(dv.t(100.0, 0.0, -10.0))
+    @test dv.w(140.0, 10.0, 25.0) ≈ [0.5, 0, 0] atol = 1e-9
+    rng = Random.Xoshiro(6)
+    X = [800 .* rand(rng, 2, 500) .- 400; 300 .* rand(rng, 1, 500) .- 150]
+    G = randn(rng, 3, 500)
+    for k in (:t, :w)
+        terms = G .* dv[k](X)
+        @test SM.design_gradient(dv[k], X, G) ≈ sum(terms) atol = 1e-12 * sum(abs, terms)
+    end
+    @test SM.design_displacement(dv, (t=2μm, w=1μm))(X) ≈ 2 .* dv.t(X) .+ dv.w(X) atol =
+        1e-12
+    # Through the target: the substrate's depth, a parameter of the technology, moves its
+    # bottom, and the substrate stretches between the metal and the simulation box.
+    function qubit(p)
+        g = SchematicGraph("qubit")
+        floorplan = plan(g)
+        cs = floorplan.coordinate_system
+        render!(cs, centered(Rectangle(600μm, 400μm)), LayerVocabulary.METAL_NEGATIVE)
+        render!(cs, centered(Rectangle(240μm, 150μm)), LayerVocabulary.METAL_POSITIVE)
+        area = centered(Rectangle(2mm, 2mm))
+        for m in (
+            LayerVocabulary.SIMULATED_AREA,
+            LayerVocabulary.WRITEABLE_AREA,
+            LayerVocabulary.CHIP_AREA
+        )
+            render!(cs, area, m)
+        end
+        check!(floorplan)
+        return floorplan
+    end
+    t0 = ExamplePDK.singlechip_solidmodel_target()
+    function target(p)
+        parameters = t0.technology.parameters
+        thickness = merge(parameters.thickness, (chip_area=p.depth,))
+        technology = SchematicDrivenLayout.ProcessTechnology(
+            t0.technology.layer_record,
+            merge(parameters, (thickness=thickness,))
+        )
+        return SchematicDrivenLayout.SolidModelTarget(
+            technology,
+            (getfield(t0, k) for k in fieldnames(typeof(t0))[2:end])...
+        )
+    end
+    ds = SM.design_velocities(qubit, (depth=525.0μm,), target)
+    @test ds.depth(0.0, 0.0, -525.0) ≈ [0, 0, -1] atol = 1e-12
+    @test ds.depth(0.0, 0.0, -262.5) ≈ [0, 0, -0.5] atol = 1e-12
+    @test iszero(ds.depth(0.0, 0.0, 0.0)) && iszero(ds.depth(0.0, 0.0, -1000.0))
+end
+
 @testitem "Design velocity errors" setup = [CommonTestSetup, DesignVelocitySetup] begin
     # A pad that detaches from the edge it touches changes the layout's topology.
     function detaching(p)
@@ -764,13 +830,11 @@ end
         (w=100.0μm,);
         zlimits=(-10μm, 10μm)
     )
-    # A parameter that moves geometry in z, here through a layer height that depends on it.
-    height = Ref(0.0μm)
-    lifted(p) = (height[] = p.z; pad_in_cutout(PAD_P0))
-    @test_throws r"z or thickness" SM.design_velocities(
-        lifted,
+    # A parameter that lifts the pad off the plane of its cutout splits the plane.
+    @test_throws r"moves in z with some of its geometry only" SM.design_velocities(
+        p -> pad_in_cutout(PAD_P0),
         (z=0.0μm,);
-        zmap=m -> layer(m) == :pad ? height[] : 0μm,
+        zmap=(m, p) -> layer(m) == :pad ? p.z : 0μm,
         zlimits=(-10μm, 10μm)
     )
     # A moving extrusion may contain no other geometry, as when a box centered on the

@@ -462,6 +462,7 @@ end
 
 """
     SolidModels.design_velocities(f, p0::NamedTuple, target::SolidModelTarget; kwargs...)
+    SolidModels.design_velocities(f, p0::NamedTuple, target::Function; kwargs...)
 
 Return the design velocities of the solid model that `render!(sm, f(p), target)` renders,
 with respect to the parameters in `p0`. `f(p::NamedTuple)` returns a planned and checked
@@ -469,36 +470,53 @@ with respect to the parameters in `p0`. `f(p::NamedTuple)` returns a planned and
 
 The metadata mapping, z coordinates, extrusions and rendering options are those of
 `target`, as in [`render!(::SolidModel, ::Schematic, ::Target)`](@ref), so that the
-velocities are those of the rendered geometry. Keyword arguments are as in
-[`SolidModels.design_velocities`](@ref).
+velocities are those of the rendered geometry. For parameters of the technology, such as a
+layer's thickness or a chip's, `target(p)` may instead return the target for parameters
+`p`: its z coordinates and extrusions then move with them, and the velocities have a
+vertical part. Keyword arguments are as in [`SolidModels.design_velocities`](@ref).
 """
-function SolidModels.design_velocities(
-    f,
-    p0::NamedTuple,
-    target::SolidModelTarget;
-    kwargs...
-)
-    map_meta = _map_meta_fn(target)
+SolidModels.design_velocities(f, p0::NamedTuple, target::SolidModelTarget; kwargs...) =
+    _target_design_velocities(f, p0, _ -> target; kwargs...)
+SolidModels.design_velocities(f, p0::NamedTuple, target::Function; kwargs...) =
+    _target_design_velocities(f, p0, target; kwargs...)
+
+function _target_design_velocities(f, p0, target_at; kwargs...)
+    target0 = target_at(p0)
+    target0 isa SolidModelTarget || throw(
+        ArgumentError(
+            "the target function must return a SolidModelTarget, got $(typeof(target0))"
+        )
+    )
+    map_meta = _map_meta_fn(target0)
     sch0 = f(p0)
     sch0 isa Schematic || throw(
         ArgumentError("the layout function must return a Schematic, got $(typeof(sch0))")
     )
-    extrusions = layer_extrusions_dz(target, sch0)
-    function thickness(m)
+    # The layout, target and extrusions of the parameters of the layout being prepared: each
+    # is asked for one layout at a time, by every entity of it.
+    last = Ref{Any}(p0 => (sch0, target0, layer_extrusions_dz(target0, sch0)))
+    function at(p)
+        first(last[]) == p && return last[].second
+        sch, target = p == p0 ? sch0 : f(p), target_at(p)
+        last[] = p => (sch, target, layer_extrusions_dz(target, sch))
+        return last[].second
+    end
+    function thickness(m, p)
         name = map_meta(m)
         isnothing(name) && return 0.0μm
-        t, dim = get(extrusions, string(name), (0.0μm, 2))
+        t, dim = get(at(p)[3], string(name), (0.0μm, 2))
         # Wave port layers are extruded line segments, not sheets.
         return dim == 2 ? t : 0.0μm
     end
-    layout(p) = (p == p0 ? sch0 : f(p)).coordinate_system
+    zmap(m, p) = layer_z(at(p)[2], m)
+    layout(p) = at(p)[1].coordinate_system
     return SolidModels.design_velocities(
         layout,
         p0;
         map_meta=map_meta,
-        zmap=Base.Fix1(layer_z, target),
+        zmap=zmap,
         thickness=thickness,
-        _without_schematic_options(target.rendering_options)...,
+        _without_schematic_options(target0.rendering_options)...,
         kwargs...
     )
 end

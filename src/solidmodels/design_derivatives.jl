@@ -23,6 +23,8 @@ function _boundary_velocities(prepare, p0, names, steps; check=true)
     isempty(base) && error("the layout has no rendered entities")
     entries = _velocity_entries(base)
     curves = _curve_velocity_lists(base)
+    # The velocities in z of the two planes of each entity (its z, and z + thickness).
+    vertical = Vector{Union{Nothing, Vector{NTuple{2, Float64}}}}(nothing, length(names))
     # Parameters with declared velocities (`WithVelocities`) need no layouts.
     declared = Set{Symbol}()
     for e in base
@@ -42,9 +44,13 @@ function _boundary_velocities(prepare, p0, names, steps; check=true)
         plus, minus = _with(p, k, p[k] + hj), _with(p, k, p[k] - hj)
         # The step taken, once rounded to the type of the parameter.
         hfloat = _parameter_float((plus[k] - minus[k]) / 2, units[j], k)
-        v, d = _vertex_velocities(base, prepare(plus), prepare(minus), hfloat, k)
+        v, d, dz = _vertex_velocities(base, prepare(plus), prepare(minus), hfloat, k)
         moved = _snap_velocities!(v)
         moved |= _add_curve_velocities!(curves, d, j)
+        if any(z -> any(!iszero, z), dz)
+            vertical[j] = dz
+            moved = true
+        end
         moved ||
             @warn "Parameter :$k does not move any rendered geometry; its design velocity is zero."
         _add_entries!(entries, v, j)
@@ -54,7 +60,7 @@ function _boundary_velocities(prepare, p0, names, steps; check=true)
         !isempty(js) &&
         _check_declared(prepare, p, base, curves, names, js, step, units)
     _sample_curves!(base, curves, entries, length(names))
-    return base, _velocity_matrices(base, entries, length(names)), units, curves
+    return base, _velocity_matrices(base, entries, length(names)), units, curves, vertical
 end
 
 # Add the declared velocities of parameter `j` (`k`) as the data derivatives of the pieces of
@@ -112,6 +118,10 @@ function _check_declared(prepare, p, base, curves, names, js, step, units)
     # The largest change and the largest difference from the declared one, of each entity.
     changes = Tuple{Int, Float64, Float64}[]
     for (i, b) in enumerate(base)
+        (lp[i].z == b.z == lm[i].z && lp[i].thickness == b.thickness == lm[i].thickness) ||
+            error(
+                "The declared parameters change the z or thickness of the entity on layer $(layer(b.meta)), which declared velocities cannot; differentiate those parameters by differences"
+            )
         if !isnothing(b.pieces)
             (
                 !isnothing(lp[i].pieces) &&
@@ -320,6 +330,7 @@ function _vertex_velocities(base, plus, minus, h, k)
         _topology_error(k, "the number of rendered entities changed")
     velocities = Vector{Vector{Matrix{Float64}}}(undef, length(base))
     curves = Vector{Union{Nothing, Vector{Vector{Vector{Float64}}}}}(nothing, length(base))
+    dz = Vector{NTuple{2, Float64}}(undef, length(base))
     for (i, b) in enumerate(base)
         bp, bm = plus[i], minus[i]
         (
@@ -328,15 +339,10 @@ function _vertex_velocities(base, plus, minus, h, k)
             bp.meta == b.meta &&
             bm.meta == b.meta
         ) || _topology_error(k, "the sequence of rendered entities changed")
-        (
-            bp.z == b.z &&
-            bm.z == b.z &&
-            bp.thickness == b.thickness &&
-            bm.thickness == b.thickness
-        ) || error(
-            "Cannot compute the design velocity of :$k: it changes the z or thickness " *
-            "of entities on layer $(layer(b.meta)), and only in-plane design velocities are supported"
-        )
+        # The velocities in z of the entity's two planes; in-plane velocities are those of
+        # its geometry, whatever its planes do.
+        dz[i] =
+            ((bp.z - bm.z) / (2h), ((bp.z + bp.thickness) - (bm.z + bm.thickness)) / (2h))
         if !isnothing(b.pieces)
             (
                 !isnothing(bp.pieces) &&
@@ -366,7 +372,7 @@ function _vertex_velocities(base, plus, minus, h, k)
         velocities[i] = [(lp[l] .- lm[l]) ./ (2h) for l in eachindex(b.loops)]
         b.adaptive && !_is_rigid(b.loops, velocities[i]) && _adaptive_error(k, b)
     end
-    return velocities, curves
+    return velocities, curves, dz
 end
 
 function _adaptive_error(k, b)

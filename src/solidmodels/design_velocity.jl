@@ -72,7 +72,9 @@ On each plane of the rendered geometry where it moves, ``V`` is the harmonic int
 of the velocities of the edges on the plane in a rectangular window around the moving
 geometry, and it is interpolated linearly in z between the planes. It is zero on fixed
 edges, on the window boundary, outside the window and beyond the planes next to the moving
-geometry. It has no z component, so planar interfaces stay planar.
+geometry. Its z component is zero, so planar interfaces stay planar, except for parameters
+that move planes, such as a layer's height or thickness: then it is the planes' velocity in
+z, interpolated linearly in z between the planes, everywhere in x and y.
 
 At points of the exact curves of DeviceLayout's curvilinear entities (their lines,
 B-splines, arcs and ellipses), within 1 pm of a curve and at the z of its entity, as are
@@ -85,6 +87,7 @@ struct DesignVelocity
     unit::Unitful.Units
     planes::Vector{_PlaneField}
     curves::Vector{_CurveVelocities}
+    vertical::Vector{NTuple{4, Float64}} # (z, velocity, below, above) of each moving plane
 end
 
 """
@@ -106,6 +109,7 @@ parameters, constructed with [`SolidModels.design_displacement`](@ref). Callable
 struct DesignDisplacement
     planes::Vector{_PlaneField}
     curves::Vector{_CurveVelocities}
+    vertical::Vector{NTuple{4, Float64}}
 end
 
 function Base.show(io::IO, dv::DesignVelocity)
@@ -142,12 +146,13 @@ function _evaluate(dv, X::AbstractMatrix)
         )
         out[1, j] = v[1]
         out[2, j] = v[2]
+        out[3, j] = v[3]
     end
     return out
 end
 
 # The velocity at a point: on an exact curve, that of the curve, and elsewhere the fields of
-# the planes, interpolated in z.
+# the planes, interpolated in z; and the vertical field.
 function _evaluate_point(dv, x::Float64, y::Float64, z::Float64)
     vx, vy = 0.0, 0.0
     oncurve = IdDict{_CurveSet, Tuple{Int, Float64}}()
@@ -172,7 +177,7 @@ function _evaluate_point(dv, x::Float64, y::Float64, z::Float64)
             vy += ψ * λ[k] * values[2, tri[k]]
         end
     end
-    return SVector(vx, vy, 0.0)
+    return SVector(vx, vy, _vertical(dv.vertical, z))
 end
 
 # The values of the velocities or displacements `vs` (and of any other functions of `X`
@@ -245,6 +250,10 @@ function _evaluate_all!(out, vs, X::AbstractMatrix)
                 end
             end
         end
+        isempty(vs[k].vertical) && continue
+        for j = 1:n
+            o[3, j] = _vertical(vs[k].vertical, z[j])
+        end
     end
     return out
 end
@@ -273,6 +282,7 @@ function design_displacement(velocities, δp::NamedTuple)
     combined = IdDict{_PlaneMesh, _PlaneField}()
     order = _PlaneMesh[]
     curves = IdDict{_CurveSet, Dict{Int, Vector{Float64}}}()
+    vertical = Dict{NTuple{3, Float64}, Float64}()
     for (k, δ) in pairs(δp)
         haskey(velocities, k) ||
             throw(ArgumentError("no design velocity for parameter :$k"))
@@ -309,10 +319,14 @@ function design_displacement(velocities, δp::NamedTuple)
                 merged[c] = haskey(merged, c) ? merged[c] .+ w .* dc : w .* dc
             end
         end
+        for (zl, v, lo, hi) in dv.vertical
+            vertical[(zl, lo, hi)] = get(vertical, (zl, lo, hi), 0.0) + w * v
+        end
     end
     return DesignDisplacement(
         [combined[m] for m in order],
-        _CurveVelocities[(cs, d) for (cs, d) in curves]
+        _CurveVelocities[(cs, d) for (cs, d) in curves],
+        [(zl, v, lo, hi) for ((zl, lo, hi), v) in vertical]
     )
 end
 
@@ -420,6 +434,15 @@ function _design_gradient(dvs, X, G)
                 end
             end
         end
+        if !isempty(dv.vertical)
+            for j = 1:n
+                vz = _vertical(dv.vertical, z[j])
+                iszero(vz) && continue
+                for q = 1:K
+                    d[q] += G[3, j, q] * vz
+                end
+            end
+        end
         return ndims(G) == 2 ? d[1] : d
     end
 end
@@ -472,7 +495,9 @@ be given otherwise.
 to `nothing` are skipped, `zmap(m)` is the z coordinate of entities with metadata `m`, and
 `kwargs` are passed to `to_polygons` (for example `simulation=true` to include
 simulation-only geometry). `thickness(m)` is the signed distance by which entities with
-metadata `m` are extruded in z (zero for sheets).
+metadata `m` are extruded in z (zero for sheets). `zmap(m, p)` and `thickness(m, p)` may take
+the parameters too, for parameters that move planes: all the geometry on a plane must then
+move with it.
 
 The velocity of every vertex of the rendered geometry is computed by central differences.
 The rendered geometry lies on planes, those of its sheets and of both ends of its
@@ -503,7 +528,8 @@ rendered geometry, when a step changes the topology of the layout (the number of
 boundary loops, vertices or curves, or whether features touch), when it changes the shape of
 a curve other than a line, an arc or a B-spline of a curvilinear polygon, when declared
 velocities disagree with the layout, when the window does not contain all moving geometry, when a
-parameter changes the z or thickness of an entity, or when nothing bounds the profile in z.
+parameter moves some of the geometry on a plane in z but not the rest, or when nothing bounds
+the profile in z.
 """
 function design_velocities(
     f,
@@ -526,14 +552,23 @@ function design_velocities(
     for k in names
         haskey(p0, k) || throw(ArgumentError("parameter :$k is not in p0"))
     end
-    prepare(p) = _layout_entities(f(p), map_meta, zmap, thickness; kwargs...)
-    base, velocities, units, curves = _boundary_velocities(prepare, p0, names, steps; check)
+    # `zmap` and `thickness` may take the parameters too, for parameters that move planes.
+    prepare(p) = _layout_entities(
+        f(p),
+        map_meta,
+        m -> _call_with(zmap, m, p),
+        m -> _call_with(thickness, m, p);
+        kwargs...
+    )
+    base, velocities, units, curves, vertical =
+        _boundary_velocities(prepare, p0, names, steps; check)
     return _design_velocities(
         names,
         units,
         base,
         velocities,
-        curves;
+        curves,
+        vertical;
         window,
         margin,
         zlimits,
@@ -545,22 +580,39 @@ end
 # The design velocities of the parameters `names` that extend the vertex velocities of the
 # geometry `base`: the in-plane field of each plane of the geometry where it moves, and its
 # profile in z.
+_call_with(g, m, p) = applicable(g, m, p) ? g(m, p) : g(m)
+
 function _design_velocities(
     names,
     units,
     base,
     velocities,
-    curves;
+    curves,
+    vertical;
     window,
     margin,
     zlimits,
     triangle_size,
     min_angle
 )
-    win = _velocity_window(base, velocities, window, margin)
     zlo, zhi = _stp_float(zlimits[1]), _stp_float(zlimits[2])
     zlo < zhi || throw(ArgumentError("zlimits must be increasing, got $zlimits"))
+    hats = [_vertical_hats(base, vertical[j], zlo, zhi) for j in eachindex(names)]
     moves = [_entity_moves(velocities, i) for i in eachindex(base)]
+    if !any(moves) # parameters that only move planes, or nothing
+        return NamedTuple{names}(
+            Tuple(
+                DesignVelocity(
+                    names[j],
+                    units[j],
+                    _PlaneField[],
+                    _CurveVelocities[],
+                    hats[j]
+                ) for j in eachindex(names)
+            )
+        )
+    end
+    win = _velocity_window(base, velocities, window, margin)
     _check_moving_extrusions(base, moves, win)
     levels = _levels(base, win)
     cs = _curve_set(base, win)
@@ -595,7 +647,8 @@ function _design_velocities(
                 names[j],
                 units[j],
                 fields[j],
-                isempty(cs.pieces) ? _CurveVelocities[] : _CurveVelocities[(cs, moving[j])]
+                isempty(cs.pieces) ? _CurveVelocities[] : _CurveVelocities[(cs, moving[j])],
+                hats[j]
             ) for j in eachindex(names)
         )
     )
@@ -667,6 +720,54 @@ function _levels(base, win)
         end
     end
     return sort!(levels)
+end
+
+# The vertical field of a parameter with the velocities `dz` in z of the two planes of each
+# entity: on each plane of the geometry, the velocity of all the geometry on it, which must
+# be the same, interpolated linearly in z to 0 at the planes below and above it, within
+# `zlimits`. Returns (z, velocity, below, above) for each moving plane.
+function _vertical_hats(base, dz, zlo, zhi)
+    isnothing(dz) && return NTuple{4, Float64}[]
+    levels, speeds, layers = Float64[], Float64[], Vector{Symbol}[]
+    for (i, e) in enumerate(base),
+        (w, v) in ((e.z, dz[i][1]), (e.z + e.thickness, dz[i][2]))
+
+        k = findfirst(z -> abs(z - w) <= VELOCITY_MERGE_ATOL, levels)
+        if isnothing(k)
+            push!(levels, w)
+            push!(speeds, v)
+            push!(layers, [layer(e.meta)])
+            continue
+        end
+        push!(layers[k], layer(e.meta))
+        abs(speeds[k] - v) <= 1e-6 * max(1.0, abs(v), abs(speeds[k])) || error(
+            "The plane at z = $w μm moves in z with some of its geometry only, among layers $(join(unique(layers[k]), ", ")); a parameter that moves planes must move all the geometry on each"
+        )
+    end
+    order = sortperm(levels)
+    levels, speeds = levels[order], speeds[order]
+    hats = NTuple{4, Float64}[]
+    for (k, v) in enumerate(speeds)
+        iszero(v) && continue
+        below, above = _level_support(levels, k, zlo, zhi)
+        push!(hats, (levels[k], v, below, above))
+    end
+    return hats
+end
+
+# The vertical field at `z`.
+function _vertical(hats, z::Float64)
+    vz = 0.0
+    for (zl, v, lo, hi) in hats
+        if z == zl
+            vz += v
+        elseif lo < z < zl
+            vz += v * (z - lo) / (zl - lo)
+        elseif zl < z < hi
+            vz += v * (hi - z) / (hi - zl)
+        end
+    end
+    return vz
 end
 
 # Whether an entity is present on the plane `z`: a sheet on it, or an extrusion that starts,
