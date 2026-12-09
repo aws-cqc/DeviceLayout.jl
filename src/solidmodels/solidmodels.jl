@@ -160,6 +160,10 @@ struct SolidModel{T <: SolidModelKernel}
     name::String
     groups::NTuple{4, DimGroupDict}
     kernel::T
+    # The entity tags of each live group by `(dim, grouptag)`, as of its registration or
+    # the last `_synchronize!`, so `_check_groups_current` can tell when a raw OCC call
+    # took entities out of a group that still exists.
+    members::Dict{Tuple{Int32, Int32}, Vector{Int32}}
 
     function SolidModel(
         name::String,
@@ -202,7 +206,8 @@ struct SolidModel{T <: SolidModelKernel}
         return new{typeof(kernel)}(
             name,
             (DimGroupDict(), DimGroupDict(), DimGroupDict(), DimGroupDict()),
-            kernel
+            kernel,
+            Dict{Tuple{Int32, Int32}, Vector{Int32}}()
         )
     end
 end
@@ -329,7 +334,39 @@ function model(pg::AbstractArray{<:AbstractPhysicalGroup})
     return model(pg[1])
 end
 
-_synchronize!(sm::SolidModel) = kernel(sm).synchronize()
+# DeviceLayout operations that change entities synchronize afterwards, so recording the
+# groups' members here keeps the records current through the API. Members missing from a
+# record later were taken out by something else, such as a raw OCC transform.
+function _synchronize!(sm::SolidModel)
+    kernel(sm).synchronize()
+    _record_members!(sm)
+    return nothing
+end
+
+# Record the members of every group of `sm`. Skipped unless `sm` is the current model, since
+# then the synchronize did not touch `sm`.
+function _record_members!(sm::SolidModel)
+    gmsh.model.getCurrent() == name(sm) || return nothing
+    empty!(sm.members)
+    merge!(sm.members, _group_members(sm))
+    return nothing
+end
+
+# The entity tags of every physical group in the current model by `(dim, grouptag)`, for
+# the dimensions where `sm` has groups. One pass over the entities, since each call of
+# `getEntitiesForPhysicalGroup` scans them all.
+function _group_members(sm::SolidModel)
+    members = Dict{Tuple{Int32, Int32}, Vector{Int32}}()
+    for d = 0:3
+        isempty(dimgroupdict(sm, d)) && continue
+        for (_, t) in gmsh.model.getEntities(d)
+            for g in gmsh.model.getPhysicalGroupsForEntity(d, t)
+                push!(get!(Vector{Int32}, members, (d, g)), t)
+            end
+        end
+    end
+    return members
+end
 
 ### SolidModel API
 """
@@ -394,6 +431,7 @@ function _set_group!(sm::SolidModel, dimtags, groupname::String)
         gmsh.model.removePhysicalName(groupname)
         tag = gmsh.model.addPhysicalGroup(dim, tags, -1, groupname)
         dimgroupdict(sm, dim)[groupname] = PhysicalGroup(groupname, sm, dim, tag)
+        sm.members[(dim, tag)] = unique(Int32.(tags))
         gmsh.model.setPhysicalName(dim, tag, groupname)
         for d = 0:3
             d == dim && continue
@@ -504,6 +542,7 @@ function reindex_physical_groups!(sm::SolidModel)
         newtag = gmsh.model.add_physical_group(dim, tags, grouptag, n)
         @assert newtag == grouptag
         dimgroupdict(sm, dim)[n] = PhysicalGroup(n, sm, dim, grouptag)
+        sm.members[(dim, grouptag)] = Int32.(tags)
         grouptag = grouptag + 1
     end
 end
