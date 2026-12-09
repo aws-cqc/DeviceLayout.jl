@@ -73,11 +73,12 @@ The construction has three steps:
         `CurvilinearRegion`s, rounded polygons, path nodes with curves, and ellipses. The
         data are the control points of lines and B-splines, the centers, radii and angles of
         arcs and ellipses, and, for curves that the solid model approximates, such as the
-        offsets of B-splines and tapers, their points at fixed parameters. The differences
-        are exact for data affine in the parameters, and second order in `h` otherwise,
-        whatever the shape of the curves, which a parameter may change. The curves are then
-        sampled at fixed parameters, finely enough for their positions (1 nm) and their
-        velocities (10⁻³ of each parameter's largest).
+        offsets of B-splines and tapers, their points at equal fractions of their lengths,
+        as many as keep their chords within 1 nm of them. The differences are exact for
+        data affine in the parameters, and second order in `h` otherwise, whatever the shape
+        of the curves, which a parameter may change. The curves are then sampled at fixed
+        parameters, finely enough for their positions (1 nm) and their velocities (10⁻³ of
+        each parameter's largest).
       + Other entities, such as polygons and entity types from other packages, are
         differenced at the vertices of `to_polygons`, which must be the same points of the
         geometry at `p0 ± h`. [`SolidModels.has_adaptive_curves`](@ref) says which entities

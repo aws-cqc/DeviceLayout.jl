@@ -218,6 +218,10 @@ function parametric_edge_nodes!(sm::SolidModel)
         parameter(node) = only(
             gmsh.model.get_parametrization(1, curve, gmsh.model.mesh.get_node(node)[1])
         )
+        # A closed curve's parameter wraps around at its seam, by its period.
+        lo, hi = only.(gmsh.model.get_parametrization_bounds(1, curve))
+        ends = (gmsh.model.get_value(1, curve, [lo]), gmsh.model.get_value(1, curve, [hi]))
+        period = sqrt(sum(abs2, ends[1] .- ends[2])) <= VELOCITY_MERGE_ATOL ? hi - lo : 0.0
         types, _, nodes = gmsh.model.mesh.get_elements(1, curve)
         for (type, ns) in zip(types, nodes)
             # The nodes of an edge: its two ends, then its inner nodes in order.
@@ -225,14 +229,19 @@ function parametric_edge_nodes!(sm::SolidModel)
             n > 2 || continue
             for e = 1:n:length(ns)
                 u0, u1 = parameter(ns[e]), parameter(ns[e + 1])
+                # An edge at the seam: its parameters differ by more than half the period.
+                if abs(u1 - u0) > period / 2 > 0
+                    u1 += u1 < u0 ? period : -period
+                end
                 a = gmsh.model.mesh.get_node(ns[e])[1]
                 b = gmsh.model.mesh.get_node(ns[e + 1])[1]
                 chord = sqrt(sum(abs2, b .- a))
                 for j = 1:(n - 2)
                     u = u0 + (u1 - u0) * j / (n - 1)
+                    period > 0 && (u = lo + mod(u - lo, period))
                     x = gmsh.model.get_value(1, curve, [u])
-                    # The node moves by far less than the edge's length, unless the edge's
-                    # parameters wrap around the seam of a closed curve: leave it then.
+                    # The node moves by far less than the edge's length, unless its
+                    # parameters are not those of the edge: leave it then.
                     old = gmsh.model.mesh.get_node(ns[e + 1 + j])[1]
                     sqrt(sum(abs2, x .- old)) < chord / 4 || continue
                     gmsh.model.mesh.set_node(ns[e + 1 + j], x, [u])

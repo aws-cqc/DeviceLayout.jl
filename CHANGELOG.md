@@ -26,10 +26,11 @@ The format of this changelog is based on
     return a field that is not the derivative, for example when a parameter changes the
     layout's topology. A method taking a `SolidModelTarget`, or a function of the parameters
     returning one, uses the target's layer mapping, z positions and extrusions, as `render!`
-    does, and keeps the field constant up to the air bridges that its postrendering raises. `SolidModels.has_adaptive_curves` says which entities `to_polygons`
-    samples by shape, as their curves then may only move rigidly. Entity types from other
-    packages are taken to, unless they declare otherwise. Adds DelaunayTriangulation.jl and the
-    SparseArrays standard library as dependencies.
+    does, and keeps the field constant up to the air bridges that its postrendering raises.
+    `SolidModels.has_adaptive_curves` says which entities `to_polygons` samples by shape, as
+    their curves then may only move rigidly. Entity types from other packages are taken to,
+    unless they declare otherwise. Adds DelaunayTriangulation.jl and the SparseArrays
+    standard library as dependencies.
   - `SolidModels.WithVelocities` declares the velocities of an entity's edges' control
     points for some parameters, which `SolidModels.design_velocities` then needs no
     layouts for, and checks with one random combination of them.

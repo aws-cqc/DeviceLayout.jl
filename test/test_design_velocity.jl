@@ -363,6 +363,31 @@ end
     end
     dt = SM.design_velocities(taper, (w=4.0μm,); zlimits=(-100μm, 100μm))
     @test dt.w(102.0, 100.0, 0.0) ≈ [0.5, 0, 0] atol = 1e-9
+    # Sampled curves are sampled until their chords are within the tolerance: the edges of a
+    # route of 2 mm, which 32 chords would miss by microns.
+    route = Path(Point(0μm, 0μm); α0=0°)
+    bspline!(
+        route,
+        [Point(600μm, 400μm), Point(1200μm, -300μm), Point(2000μm, 0μm)],
+        0°,
+        Paths.CPW(10μm, 6μm);
+        auto_speed=true
+    )
+    sampled = [q for l in SM._curve_loops(route[1]) for q in l if q isa SM._SampledPiece]
+    @test length(sampled) == 4
+    for q in sampled
+        m = length(q.points) - 1
+        @test m > SM.SAMPLED_CURVE_STEPS
+        chord_error = maximum(
+            SM._distance_to_segment(q.curve((k - 0.5) / m), q.points[k], q.points[k + 1]) for k = 1:m
+        )
+        @test chord_error <= SM.CURVE_SAMPLE_ATOL
+    end
+    # The layouts at p0 ± step are differenced at the samples of p0, however they sample.
+    q = first(sampled)
+    coarse = SM._resampled(q, (length(q.points) - 1) ÷ 2)
+    @test SM._same_structure([[coarse]], [[q]])
+    @test maximum(abs, SM._data_difference(coarse, q, q)) < 1e-9
     # Arcs, exactly: the corner radius of a rounded pad. The midpoint of a corner's arc moves
     # by 1/√2 - 1 in x and y.
     function rounded(p)
@@ -1099,6 +1124,28 @@ end
     boxed(m) = layer(m) == :cutout ? 100μm : 0μm
     db = SM.design_velocities(pads, (x1=120.0μm,); raised=boxed, zlimits=(-50μm, 50μm))
     @test only(db.x1.planes).slab == (0.0, 0.0)
+    # A platform translated and then extruded is raised to its top, and a union with
+    # geometry that is not raised raises none of that.
+    ops = [
+        ("_p", SM.translate!, ("bridge", 0μm, 0μm, 3μm)),
+        ("_p", SM.extrude_z!, ("_p", 2μm, 2)),
+        ("all", SM.union_geom!, ("_p", "metal", 2, 2))
+    ]
+    @test SchematicDrivenLayout._raised_heights(ops) == Dict("bridge" => 5μm)
+    # Raised heights that change with the parameters are an error.
+    function target_at(p)
+        t = ExamplePDK.singlechip_solidmodel_target()
+        p.x1 == 120.0μm && return t
+        i = findfirst(op -> op[2] === SM.translate!, t.postrenderer)
+        op = t.postrenderer[i]
+        t.postrenderer[i] = (op[1], op[2], (op[3][1:3]..., op[3][4] + 1μm), op[4:end]...)
+        return t
+    end
+    @test_throws r"change with the parameters" SM.design_velocities(
+        bridged,
+        (x1=120.0μm,),
+        target_at
+    )
     @test_throws r"lie within the heights" SM.design_velocities(
         pads,
         (x1=120.0μm,);
@@ -1370,6 +1417,22 @@ end
     @test edge_error() > 1e-5
     @test SM.parametric_edge_nodes!(sm) > 0
     @test edge_error() < 1e-9
+    # A closed curve, as other packages build: the edges at its seam, where its parameter
+    # wraps around, get evenly spaced parameters too, so that every edge's middle node
+    # moves.
+    closed = SolidModel("closed_curve"; overwrite=true)
+    occ = gmsh.model.occ
+    tags = [occ.add_point(100cos(2π * k / 8), 60sin(2π * k / 8), 0) for k = 0:7]
+    curve = occ.add_bspline([tags; tags[1]])
+    occ.add_plane_surface([occ.add_curve_loop([curve])])
+    occ.synchronize()
+    size0 = SM.get_gmsh_number("Mesh.MeshSizeMax")
+    SM.set_gmsh_option("Mesh.MeshSizeMax", 20)
+    gmsh.model.mesh.generate(2)
+    SM.set_gmsh_option("Mesh.MeshSizeMax", size0)
+    _, _, nodes = gmsh.model.mesh.get_elements(1, curve)
+    @test length(only(nodes)) > 30
+    @test SM.parametric_edge_nodes!(closed) == length(only(nodes)) ÷ 3
     SM.mesh_order(order0, optimize0)
 end
 

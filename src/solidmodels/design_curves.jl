@@ -4,13 +4,13 @@
 # the same data that `_add_loop!` and the ellipse renderer use. A piece is a line or a
 # Bézier span of a B-spline (its data its control points), a circular arc (center, radius,
 # start and sweep angles), an ellipse (center, radii, axis angle), or a curve sampled at
-# fixed parameters (its samples), for curves that the solid model approximates, such as the
-# offsets of B-splines. A piece's velocity is the derivative of its data, differenced at
-# p0 ± h or declared, so that no vertex has to be matched; the pieces are then sampled at
-# fixed parameters for the in-plane fields.
+# equal fractions of its length (its samples), for curves that the solid model
+# approximates, such as the offsets of B-splines. A piece's velocity is the derivative of
+# its data, differenced at p0 ± h or declared, so that no vertex has to be matched; the
+# pieces are then sampled at fixed parameters for the in-plane fields.
 
 import DeviceLayout: Paths, CurvilinearPolygon, CurvilinearRegion, StyledEntity, Plain
-import DeviceLayout: MeshSized, WithDirection, Ellipse, Rounded, OptionalStyle
+import DeviceLayout: MeshSized, WithDirection, Ellipse, Rounded, OptionalStyle, ToTolerance
 
 abstract type _Piece end
 
@@ -36,13 +36,19 @@ struct _EllipsePiece <: _Piece
     angle::Float64
 end
 
-# A curve that the solid model renders approximately, sampled at fixed parameters: its
-# velocity is interpolated linearly between the samples, and it is not exact at nodes.
+# A curve that the solid model renders approximately, such as an offset of a B-spline: its
+# points at equal fractions of its length, as many as keep its chords within
+# CURVE_SAMPLE_ATOL of it, and the curve (the fraction of its length ↦ its point), so that
+# the layouts at p0 ± h are sampled as p0's when differenced. Its velocity is interpolated
+# linearly between the samples, and it is not exact at nodes.
 struct _SampledPiece <: _Piece
     points::Vector{SVector{2, Float64}}
+    curve::Any
 end
 
+# The fewest and the most steps of a sampled curve.
 const SAMPLED_CURVE_STEPS = 32
+const MAX_SAMPLED_CURVE_STEPS = 2^14
 
 _degree(p::_BezierPiece) = length(p.points) - 1
 _is_line(p::_Piece) = p isa _BezierPiece && _degree(p) == 1
@@ -59,8 +65,15 @@ _ndata(p::Union{_BezierPiece, _SampledPiece}) = 2 * length(p.points)
 _ndata(::_ArcPiece) = 5
 _ndata(::_EllipsePiece) = 5
 
-# The difference of the data of two pieces of the same kind, with angles taken the short way.
+# The difference of the data of two pieces of the same kind, angles taken the short way.
 _data_difference(a::_Piece, b::_Piece) = _data(a) .- _data(b)
+# The same for pieces of the layouts at p0 ± h, as the piece `base` of p0 has its data:
+# sampled curves at its fractions of their lengths.
+_data_difference(a::_Piece, b::_Piece, base::_Piece) = _data_difference(a, b)
+function _data_difference(a::_SampledPiece, b::_SampledPiece, base::_SampledPiece)
+    m = length(base.points) - 1
+    return _data(_resampled(a, m)) .- _data(_resampled(b, m))
+end
 function _data_difference(a::_ArcPiece, b::_ArcPiece)
     d = _data(a) .- _data(b)
     d[4] = rem2pi(d[4], RoundNearest)
@@ -182,7 +195,7 @@ _position_steps(p::_ArcPiece, atol) =
     abs(p.sweep) / (2 * acos(clamp(1 - atol / p.radius, -1.0, 1.0)))
 # An ellipse bends most at the ends of its major axis, as a circle of radius r1 there does
 # per step of its angle.
-_position_steps(p::_EllipsePiece, atol) = π * sqrt(p.radii[1] / (2 * atol))
+_position_steps(p::_EllipsePiece, atol) = π * sqrt(maximum(p.radii) / (2 * atol))
 
 _velocity_bend(::_BezierPiece, d) = _bend(d)
 function _velocity_bend(p::_ArcPiece, d)
@@ -202,7 +215,7 @@ _curve_loops(e::CurvilinearRegion; kwargs...) = _region_loops(e.exterior, e.hole
 _curve_loops(e::CurvilinearPolygon; kwargs...) = _region_loops(e, CurvilinearPolygon[])
 # Styles that leave the geometry unchanged, as `to_primitives` passes them through, and
 # optional styles, as the keyword arguments choose them.
-const _KeepsGeometry = Union{Plain, MeshSized, WithDirection}
+const _KeepsGeometry = Union{Plain, MeshSized, WithDirection, ToTolerance}
 _curve_loops(e::StyledEntity{T, U, <:_KeepsGeometry}; kwargs...) where {T, U} =
     _curve_loops(e.ent; kwargs...)
 _curve_loops(e::StyledEntity{T, U, OptionalStyle}; kwargs...) where {T, U} =
@@ -241,6 +254,9 @@ function _curve_loops(e::Paths.Node; kwargs...)
     polys = DeviceLayout.pathtopolys(e; kwargs...)
     loops = Vector{_Piece}[]
     for p in (polys isa AbstractVector ? polys : [polys])
+        # Others, such as styled entities, are differenced at their vertices.
+        p isa Union{CurvilinearPolygon, CurvilinearRegion, DeviceLayout.AbstractPolygon} ||
+            return nothing
         exterior, holes = _curvilinear_loops(p)
         r = _region_loops(exterior, holes; polygons=true)
         isnothing(r) && return nothing
@@ -336,8 +352,8 @@ _curvilinear_loops(e) = throw(
 )
 
 # The pieces of a curve of a `CurvilinearPolygon`: exact for lines, B-splines and arcs (and
-# the constant offsets of lines and arcs, which the solid model renders as such), sampled at
-# fixed parameters for other continuous curves, and nothing for others.
+# the constant offsets of lines and arcs, which the solid model renders as such), sampled
+# for other continuous curves, and nothing for others.
 _curve_pieces(::Paths.Segment) = nothing
 _curve_pieces(s::Paths.ContinuousSegment) = _sampled_pieces(s)
 _curve_pieces(s::Paths.Straight) =
@@ -370,11 +386,33 @@ function _arc_piece(s::Paths.Turn)
     return _ArcPiece(center, r, α0 - σ * π / 2, Float64(ustrip(Unitful.rad, s.α)))
 end
 
+# A curve sampled in equal fractions of its length, in as many as keep the curve at the
+# middle of each step within CURVE_SAMPLE_ATOL of the chord. That distance falls as the
+# square of the number of steps, which gives the next number to try.
 function _sampled_pieces(s)
     L = pathlength(s)
-    return _Piece[_SampledPiece([
-        _stp_point(s(L * k / SAMPLED_CURVE_STEPS)) for k = 0:SAMPLED_CURVE_STEPS
-    ])]
+    at(f) = _stp_point(s(L * f))
+    chord_error(points, m) =
+        maximum(k -> _distance_to_segment(at((k - 0.5) / m), points[k], points[k + 1]), 1:m)
+    m = SAMPLED_CURVE_STEPS
+    points = [at(k / m) for k = 0:m]
+    e = chord_error(points, m)
+    while e > CURVE_SAMPLE_ATOL && m < MAX_SAMPLED_CURVE_STEPS
+        m = min(MAX_SAMPLED_CURVE_STEPS, ceil(Int, 1.1 * m * sqrt(e / CURVE_SAMPLE_ATOL)))
+        points = [at(k / m) for k = 0:m]
+        e = chord_error(points, m)
+    end
+    return _Piece[_SampledPiece(points, at)]
+end
+
+# The samples of `p` at the fractions k / m of its length, with its ends as they are snapped
+# to the vertices of its polygon.
+function _resampled(p::_SampledPiece, m)
+    length(p.points) == m + 1 && return p
+    return _SampledPiece(
+        [[p.points[1]]; [p.curve(k / m) for k = 1:(m - 1)]; [p.points[end]]],
+        p.curve
+    )
 end
 
 _stp_point(q) = SVector(_stp_float(getx(q)), _stp_float(gety(q)))
@@ -397,13 +435,14 @@ function _span_points(poles, knots)
     return [P[(3k - 2):(3k + 1)] for k = 1:((length(P) - 1) ÷ 3)]
 end
 
-# Whether two lists of pieces have the same structure, so that their data can be differenced.
+# Whether two lists of pieces have the same structure, so that their data can be differenced:
+# sampled curves in any number of steps, since they are differenced as p0 samples them.
 _same_structure(a, b) =
     length(a) == length(b) && all(
-        length(la) == length(lb) &&
-        all(typeof(p) == typeof(q) && _ndata(p) == _ndata(q) for (p, q) in zip(la, lb)) for
+        length(la) == length(lb) && all(_same_kind(p, q) for (p, q) in zip(la, lb)) for
         (la, lb) in zip(a, b)
     )
+_same_kind(p, q) = typeof(p) == typeof(q) && (p isa _SampledPiece || _ndata(p) == _ndata(q))
 
 # The largest velocity of a piece, about: of its control points or samples, or of its center,
 # radius and angles times its radius.

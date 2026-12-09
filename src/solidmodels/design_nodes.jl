@@ -68,7 +68,7 @@ function _piece_box(p::_ArcPiece)
     return (x0 - s, x1 + s, y0 - s, y1 + s)
 end
 function _piece_box(p::_EllipsePiece)
-    a = p.radii[1]
+    a = maximum(p.radii)
     return (p.center[1] - a, p.center[1] + a, p.center[2] - a, p.center[2] + a)
 end
 

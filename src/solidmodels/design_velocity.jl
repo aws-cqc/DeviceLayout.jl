@@ -434,9 +434,10 @@ be given otherwise.
     their curves, from the same data as the solid model renders, so that their curves may
     change shape: the control points of lines and B-splines, the centers, radii and angles
     of arcs and ellipses, and, for curves that the solid model approximates, such as the
-    offsets of B-splines and tapers, their points at fixed parameters. The differences are
-    exact for data affine in the parameters, and second order in the step otherwise. The
-    loops are then sampled at fixed parameters of the curves.
+    offsets of B-splines and tapers, their points at equal fractions of their lengths,
+    within 1 nm. The differences are exact for data affine in the parameters, and second
+    order in the step otherwise. The loops are then sampled at fixed parameters of the
+    curves.
   - Other entities, such as polygons and entity types from other packages, are
     differenced at the vertices of `to_polygons`, which must be the same points of the
     geometry at `p0 ± steps[k]`; [`SolidModels.has_adaptive_curves`](@ref) says which

@@ -142,7 +142,7 @@ function _check_declared(prepare, p, base, curves, names, js, step, units)
             )
             change, diff = 0.0, 0.0
             for (l, loop) in enumerate(b.pieces), (q, piece) in enumerate(loop)
-                fd = _data_difference(lp[i].pieces[l][q], lm[i].pieces[l][q]) ./ 2
+                fd = _data_difference(lp[i].pieces[l][q], lm[i].pieces[l][q], piece) ./ 2
                 expected = zero(fd)
                 for (j, d) in curves[i][l][q]
                     haskey(steps, j) && (expected .+= steps[j] .* d)
@@ -364,8 +364,7 @@ function _vertex_velocities(base, plus, minus, h, k)
                 "the curves of an entity on layer $(layer(b.meta)) changed in number or kind"
             )
             curves[i] = [
-                [_data_difference(pp, pm) ./ (2h) for (pp, pm) in zip(la, lb)] for
-                (la, lb) in zip(bp.pieces, bm.pieces)
+                [_data_difference(pp, pm, pb) ./ (2h) for (pp, pm, pb) in zip(la, lb, l0)] for (la, lb, l0) in zip(bp.pieces, bm.pieces, b.pieces)
             ]
             velocities[i] = Matrix{Float64}[]
             continue
