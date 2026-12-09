@@ -10,7 +10,7 @@
 # fixed parameters for the in-plane fields.
 
 import DeviceLayout: Paths, CurvilinearPolygon, CurvilinearRegion, StyledEntity, Plain
-import DeviceLayout: MeshSized, WithDirection, Ellipse, Rounded
+import DeviceLayout: MeshSized, WithDirection, Ellipse, Rounded, OptionalStyle
 
 abstract type _Piece end
 
@@ -72,38 +72,51 @@ function _data_difference(a::_EllipsePiece, b::_EllipsePiece)
     return d
 end
 
-# The Bernstein polynomials of degree `n` at `t`.
-function _bernstein(n, t)
-    b = zeros(n + 1)
-    b[1] = 1.0
-    for j = 1:n, i = (j + 1):-1:1
-        b[i] = (1 - t) * b[i] + (i > 1 ? t * b[i - 1] : 0.0)
+# The Bernstein polynomial of degree `n` and index `i` at `t`, for the low degrees of pieces.
+_bernstein(n, i, t) = binomial(n, i) * t^i * (1 - t)^(n - i)
+
+# Control point `i` (from 1) of the 2-vectors `c`, or of the data `d` of a piece, whose
+# points' coordinates are in turn: evaluation needs no allocation either way.
+_point(c::AbstractVector{<:SVector{2}}, i) = c[i]
+_point(d::AbstractVector{Float64}, i) = SVector(d[2i - 1], d[2i])
+_npoints(c::AbstractVector{<:SVector{2}}) = length(c)
+_npoints(d::AbstractVector{Float64}) = length(d) ÷ 2
+
+# The point of the Bézier curve of control points `c` at `t`, and its first and second
+# derivatives with respect to `t`.
+function _bezier_point(c, t)
+    n = _npoints(c) - 1
+    s = zero(SVector{2, Float64})
+    for i = 0:n
+        s += _bernstein(n, i, t) * _point(c, i + 1)
     end
-    return b
+    return s
+end
+function _bezier_tangent(c, t)
+    n = _npoints(c) - 1
+    s = zero(SVector{2, Float64})
+    for i = 0:(n - 1)
+        s += _bernstein(n - 1, i, t) * (_point(c, i + 2) - _point(c, i + 1))
+    end
+    return n * s
+end
+function _bezier_second(c, t)
+    n = _npoints(c) - 1
+    s = zero(SVector{2, Float64})
+    for i = 0:(n - 2)
+        s +=
+            _bernstein(n - 2, i, t) *
+            (_point(c, i + 3) - 2 * _point(c, i + 2) + _point(c, i + 1))
+    end
+    return n * (n - 1) * s
 end
 
-# The point of the curve of control points `c` (2-vectors, or the data `d` of a piece) at
-# `t`, and its derivative with respect to `t`.
-function _bezier_point(c::AbstractVector{<:SVector{2}}, t)
-    b = _bernstein(length(c) - 1, t)
-    return sum(b[i] * c[i] for i in eachindex(c))
-end
-_bezier_point(d::AbstractVector{Float64}, t) = _bezier_point(_pairs(d), t)
-function _bezier_tangent(c::AbstractVector{<:SVector{2}}, t)
-    n = length(c) - 1
-    n == 0 && return zero(SVector{2, Float64})
-    b = _bernstein(n - 1, t)
-    return n * sum(b[i] * (c[i + 1] - c[i]) for i = 1:n)
-end
-
-_pairs(d::AbstractVector{Float64}) = [SVector(d[2i - 1], d[2i]) for i = 1:(length(d) ÷ 2)]
-
-# The point at parameter `t` of a polyline through `c`, in equal steps.
+# The point at parameter `t` of a polyline through the points `c`, in equal steps.
 function _polyline_point(c, t)
-    m = length(c) - 1
+    m = _npoints(c) - 1
     s = clamp(t * m, 0, m)
     i = min(floor(Int, s), m - 1)
-    return (1 - (s - i)) * c[i + 1] + (s - i) * c[i + 2]
+    return (1 - (s - i)) * _point(c, i + 1) + (s - i) * _point(c, i + 2)
 end
 
 _unit(θ) = SVector(cos(θ), sin(θ))
@@ -122,7 +135,7 @@ end
 # The velocity at `t` of a piece whose data moves with the derivative `d`: the derivative of
 # its point at a fixed parameter.
 _velocity(::_BezierPiece, d::AbstractVector{Float64}, t) = _bezier_point(d, t)
-_velocity(::_SampledPiece, d::AbstractVector{Float64}, t) = _polyline_point(_pairs(d), t)
+_velocity(::_SampledPiece, d::AbstractVector{Float64}, t) = _polyline_point(d, t)
 function _velocity(p::_ArcPiece, d::AbstractVector{Float64}, t)
     θ = p.start + t * p.sweep
     return SVector(d[1], d[2]) + d[3] * _unit(θ) + p.radius * (d[4] + t * d[5]) * _normal(θ)
@@ -138,13 +151,15 @@ end
 
 # The largest deviation from the chord of a Bézier curve of degree n whose control points'
 # second differences are at most `s`, per step of 1 / m of its parameter: n (n - 1) s / (8 m²).
-function _bend(c::AbstractVector{<:SVector{2}})
-    length(c) < 3 && return 0.0
-    n = length(c) - 1
-    s = maximum(hypot((c[i] - 2c[i + 1] + c[i + 2])...) for i = 1:(n - 1))
+function _bend(c)
+    n = _npoints(c) - 1
+    n < 2 && return 0.0
+    s = maximum(
+        hypot((_point(c, i) - 2 * _point(c, i + 1) + _point(c, i + 2))...) for
+        i = 1:(n - 1)
+    )
     return n * (n - 1) * s / 8
 end
-_bend(d::AbstractVector{Float64}) = _bend(_pairs(d))
 
 # The number of equal steps of the parameter in which a piece is sampled, so that its chords
 # stay within `atol` of the curve, and the velocities between samples, interpolated
@@ -185,20 +200,35 @@ _velocity_bend(p::_EllipsePiece, d) =
 _curve_loops(e; kwargs...) = nothing
 _curve_loops(e::CurvilinearRegion; kwargs...) = _region_loops(e.exterior, e.holes)
 _curve_loops(e::CurvilinearPolygon; kwargs...) = _region_loops(e, CurvilinearPolygon[])
-# Styles that leave the geometry unchanged, as `to_primitives` passes them through.
-_curve_loops(
-    e::StyledEntity{T, U, <:Union{Plain, MeshSized, WithDirection}};
-    kwargs...
-) where {T, U} = _curve_loops(e.ent; kwargs...)
+# Styles that leave the geometry unchanged, as `to_primitives` passes them through, and
+# optional styles, as the keyword arguments choose them.
+const _KeepsGeometry = Union{Plain, MeshSized, WithDirection}
+_curve_loops(e::StyledEntity{T, U, <:_KeepsGeometry}; kwargs...) where {T, U} =
+    _curve_loops(e.ent; kwargs...)
+_curve_loops(e::StyledEntity{T, U, OptionalStyle}; kwargs...) where {T, U} =
+    _curve_loops(StyledEntity(e.ent, _optional_style(e.sty; kwargs...)); kwargs...)
+_optional_style(s::OptionalStyle; kwargs...) =
+    get(kwargs, s.flag, s.default) ? s.true_style : s.false_style
 # An entity with declared velocities is differentiated at its pieces, lines included.
 function _curve_loops(e::StyledEntity{T, U, <:WithVelocities}; kwargs...) where {T, U}
-    loops = _region_loops(_curvilinear_loops(DeviceLayout.unstyled(e))...; polygons=true)
+    loops = _region_loops(_curvilinear_loops(_declared_geometry(e.ent))...; polygons=true)
     (isnothing(loops) || !all(p -> p isa _BezierPiece, Iterators.flatten(loops))) && throw(
         ArgumentError(
             "an entity with declared velocities must have only lines and B-splines as edges"
         )
     )
     return loops
+end
+
+# The entity that declared velocities refer to: under the styles that keep its geometry.
+_declared_geometry(e) = e
+function _declared_geometry(e::StyledEntity)
+    e.sty isa _KeepsGeometry && return _declared_geometry(e.ent)
+    throw(
+        ArgumentError(
+            "velocities can be declared for entities whose styles keep their geometry, not for one styled $(e.sty)"
+        )
+    )
 end
 # A rounded polygon as its exact arcs (`to_curvilinear`), as `to_primitives` renders it.
 _curve_loops(
@@ -220,9 +250,10 @@ function _curve_loops(e::Paths.Node; kwargs...)
     all(loop -> all(_is_line, loop), loops) && return nothing
     return loops
 end
-# An ellipse, unless it is discretized (`Δθ`), as `to_primitives` keeps it.
+# An ellipse, unless it is discretized, as `to_primitives` keeps it: by `Δθ`, or by the
+# deprecated `rounded=false`, which takes precedence.
 function _curve_loops(e::Ellipse; Δθ=nothing, rounded=nothing, kwargs...)
-    (isnothing(Δθ) && something(rounded, true)) || return nothing
+    (isnothing(rounded) ? isnothing(Δθ) : rounded) || return nothing
     c = _stp_point(e.center)
     r = (_stp_float(e.radii[1]), _stp_float(e.radii[2]))
     return [_Piece[_EllipsePiece(c, r, Float64(ustrip(Unitful.rad, e.angle)))]]
@@ -245,12 +276,13 @@ end
 function _polygon_pieces(cp::CurvilinearPolygon)
     pts = [_stp_point(q) for q in cp.p]
     n = length(pts)
+    curve_at = _curve_index(cp)
     pieces = _Piece[]
     edges = UnitRange{Int}[]
     for i = 1:n
-        c = findfirst(==(i), cp.curve_start_idx)
+        c = curve_at[i]
         start = length(pieces) + 1
-        if isnothing(c)
+        if iszero(c)
             push!(pieces, _BezierPiece([pts[i], pts[mod1(i + 1, n)]]))
         else
             curve = _curve_pieces(cp.curves[c])
@@ -262,6 +294,26 @@ function _polygon_pieces(cp::CurvilinearPolygon)
         push!(edges, start:length(pieces))
     end
     return pieces, edges
+end
+
+# The curve that starts at each vertex of `cp`, by its index in `cp.curves`, or 0.
+function _curve_index(cp::CurvilinearPolygon)
+    index = zeros(Int, length(cp.p))
+    for (c, i) in enumerate(cp.curve_start_idx)
+        index[i] = c
+    end
+    return index
+end
+
+# The first end, middle and second end of edge `i` of `cp`, whose curve is `c` (0 for a
+# straight edge), as `WithVelocities` keys it: the middle of a B-spline at its parameter
+# 1/2, which transformations map to that of the transformed B-spline.
+function _edge_ends(cp, i, c)
+    a, b = cp.p[i], cp.p[mod1(i + 1, length(cp.p))]
+    iszero(c) && return (a, (a + b) / 2, b)
+    curve = cp.curves[c]
+    mid = curve isa Paths.BSpline ? curve.r(0.5) : curve(pathlength(curve) / 2)
+    return (a, mid, b)
 end
 
 function _snap_ends!(curve, a, b)

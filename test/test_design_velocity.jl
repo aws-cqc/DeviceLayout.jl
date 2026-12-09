@@ -36,7 +36,7 @@ end
     # Unitful points, and a matrix of points.
     @test dv.w(140μm, 10μm, 0μm) ≈ dv.w(140.0, 10.0, 0.0)
     X = [100.0 140.0 350.0; 0.0 10.0 0.0; 0.0 75.0 0.0]
-    @test dv.w(X) ≈ hcat(dv.w(100.0, 0.0, 0.0), dv.w(140.0, 10.0, 75.0), zeros(3))
+    @test dv.w(X) == hcat(dv.w(100.0, 0.0, 0.0), dv.w(140.0, 10.0, 75.0), zeros(3))
 
     # Combined displacement Σ δp V, with parameter changes in any length unit.
     d = SM.design_displacement(dv, (x0=1μm, w=2000nm))
@@ -538,6 +538,22 @@ end
     @test SM._curve_loops(MeshSized(1μm)(polygon))[1][2].points ==
           SM._curve_loops(polygon)[1][2].points
     @test isnothing(SM._curve_loops(CurvilinearPolygon(points(Rectangle(10μm, 10μm)))))
+    # Optional styles are chosen as the rendering options say, and ellipses are kept unless
+    # discretized, as `to_primitives` does.
+    optional = DeviceLayout.OptionalStyle(
+        DeviceLayout.Plain(),
+        :simulation;
+        false_style=DeviceLayout.NoRender(),
+        default=false
+    )(
+        polygon
+    )
+    @test length.(SM._curve_loops(optional; simulation=true)) == [5]
+    @test isnothing(SM._curve_loops(optional))
+    e = Ellipse(Point(0.0μm, 0.0μm), (10.0μm, 5.0μm), 0.0°)
+    @test !isnothing(SM._curve_loops(e)) && isnothing(SM._curve_loops(e; Δθ=1°))
+    @test !isnothing(SM._curve_loops(e; Δθ=1°, rounded=true))
+    @test isnothing(SM._curve_loops(e; rounded=false))
     # A step that changes the kind of a curve changes the layout's topology.
     function kinked(p)
         cs = CoordinateSystem("kinked", nm)
@@ -661,6 +677,76 @@ end
         Rectangle(10μm, 10μm),
         :h => [1 => [Point(0, 0), Point(0, 1)]]
     )
+    # Declarations refer to the entity's geometry: not under a style that changes it, nor
+    # around one, nor twice for one edge.
+    O, U = Point(0.0, 0.0), Point(0.0, 1.0)
+    rect = Rectangle(10μm, 10μm)
+    @test_throws r"styles keep their geometry" SM.WithVelocities(
+        Rounded(1μm)(rect),
+        :h => [1 => [O, O]]
+    )
+    @test_throws r"changes the entity's geometry" SM._declared_edges(
+        Rounded(1μm)(SM.WithVelocities(rect, :h => [i => [U, U] for i = 1:4]))
+    )
+    @test_throws r"twice" SM.WithVelocities(rect, :h => [1 => [O, O], 1 => [O, O]])
+    # A vertex's velocity may be given in different units on its two edges.
+    a, b = Point(1.0μm, 0.0μm), Point(1000.0nm, 0.0nm)
+    @test SM.WithVelocities(
+        rect,
+        :u => [1 => [a, a], 2 => [b, b], 3 => [a, a], 4 => [b, b]]
+    ) isa DeviceLayout.StyledEntity
+    # A B-spline of three points, its middle one declared to move, by the velocities of its
+    # poles: those of the B-spline of the points' and tangents' velocities, by linearity. In a
+    # placement that reflects it, the declared and differenced velocities agree.
+    spline(y) = Paths.BSpline(
+        [Point(0.0μm, 0.0μm), Point(60.0μm, y), Point(120.0μm, 0.0μm)],
+        Point(100.0μm, 0.0μm),
+        Point(100.0μm, 0.0μm)
+    )
+    vpoles = first(Paths._clamped_bspline(Paths.BSpline([O, U, O], O, O)))
+    function bump(p; declare=true)
+        cs = CoordinateSystem("bump", nm)
+        render!(cs, centered(Rectangle(600μm, 400μm)), SemanticMeta(:cutout))
+        pts = [
+            Point(0.0μm, 0.0μm),
+            Point(120.0μm, 0.0μm),
+            Point(120.0μm, 50.0μm),
+            Point(0.0μm, 50.0μm)
+        ]
+        polygon = CurvilinearPolygon(pts, [spline(p.y)], [1])
+        e = declare ? SM.WithVelocities(polygon, :y => [1 => vpoles]) : polygon
+        inner = CoordinateSystem("inner", nm)
+        place!(inner, e, SemanticMeta(:bump))
+        addref!(cs, sref(inner, Point(10μm, -20μm); xrefl=true, rot=30°))
+        return cs
+    end
+    dd = SM.design_velocities(bump, (y=20.0μm,); zlimits)
+    df = SM.design_velocities(p -> bump(p; declare=false), (y=20.0μm,); zlimits)
+    Xr = [400 .* rand(Random.Xoshiro(7), 2, 500) .- 200; zeros(1, 500)]
+    @test maximum(abs, dd.y(Xr) .- df.y(Xr)) < 1e-9
+    # The hole of a region, its edges keyed by loop and edge, moving with `x`, in a layout in
+    # nm of a region in μm.
+    function holed(p; declare=true)
+        cs = CoordinateSystem("holed", nm)
+        render!(cs, centered(Rectangle(600μm, 400μm)), SemanticMeta(:cutout))
+        hole = CurvilinearPolygon(
+            points(Rectangle(Point(p.x, 0.0μm), Point(p.x + 40μm, 30μm)))
+        )
+        region = CurvilinearRegion(
+            CurvilinearPolygon(points(centered(Rectangle(200μm, 150μm)))),
+            [hole]
+        )
+        X = Point(1.0, 0.0)
+        e =
+            declare ? SM.WithVelocities(region, :x => [(2, i) => [X, X] for i = 1:4]) :
+            region
+        place!(cs, e, SemanticMeta(:region))
+        return cs
+    end
+    dh = SM.design_velocities(holed, (x=-20.0μm,); zlimits)
+    dhf = SM.design_velocities(p -> holed(p; declare=false), (x=-20.0μm,); zlimits)
+    @test dh.x(0.0, 10.0, 0.0) ≈ [1, 0, 0] atol = 1e-9
+    @test maximum(abs, dh.x(Xr) .- dhf.x(Xr)) < 1e-9
 
     # A closed quadratic B-spline of 240 control points, each moving radially with its own
     # parameter: 3 layouts, and gradients equal to the contraction of the velocities.
@@ -706,9 +792,10 @@ end
     Xb = [800 .* rand(rng, 2, 3000) .- 400; 200 .* rand(rng, 1, 3000) .- 100]
     Gb = randn(rng, 3, 3000)
     dg = SM.design_gradient(db, Xb, Gb)
+    # Within the tolerance of the solves, on planes of about 10⁴ vertices.
     for k in (1, 120, 240)
         terms = Gb .* db[k](Xb)
-        @test dg[k] ≈ sum(terms) atol = 1e-12 * sum(abs, terms)
+        @test dg[k] ≈ sum(terms) atol = 1e-10 * sum(abs, terms)
     end
 end
 
@@ -1008,6 +1095,10 @@ end
         zlimits=(-50μm, 50μm)
     )
     @test only(dp.x1.planes).slab == (0.0, 5.0)
+    # Fixed raised geometry needs no slab, such as a box made by extruding a fixed area.
+    boxed(m) = layer(m) == :cutout ? 100μm : 0μm
+    db = SM.design_velocities(pads, (x1=120.0μm,); raised=boxed, zlimits=(-50μm, 50μm))
+    @test only(db.x1.planes).slab == (0.0, 0.0)
     @test_throws r"lie within the heights" SM.design_velocities(
         pads,
         (x1=120.0μm,);

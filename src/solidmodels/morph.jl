@@ -225,13 +225,17 @@ function parametric_edge_nodes!(sm::SolidModel)
             n > 2 || continue
             for e = 1:n:length(ns)
                 u0, u1 = parameter(ns[e]), parameter(ns[e + 1])
+                a = gmsh.model.mesh.get_node(ns[e])[1]
+                b = gmsh.model.mesh.get_node(ns[e + 1])[1]
+                chord = sqrt(sum(abs2, b .- a))
                 for j = 1:(n - 2)
                     u = u0 + (u1 - u0) * j / (n - 1)
-                    gmsh.model.mesh.set_node(
-                        ns[e + 1 + j],
-                        gmsh.model.get_value(1, curve, [u]),
-                        [u]
-                    )
+                    x = gmsh.model.get_value(1, curve, [u])
+                    # The node moves by far less than the edge's length, unless the edge's
+                    # parameters wrap around the seam of a closed curve: leave it then.
+                    old = gmsh.model.mesh.get_node(ns[e + 1 + j])[1]
+                    sqrt(sum(abs2, x .- old)) < chord / 4 || continue
+                    gmsh.model.mesh.set_node(ns[e + 1 + j], x, [u])
                     moved += 1
                 end
             end

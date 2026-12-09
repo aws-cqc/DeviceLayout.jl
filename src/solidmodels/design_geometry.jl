@@ -53,7 +53,7 @@ function _layout_entities(cs, map_meta, zmap, thickness, raised=(_) -> 0.0; kwar
                 isnothing(pieces) && has_adaptive_curves(e; kwargs...),
                 _entity_type(e),
                 pieces,
-                _declared_pieces(e),
+                _declared_pieces(e; kwargs...),
                 _stp_float(raised(m))
             )
         )
@@ -63,10 +63,11 @@ end
 
 # The declared velocities of the pieces of an entity's loops: its declared edges, as placed,
 # matched to its edges by their ends and middles, and split as its curves are into spans.
-function _declared_pieces(e)
-    edges = _declared_edges(e)
+function _declared_pieces(e; kwargs...)
+    edges = _declared_edges(e; kwargs...)
     isnothing(edges) && return nothing
-    exterior, holes = _curvilinear_loops(DeviceLayout.unstyled(e))
+    exterior, holes =
+        _curvilinear_loops(_declared_geometry(_with_declarations(e; kwargs...)))
     declared = [(_stp_point.(d.ends), d) for d in edges]
     # The declared edges by the cell of their first end, to find them in time that grows
     # with their number.
@@ -81,10 +82,10 @@ function _declared_pieces(e)
     for cp in (exterior, holes...)
         pieces, ranges = _polygon_pieces(cp)
         loop = [Pair{Symbol, Vector{Point}}[] for _ in pieces]
-        n = length(cp.p)
-        for i = 1:n
-            c = findfirst(==(i), cp.curve_start_idx)
-            ends = _stp_point.(_edge_ends(cp, i))
+        curve_at = _curve_index(cp)
+        for i in eachindex(cp.p)
+            c = curve_at[i]
+            ends = _stp_point.(_edge_ends(cp, i, c))
             for m in Iterators.flatten((near(ends[1]), near(ends[3])))
                 key, d = declared[m]
                 forward = all(_close.(key, ends))
@@ -108,21 +109,24 @@ function _declared_pieces(e)
     return out
 end
 
-# The first end, middle and second end of edge `i` of `cp`, as `WithVelocities` keys it.
-function _edge_ends(cp, i)
-    n = length(cp.p)
-    a, b = cp.p[i], cp.p[mod1(i + 1, n)]
-    c = findfirst(==(i), cp.curve_start_idx)
-    return (a, isnothing(c) ? (a + b) / 2 : cp.curves[c](pathlength(cp.curves[c]) / 2), b)
+# The entity with `WithVelocities` among its styles: under the styles that keep its geometry.
+_with_declarations(e; kwargs...) = e
+function _with_declarations(e::StyledEntity; kwargs...)
+    e.sty isa WithVelocities && return e.ent
+    e.sty isa OptionalStyle && return _with_declarations(
+        StyledEntity(e.ent, _optional_style(e.sty; kwargs...));
+        kwargs...
+    )
+    return _with_declarations(e.ent; kwargs...)
 end
 
 _close(p, q) = hypot((p - q)...) <= VELOCITY_MERGE_ATOL
 const _END_CELL = 1e-3 # μm, far above the merge tolerance
 
-# The control-point velocities of the spans of edge `i` of `cp`, curve `c` (or nothing for a
-# straight edge), from its declared velocities `vs`.
+# The control-point velocities of the spans of edge `i` of `cp`, curve `c` (0 for a straight
+# edge), from its declared velocities `vs`.
 function _declared_spans(cp, c, vs)
-    isnothing(c) && return [vs]
+    iszero(c) && return [vs]
     if length(vs) == 3 # a quadratic Bézier curve, raised to the cubic of its B-spline
         v0, v1, v2 = vs
         return [Point[v0, (v0 + 2v1) / 3, (2v1 + v2) / 3, v2]]

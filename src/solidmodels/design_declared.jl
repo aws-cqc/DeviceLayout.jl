@@ -6,7 +6,7 @@
 # carry them along whatever they do to the order of its vertices.
 
 import DeviceLayout: GeometryEntityStyle, GeometryEntity, StyledEntity, Transformation
-import Unitful: dimension
+import Unitful
 
 # The ends and middle of one declared edge, in the entity's coordinates, and its control-point
 # velocities for each parameter, from the first end to the second.
@@ -102,8 +102,9 @@ end
 
 # The declared edges of `s` on the entity `ent`, with their ends and middles, checked.
 function _resolve(s::WithVelocities, ent)
-    exterior, holes = _curvilinear_loops(DeviceLayout.unstyled(ent))
+    exterior, holes = _curvilinear_loops(_declared_geometry(ent))
     cps = [exterior; holes]
+    curve_at = map(_curve_index, cps)
     edges = Dict{NTuple{2, Int}, _DeclaredEdge}()
     for (k, list) in s.given, (key, vs) in list
         l, i = key isa Integer ? (1, Int(key)) : (Int(key[1]), Int(key[2]))
@@ -112,12 +113,14 @@ function _resolve(s::WithVelocities, ent)
                 "parameter :$k declares the velocity of edge $key, which the entity does not have"
             )
         )
-        cp = cps[l]
+        cp, c = cps[l], curve_at[l][i]
         e = get!(edges, (l, i)) do
-            return _DeclaredEdge(_edge_ends(cp, i), Pair{Symbol, Vector{Point}}[])
+            return _DeclaredEdge(_edge_ends(cp, i, c), Pair{Symbol, Vector{Point}}[])
         end
+        any(v -> first(v) == k, e.velocities) &&
+            throw(ArgumentError("parameter :$k declares the velocity of edge $key twice"))
         push!(e.velocities, k => Point[_declared_point(v) for v in vs])
-        _check_edge_velocities(cp, i, k, length(vs))
+        _check_edge_velocities(cp, i, c, k, length(vs))
     end
     _check_shared_vertices(cps, edges)
     return WithVelocities(s.given, collect(values(edges)))
@@ -126,9 +129,8 @@ end
 _declared_point(v::Point) = v
 _declared_point(v) = Point(v[1], v[2])
 
-function _check_edge_velocities(cp, i, k, n)
-    c = findfirst(==(i), cp.curve_start_idx)
-    if isnothing(c)
+function _check_edge_velocities(cp, i, c, k, n)
+    if iszero(c)
         n == 2 || throw(
             ArgumentError(
                 "parameter :$k gives $n velocities for the straight edge $i, which moves with its 2 ends; an edge that a parameter bends must be a curve"
@@ -165,7 +167,9 @@ function _check_shared_vertices(cps, edges)
             vb, va = _end_velocity(before, k, last), _end_velocity(after, k, first)
             scale = max(_norm(vb), _norm(va))
             iszero(scale) && continue
-            d = isnothing(vb) ? _norm(va) : isnothing(va) ? _norm(vb) : _norm(vb - va)
+            d =
+                isnothing(vb) ? _norm(va) :
+                isnothing(va) ? _norm(vb) : _difference(vb, va, k)
             d <= 1e-9 * scale || throw(
                 ArgumentError(
                     "parameter :$k moves vertex $i of loop $l with different velocities on its two edges" *
@@ -189,13 +193,41 @@ function _end_velocity(e, k, which)
     return nothing
 end
 
+# The size of a velocity, in the preferred units of its own, so that velocities given in
+# different units compare.
 _norm(::Nothing) = 0.0
-_norm(v::Point) = hypot(ustrip(v.x), ustrip(v.y))
+_norm(v::Point) = hypot(_magnitude(v.x), _magnitude(v.y))
+_magnitude(x::Unitful.Quantity) = Float64(ustrip(Unitful.upreferred(x)))
+_magnitude(x::Real) = Float64(x)
 
-# The declared edges of an entity, from the `WithVelocities` among its styles, or nothing.
-_declared_edges(e) = nothing
-function _declared_edges(e::StyledEntity)
-    e.sty isa WithVelocities || return _declared_edges(e.ent)
-    s = isnothing(e.sty.edges) ? _resolve(e.sty, e.ent) : e.sty
-    return s.edges
+function _difference(a::Point, b::Point, k)
+    try
+        return _norm(a - b)
+    catch e
+        e isa Unitful.DimensionError || rethrow()
+        throw(ArgumentError("parameter :$k gives velocities of different dimensions"))
+    end
+end
+
+# The declared edges of an entity, from the `WithVelocities` among its styles that keep its
+# geometry, or nothing. Optional styles are chosen as the keyword arguments say.
+_declared_edges(e; kwargs...) = nothing
+function _declared_edges(e::StyledEntity; kwargs...)
+    if e.sty isa WithVelocities
+        s = isnothing(e.sty.edges) ? _resolve(e.sty, e.ent) : e.sty
+        return s.edges
+    end
+    e.sty isa _KeepsGeometry && return _declared_edges(e.ent; kwargs...)
+    e.sty isa OptionalStyle && return _declared_edges(
+        StyledEntity(e.ent, _optional_style(e.sty; kwargs...));
+        kwargs...
+    )
+    # A style that changes the geometry, such as `Rounded`, around declarations: they would
+    # not be those of the rendered edges.
+    isnothing(_declared_edges(e.ent; kwargs...)) || throw(
+        ArgumentError(
+            "velocities are declared under a style that changes the entity's geometry ($(e.sty)); apply the style first"
+        )
+    )
+    return nothing
 end

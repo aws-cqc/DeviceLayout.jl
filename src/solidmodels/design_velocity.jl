@@ -130,65 +130,19 @@ end
 (d::DesignDisplacement)(x, y, z) = _evaluate(d, x, y, z)
 (d::DesignDisplacement)(X::AbstractMatrix) = _evaluate(d, X)
 
+# One evaluation for points and matrices of them, that of `_evaluate_all!`.
 function _evaluate(dv, x, y, z)
-    return _evaluate_point(dv, _stp_float(x), _stp_float(y), _stp_float(z))
+    v = _evaluate(dv, reshape([_stp_float(x), _stp_float(y), _stp_float(z)], 3, 1))
+    return SVector(v[1], v[2], v[3])
 end
+_evaluate(dv, X::AbstractMatrix) = only(_evaluate_all!([zeros(3, size(X, 2))], (dv,), X))
 
-function _evaluate(dv, X::AbstractMatrix)
-    size(X, 1) == 3 || throw(ArgumentError("expected a 3 × N matrix of points"))
-    out = zeros(3, size(X, 2))
-    for j in axes(X, 2)
-        v = _evaluate_point(
-            dv,
-            _stp_float(X[1, j]),
-            _stp_float(X[2, j]),
-            _stp_float(X[3, j])
-        )
-        out[1, j] = v[1]
-        out[2, j] = v[2]
-        out[3, j] = v[3]
-    end
-    return out
-end
-
-# The velocity at a point: on an exact curve, that of the curve, and elsewhere the fields of
-# the planes, interpolated in z; and the vertical field.
-function _evaluate_point(dv, x::Float64, y::Float64, z::Float64)
-    vx, vy = 0.0, 0.0
-    oncurve = IdDict{_CurveSet, Tuple{Int, Float64}}()
-    on(cs) = get!(() -> _on_curve(cs, x, y, z), oncurve, cs)
-    for (cs, d) in dv.curves
-        c, t = on(cs)
-        iszero(c) && continue
-        v = _curve_velocity(cs, d, c, t)
-        vx += v[1]
-        vy += v[2]
-    end
-    for pf in dv.planes
-        ψ = _profile(pf, z)
-        iszero(ψ) && continue
-        iszero(first(on(pf.curves))) || continue
-        t, λ = _locate(pf.mesh, x, y)
-        iszero(t) && continue
-        values = _values!(pf)
-        tri = view(pf.mesh.triangles, :, t)
-        for k = 1:3
-            vx += ψ * λ[k] * values[1, tri[k]]
-            vy += ψ * λ[k] * values[2, tri[k]]
-        end
-    end
-    return SVector(vx, vy, _vertical(dv.vertical, z))
-end
-
-# The values of the velocities or displacements `vs` (and of any other functions of `X`
-# among them) at the columns of `X`, as `[v(X) for v in vs]` gives them, locating each point
-# on the triangulation of each plane once for all of `vs` instead of once for each.
-_evaluate_all(vs, X::AbstractMatrix) =
-    _evaluate_all!([zeros(3, size(X, 2)) for _ in vs], vs, X)
-
-# The same into the `3 × N` matrices `out`, one for each of `vs`. The fields are taken one
-# at a time, so that each one's values stay in cache over the points, and each point is
-# located on each plane when first needed.
+# The values, into the `3 × N` matrices `out`, of the velocities or displacements `vs` (and
+# of any other functions of `X` among them) at the columns of `X`: at points of exact curves,
+# the curves' velocities, and elsewhere the fields of the planes, interpolated in z; and the
+# vertical fields. Each point is located on each plane's triangulation, and on the curves,
+# once for all of `vs`, and the fields are taken one at a time, so that each one's values
+# stay in cache over the points.
 function _evaluate_all!(out, vs, X::AbstractMatrix)
     size(X, 1) == 3 || throw(ArgumentError("expected a 3 × N matrix of points"))
     fields = Int[]
@@ -585,11 +539,12 @@ function design_velocities(
     )
 end
 
+# `g(m, p)` if `g` takes the parameters, and `g(m)` otherwise.
+_call_with(g, m, p) = applicable(g, m, p) ? g(m, p) : g(m)
+
 # The design velocities of the parameters `names` that extend the vertex velocities of the
 # geometry `base`: the in-plane field of each plane of the geometry where it moves, and its
 # profile in z.
-_call_with(g, m, p) = applicable(g, m, p) ? g(m, p) : g(m)
-
 function _design_velocities(
     names,
     units,
@@ -627,9 +582,9 @@ function _design_velocities(
     fields = [_PlaneField[] for _ in names]
     for (k, z) in enumerate(levels)
         any(i -> moves[i] && _present(base[i], z), eachindex(base)) || continue
-        slab = _raised_slab(base, levels, z, win, zlo, zhi)
+        # The support reaches beyond the slab: `_raised_slab` checks it.
+        slab = _raised_slab(base, moves, levels, z, win, zlo, zhi)
         support = _level_support(levels, k, zlo, zhi)
-        support = (min(support[1], slab[1]), max(support[2], slab[2]))
         mesh, system, given = _plane_velocity(
             base,
             velocities,
@@ -733,12 +688,13 @@ function _levels(base, win)
 end
 
 # The heights over which the field of the plane `z` is constant: from the plane to the
-# height to which postrendering raises geometry made from the entities on the plane in the
-# window, so that the platforms and legs of air bridges move with the edges below them.
-function _raised_slab(base, levels, z, win, zlo, zhi)
+# height to which postrendering raises geometry made from the moving entities on the plane,
+# so that the platforms and legs of air bridges move with the edges below them. Fixed raised
+# geometry needs none: its edges stay fixed, and its plane's field moves it within itself.
+function _raised_slab(base, moves, levels, z, win, zlo, zhi)
     lo, hi = z, z
-    for e in base
-        iszero(e.raised) && continue
+    for (i, e) in enumerate(base)
+        (moves[i] && !iszero(e.raised)) || continue
         (abs(e.z - z) <= VELOCITY_MERGE_ATOL && _bbox_overlaps(e.loops, win)) || continue
         lo, hi = min(lo, z + e.raised), max(hi, z + e.raised)
     end

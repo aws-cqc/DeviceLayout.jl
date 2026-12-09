@@ -497,7 +497,7 @@ function _target_design_velocities(f, p0, target_at; kwargs...)
     last = Ref{Any}(p0 => (sch0, target0, layer_extrusions_dz(target0, sch0)))
     function at(p)
         first(last[]) == p && return last[].second
-        sch, target = p == p0 ? sch0 : f(p), target_at(p)
+        sch, target = (p == p0 ? sch0 : f(p)), target_at(p)
         last[] = p => (sch, target, layer_extrusions_dz(target, sch))
         return last[].second
     end

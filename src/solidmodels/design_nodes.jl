@@ -6,13 +6,6 @@
 
 _dot(a::SVector{2}, b::SVector{2}) = a[1] * b[1] + a[2] * b[2]
 
-function _bezier_second(c::AbstractVector{<:SVector{2}}, t)
-    n = length(c) - 1
-    n < 2 && return zero(SVector{2, Float64})
-    b = _bernstein(n - 2, t)
-    return n * (n - 1) * sum(b[i] * (c[i + 2] - 2c[i + 1] + c[i]) for i = 1:(n - 1))
-end
-
 # The parameter of the point of `p` nearest to `x`, and its distance: Newton's method for the
 # zero of (C(t) - x) · C'(t), from the nearest of a few points of the curve, within [0, 1].
 function _project(p::_BezierPiece, x::SVector{2, Float64})
@@ -86,7 +79,7 @@ end
 # the piece, instead of the field's interpolation between the samples of the curves.
 struct _CurveSet
     pieces::Vector{_Piece}
-    boxes::Vector{NTuple{4, Float64}} # the bounding box of each piece's control points
+    boxes::Vector{NTuple{4, Float64}} # the bounding box of each piece
     entity::Vector{Int} # the entity of each piece, its loop, and its place in the loop
     loop::Vector{NTuple{2, Int}}
     place::Vector{NTuple{2, Int}} # (index, number of pieces in the loop)
@@ -117,14 +110,12 @@ function _curve_set(base, win)
         e = base[i]
         zr = minmax(e.z, e.z + e.thickness)
         piece = e.pieces[l][q]
-        begin
-            push!(pieces, piece)
-            push!(boxes, _piece_box(piece))
-            push!(entity, i)
-            push!(loops, (i, l))
-            push!(place, (q, length(e.pieces[l])))
-            push!(zrange, zr)
-        end
+        push!(pieces, piece)
+        push!(boxes, _piece_box(piece))
+        push!(entity, i)
+        push!(loops, (i, l))
+        push!(place, (q, length(e.pieces[l])))
+        push!(zrange, zr)
     end
     edges, edge_entity = NTuple{2, SVector{2, Float64}}[], Int[]
     edge_zrange, edge_boxes = NTuple{2, Float64}[], NTuple{4, Float64}[]
@@ -192,12 +183,15 @@ _in_range(z, (lo, hi)) = lo - VELOCITY_MERGE_ATOL <= z <= hi + VELOCITY_MERGE_AT
 _in_box(x, y, (x0, x1, y0, y1), pad) =
     x0 - pad <= x <= x1 + pad && y0 - pad <= y <= y1 + pad
 
+# No cells, for lookups that find none: never modified.
+const _NO_CELLS = Int[]
+
 # The piece that the point (x, y, z) lies on and its parameter there, or (0, 0.0).
 function _on_curve(cs::_CurveSet, x::Float64, y::Float64, z::Float64)
     isempty(cs.pieces) && return 0, 0.0
     X = SVector(x, y)
     best, tbest = 0, 0.0
-    for c in get(cs.grid.cells, _cellindex(cs.grid, X), Int[])
+    for c in get(cs.grid.cells, _cellindex(cs.grid, X), _NO_CELLS)
         (_in_range(z, cs.zrange[c]) && _in_box(x, y, cs.boxes[c], VELOCITY_MERGE_ATOL)) ||
             continue
         t, d = _project(cs.pieces[c], X)
@@ -210,7 +204,7 @@ function _on_curve(cs::_CurveSet, x::Float64, y::Float64, z::Float64)
     end
     best == 0 && return 0, 0.0
     # Near another entity's edge, entities touch, and the field keeps them so.
-    for s in get(cs.edge_grid.cells, _cellindex(cs.edge_grid, X), Int[])
+    for s in get(cs.edge_grid.cells, _cellindex(cs.edge_grid, X), _NO_CELLS)
         (cs.edge_entity[s] == cs.entity[best] || !_in_range(z, cs.edge_zrange[s])) &&
             continue
         a, b = cs.edges[s]

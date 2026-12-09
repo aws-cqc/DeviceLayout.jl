@@ -52,8 +52,8 @@ function _boundary_velocities(prepare, p0, names, steps; check=true)
         # The step taken, once rounded to the type of the parameter.
         hfloat = _parameter_float((plus[k] - minus[k]) / 2, units[j], k)
         v, d, dz = _vertex_velocities(base, prepare(plus), prepare(minus), hfloat, k)
-        moved = _snap_velocities!(v)
-        moved |= _add_curve_velocities!(curves, d, j)
+        moved = _snap_velocities!(v, d, base)
+        _add_curve_velocities!(curves, d, j)
         if any(z -> any(!iszero, z), dz)
             vertical[j] = dz
             moved = true
@@ -141,14 +141,15 @@ function _check_declared(prepare, p, base, curves, names, js, step, units)
                 "The curves of an entity on layer $(layer(b.meta)) change in number or kind with the declared parameters"
             )
             change, diff = 0.0, 0.0
-            for (l, loop) in enumerate(b.pieces), q in eachindex(loop)
+            for (l, loop) in enumerate(b.pieces), (q, piece) in enumerate(loop)
                 fd = _data_difference(lp[i].pieces[l][q], lm[i].pieces[l][q]) ./ 2
                 expected = zero(fd)
                 for (j, d) in curves[i][l][q]
                     haskey(steps, j) && (expected .+= steps[j] .* d)
                 end
-                change = max(change, maximum(abs, expected))
-                diff = max(diff, maximum(abs, fd .- expected))
+                # In lengths, for arcs and ellipses whose data have angles too.
+                change = max(change, _velocity_scale(piece, expected))
+                diff = max(diff, _velocity_scale(piece, fd .- expected))
             end
             push!(changes, (i, change, diff))
         else
@@ -472,17 +473,30 @@ function _align_vertices(a, b)
     return [mod1(shift + dir * (i - 1), n) for i = 1:n], bestd
 end
 
-# Set velocities below round-off of the layout's coordinates to exactly zero, so that fixed
-# geometry is exactly fixed. Return whether anything moves.
-function _snap_velocities!(vel)
+# Set the velocities of a parameter below round-off of the layout's coordinates to exactly
+# zero, so that fixed geometry is exactly fixed: those of the vertices `vel` and of the curves'
+# data `curves`, against the largest of either. Return whether anything moves.
+function _snap_velocities!(vel, curves, base)
     vmax = 0.0
     for loops in vel, v in loops, j in axes(v, 2)
         vmax = max(vmax, hypot(v[1, j], v[2, j]))
+    end
+    for (i, di) in enumerate(curves)
+        isnothing(di) && continue
+        for (l, loop) in enumerate(di), (q, d) in enumerate(loop)
+            vmax = max(vmax, _velocity_scale(base[i].pieces[l][q], d))
+        end
     end
     iszero(vmax) && return false
     tol = 1e-6 * vmax
     for loops in vel, v in loops, j in axes(v, 2)
         hypot(v[1, j], v[2, j]) < tol && (v[:, j] .= 0.0)
+    end
+    for (i, di) in enumerate(curves)
+        isnothing(di) && continue
+        for (l, loop) in enumerate(di), (q, d) in enumerate(loop)
+            _velocity_scale(base[i].pieces[l][q], d) < tol && fill!(d, 0.0)
+        end
     end
     return true
 end
