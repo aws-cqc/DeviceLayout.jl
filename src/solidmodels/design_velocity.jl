@@ -25,15 +25,22 @@ struct _PlaneField
     support::NTuple{2, Float64}
     given::SparseMatrixCSC{Float64, Int} # n × 2, zero at the free vertices
     values::Base.RefValue{Union{Nothing, Matrix{Float64}}} # 2 × n, once solved for
+    # The exact curves of the geometry: at points on them, the curves' velocities replace
+    # the field.
+    curves::_CurveSet
 end
-_PlaneField(mesh, system, slab, support, given) = _PlaneField(
+_PlaneField(mesh, system, slab, support, given, curves) = _PlaneField(
     mesh,
     system,
     slab,
     support,
     given,
-    Ref{Union{Nothing, Matrix{Float64}}}(nothing)
+    Ref{Union{Nothing, Matrix{Float64}}}(nothing),
+    curves
 )
+
+# The velocities of the pieces of a curve set (piece => data derivative), for points on them.
+const _CurveVelocities = Tuple{_CurveSet, Dict{Int, Vector{Float64}}}
 
 # The values of a field at the vertices of its triangulation, solved for on first use.
 function _values!(pf::_PlaneField)
@@ -66,11 +73,17 @@ of the velocities of the edges on the plane in a rectangular window around the m
 geometry, and it is interpolated linearly in z between the planes. It is zero on fixed
 edges, on the window boundary, outside the window and beyond the planes next to the moving
 geometry. It has no z component, so planar interfaces stay planar.
+
+At points of the exact curves of `CurvilinearPolygon`s and `CurvilinearRegion`s (their lines
+and B-splines), within 1 pm of a curve and at the z of its entity, as are the nodes of a mesh
+of the solid model, ``V`` is the curve's own velocity, so that the mesh's boundary moves with
+the curves exactly. Where entities touch or cross, the interpolation gives the velocity.
 """
 struct DesignVelocity
     parameter::Symbol
     unit::Unitful.Units
     planes::Vector{_PlaneField}
+    curves::Vector{_CurveVelocities}
 end
 
 """
@@ -91,6 +104,7 @@ parameters, constructed with [`SolidModels.design_displacement`](@ref). Callable
 """
 struct DesignDisplacement
     planes::Vector{_PlaneField}
+    curves::Vector{_CurveVelocities}
 end
 
 function Base.show(io::IO, dv::DesignVelocity)
@@ -106,21 +120,21 @@ end
 
 ######## Evaluation
 
-(dv::DesignVelocity)(x, y, z) = _evaluate(dv.planes, x, y, z)
-(dv::DesignVelocity)(X::AbstractMatrix) = _evaluate(dv.planes, X)
-(d::DesignDisplacement)(x, y, z) = _evaluate(d.planes, x, y, z)
-(d::DesignDisplacement)(X::AbstractMatrix) = _evaluate(d.planes, X)
+(dv::DesignVelocity)(x, y, z) = _evaluate(dv, x, y, z)
+(dv::DesignVelocity)(X::AbstractMatrix) = _evaluate(dv, X)
+(d::DesignDisplacement)(x, y, z) = _evaluate(d, x, y, z)
+(d::DesignDisplacement)(X::AbstractMatrix) = _evaluate(d, X)
 
-function _evaluate(planes, x, y, z)
-    return _evaluate_point(planes, _stp_float(x), _stp_float(y), _stp_float(z))
+function _evaluate(dv, x, y, z)
+    return _evaluate_point(dv, _stp_float(x), _stp_float(y), _stp_float(z))
 end
 
-function _evaluate(planes, X::AbstractMatrix)
+function _evaluate(dv, X::AbstractMatrix)
     size(X, 1) == 3 || throw(ArgumentError("expected a 3 × N matrix of points"))
     out = zeros(3, size(X, 2))
     for j in axes(X, 2)
         v = _evaluate_point(
-            planes,
+            dv,
             _stp_float(X[1, j]),
             _stp_float(X[2, j]),
             _stp_float(X[3, j])
@@ -131,11 +145,23 @@ function _evaluate(planes, X::AbstractMatrix)
     return out
 end
 
-function _evaluate_point(planes, x::Float64, y::Float64, z::Float64)
+# The velocity at a point: on an exact curve, that of the curve, and elsewhere the fields of
+# the planes, interpolated in z.
+function _evaluate_point(dv, x::Float64, y::Float64, z::Float64)
     vx, vy = 0.0, 0.0
-    for pf in planes
+    oncurve = IdDict{_CurveSet, Tuple{Int, Float64}}()
+    on(cs) = get!(() -> _on_curve(cs, x, y, z), oncurve, cs)
+    for (cs, d) in dv.curves
+        c, t = on(cs)
+        iszero(c) && continue
+        v = _curve_velocity(cs, d, c, t)
+        vx += v[1]
+        vy += v[2]
+    end
+    for pf in dv.planes
         ψ = _profile(pf, z)
         iszero(ψ) && continue
+        iszero(first(on(pf.curves))) || continue
         t, λ = _locate(pf.mesh, x, y)
         iszero(t) && continue
         values = _values!(pf)
@@ -176,15 +202,33 @@ function _evaluate_all!(out, vs, X::AbstractMatrix)
     triangle = zeros(Int, length(slot), n)
     weights = zeros(SVector{3, Float64}, length(slot), n)
     done = falses(length(slot), n)
+    # The pieces that the points lie on, for each curve set, found once.
+    classified = IdDict{_CurveSet, Tuple{Vector{Int}, Vector{Float64}}}()
+    on(cs) =
+        get!(classified, cs) do
+            ct = [_on_curve(cs, x[j], y[j], z[j]) for j = 1:n]
+            return first.(ct), last.(ct)
+        end
     for k in fields
         o = out[k]
         fill!(o, 0.0)
+        for (cs, d) in vs[k].curves
+            cs_c, cs_t = on(cs)
+            for j = 1:n
+                iszero(cs_c[j]) && continue
+                v = _curve_velocity(cs, d, cs_c[j], cs_t[j])
+                o[1, j] += v[1]
+                o[2, j] += v[2]
+            end
+        end
         for pf in vs[k].planes
             m = slot[pf.mesh]
             values = nothing
+            curve = isempty(pf.curves.pieces) ? nothing : first(on(pf.curves))
             for j = 1:n
                 ψ = _profile(pf, z[j])
                 iszero(ψ) && continue
+                isnothing(curve) || iszero(curve[j]) || continue
                 if !done[m, j]
                     triangle[m, j], weights[m, j] = _locate(pf.mesh, x[j], y[j])
                     done[m, j] = true
@@ -227,6 +271,7 @@ function design_displacement(velocities, δp::NamedTuple)
     # their given values, so that the displacement is one harmonic solve per component.
     combined = IdDict{_PlaneMesh, _PlaneField}()
     order = _PlaneMesh[]
+    curves = IdDict{_CurveSet, Dict{Int, Vector{Float64}}}()
     for (k, δ) in pairs(δp)
         haskey(velocities, k) ||
             throw(ArgumentError("no design velocity for parameter :$k"))
@@ -242,16 +287,32 @@ function design_displacement(velocities, δp::NamedTuple)
                     pf.system,
                     pf.slab,
                     pf.support,
-                    old.given + w * pf.given
+                    old.given + w * pf.given,
+                    pf.curves
                 )
             else
-                combined[pf.mesh] =
-                    _PlaneField(pf.mesh, pf.system, pf.slab, pf.support, w * pf.given)
+                combined[pf.mesh] = _PlaneField(
+                    pf.mesh,
+                    pf.system,
+                    pf.slab,
+                    pf.support,
+                    w * pf.given,
+                    pf.curves
+                )
                 push!(order, pf.mesh)
             end
         end
+        for (cs, d) in dv.curves
+            merged = get!(Dict{Int, Vector{Float64}}, curves, cs)
+            for (c, dc) in d
+                merged[c] = haskey(merged, c) ? merged[c] .+ w .* dc : w .* dc
+            end
+        end
     end
-    return DesignDisplacement([combined[m] for m in order])
+    return DesignDisplacement(
+        [combined[m] for m in order],
+        _CurveVelocities[(cs, d) for (cs, d) in curves]
+    )
 end
 
 """
@@ -272,7 +333,8 @@ the gradient, in units of ``J`` per `STP_UNIT`, or a `3 × N × K` array of the 
 
 Each node is located once on the triangulation of each plane, and the adjoint of the
 harmonic interpolation carries the gradient to the vertices where the fields are given, one
-solve for each quantity and component on each plane. The fields are not solved for, so that
+solve for each quantity and component on each plane. At nodes on exact curves, the gradient
+is contracted with the curves' velocities directly. The fields are not solved for, so that
 the cost grows with the number of nodes and of quantities, and hardly with that of
 parameters, rather than with their product as for `sum(G .* dv(X))` for each parameter `dv`.
 """
@@ -287,6 +349,18 @@ function _design_gradient(dvs, X, G)
     (ndims(G) in (2, 3) && size(G, 1) == 3 && size(G, 2) == size(X, 2)) ||
         throw(ArgumentError("expected a 3 × N or 3 × N × K gradient at the 3 × N points"))
     K = size(G, 3)
+    n = size(X, 2)
+    x = [_stp_float(X[1, j]) for j = 1:n]
+    y = [_stp_float(X[2, j]) for j = 1:n]
+    z = [_stp_float(X[3, j]) for j = 1:n]
+    # The pieces that the nodes lie on, for each curve set: there the gradient is contracted
+    # with the curves' velocities directly, and not carried by the adjoint of the fields.
+    classified = IdDict{_CurveSet, Tuple{Vector{Int}, Vector{Float64}}}()
+    on(cs) =
+        get!(classified, cs) do
+            ct = [_on_curve(cs, x[j], y[j], z[j]) for j = 1:n]
+            return first.(ct), last.(ct)
+        end
     # The gradient accumulated on the vertices of each triangulation, for each profile: at
     # vertex i, the in-plane part of Σₖ ψ(zₖ) λᵢ(xₖ) gₖ. The adjoint of the harmonic
     # interpolation then carries it to the vertices with given values.
@@ -296,10 +370,12 @@ function _design_gradient(dvs, X, G)
         key = (pf.slab..., pf.support...)
         haskey(profiles, key) && continue
         h = zeros(2, size(pf.mesh.points, 2), K)
+        curve = isempty(pf.curves.pieces) ? nothing : first(on(pf.curves))
         for j in axes(X, 2)
-            ψ = _profile(pf, _stp_float(X[3, j]))
+            ψ = _profile(pf, z[j])
             iszero(ψ) && continue
-            t, λ = _locate(pf.mesh, _stp_float(X[1, j]), _stp_float(X[2, j]))
+            isnothing(curve) || iszero(curve[j]) || continue
+            t, λ = _locate(pf.mesh, x[j], y[j])
             iszero(t) && continue
             for c = 1:3
                 i, w = pf.mesh.triangles[c, t], ψ * λ[c]
@@ -314,6 +390,17 @@ function _design_gradient(dvs, X, G)
         end
         profiles[key] = h
     end
+    # The nodes on each curve set's pieces, by piece, for the parameters that move them.
+    oncurve = IdDict{_CurveSet, Dict{Int, Vector{Int}}}()
+    for dv in dvs, (cs, _) in dv.curves
+        haskey(oncurve, cs) && continue
+        cs_c, _ = on(cs)
+        nodes = Dict{Int, Vector{Int}}()
+        for j = 1:n
+            iszero(cs_c[j]) || push!(get!(Vector{Int}, nodes, cs_c[j]), j)
+        end
+        oncurve[cs] = nodes
+    end
     return map(dvs) do dv
         d = zeros(K)
         for pf in dv.planes
@@ -321,6 +408,15 @@ function _design_gradient(dvs, X, G)
             rows, vals = rowvals(pf.given), nonzeros(pf.given)
             for c = 1:2, a in nzrange(pf.given, c), q = 1:K
                 d[q] += vals[a] * w[c, rows[a], q]
+            end
+        end
+        for (cs, dc) in dv.curves
+            _, cs_t = on(cs)
+            for (c, _) in dc, j in get(oncurve[cs], c, Int[])
+                v = _curve_velocity(cs, dc, c, cs_t[j])
+                for q = 1:K
+                    d[q] += G[1, j, q] * v[1] + G[2, j, q] * v[2]
+                end
             end
         end
         return ndims(G) == 2 ? d[1] : d
@@ -428,12 +524,13 @@ function design_velocities(
         haskey(p0, k) || throw(ArgumentError("parameter :$k is not in p0"))
     end
     prepare(p) = _layout_entities(f(p), map_meta, zmap, thickness; kwargs...)
-    base, velocities, units, _ = _boundary_velocities(prepare, p0, names, steps; check)
+    base, velocities, units, curves = _boundary_velocities(prepare, p0, names, steps; check)
     return _design_velocities(
         names,
         units,
         base,
-        velocities;
+        velocities,
+        curves;
         window,
         margin,
         zlimits,
@@ -449,7 +546,8 @@ function _design_velocities(
     names,
     units,
     base,
-    velocities;
+    velocities,
+    curves;
     window,
     margin,
     zlimits,
@@ -462,6 +560,7 @@ function _design_velocities(
     moves = [_entity_moves(velocities, i) for i in eachindex(base)]
     _check_moving_extrusions(base, moves, win)
     levels = _levels(base, win)
+    cs = _curve_set(base, win)
     fields = [_PlaneField[] for _ in names]
     for (k, z) in enumerate(levels)
         any(i -> moves[i] && _present(base[i], z), eachindex(base)) || continue
@@ -477,11 +576,30 @@ function _design_velocities(
         )
         for j in eachindex(names)
             nnz(given[j]) == 0 && continue
-            push!(fields[j], _PlaneField(mesh, system, (z, z), support, given[j]))
+            push!(fields[j], _PlaneField(mesh, system, (z, z), support, given[j], cs))
+        end
+    end
+    # The velocities of the exact pieces, in the order of the curve set.
+    moving = [Dict{Int, Vector{Float64}}() for _ in names]
+    c = 0
+    for (i, e) in enumerate(base)
+        (isnothing(e.pieces) || !_bbox_overlaps(e.loops, win)) && continue
+        for (l, loop) in enumerate(e.pieces), q in eachindex(loop)
+            c += 1
+            for (j, d) in curves[i][l][q]
+                moving[j][c] = d
+            end
         end
     end
     return NamedTuple{names}(
-        Tuple(DesignVelocity(names[j], units[j], fields[j]) for j in eachindex(names))
+        Tuple(
+            DesignVelocity(
+                names[j],
+                units[j],
+                fields[j],
+                isempty(cs.pieces) ? _CurveVelocities[] : _CurveVelocities[(cs, moving[j])]
+            ) for j in eachindex(names)
+        )
     )
 end
 

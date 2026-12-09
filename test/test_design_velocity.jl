@@ -381,6 +381,8 @@ end
 
 @testitem "Design velocities of exact curves" setup = [CommonTestSetup, DesignVelocitySetup] begin
     using Unitful: uconvert
+    import Random
+    import StaticArrays: SVector
     # A region whose lower side is a quadratic B-spline of five control points, as
     # `CurvilinearPolygon`s render it exactly: a 2-point `BSpline` for each part. `h` is the
     # height of the middle control point, which raises the side by its basis function.
@@ -404,16 +406,43 @@ end
     )
     zlimits = (-10μm, 10μm)
     dv = SM.design_velocities(region, (h=0.0μm,); zlimits)
-    # Exact at the samples, among them the ends of each part, and linear between them, within
-    # 10⁻³ of the largest velocity.
-    for x in (20.0, 60.0, 100.0, 140.0)
-        @test dv.h(x, 0.0, 0.0) ≈ [0, basis(x), 0] atol = 1e-12
-    end
-    @test maximum(abs(dv.h(x, 0.0, 0.0)[2] - basis(x)) for x = 20:0.25:140) < 1e-3
+    # Exact on the side, at h = 0 the line y = 0, and between its samples, which the in-plane
+    # field interpolates linearly, within 10⁻³ of the largest velocity just off it.
+    @test maximum(abs(dv.h(x, 0.0, 0.0)[2] - basis(x)) for x = 20:0.25:140) < 1e-12
+    @test maximum(abs(dv.h(x, 0.001, 0.0)[2] - basis(x)) for x = 20:0.25:140) < 2e-3
     # The parts are curves at any design, so that the derivative is the same where one more
     # nanometre of the spline's bend would add a vertex to its polygon.
     @test SM.design_velocities(region, (h=4.0nm,); zlimits).h(80.0, 0.003, 0.0) ≈
           [0, 0.75, 0] atol = 1e-6
+    # At points of the curves, such as the nodes of a mesh, the velocity is the curves' own,
+    # exactly, here on the side bent by h = 8 μm: the B-spline's point at u ∈ [0, 3].
+    db = SM.design_velocities(region, (h=8.0μm,); zlimits)
+    ctrl = [SVector(40.0 * j, j == 2 ? 8.0 : 0.0) for j = 0:4]
+    function on_side(u)
+        i = min(floor(Int, u), 2) + 1
+        t = u - (i - 1)
+        b0, b1, b2 =
+            (ctrl[i] + ctrl[i + 1]) / 2, ctrl[i + 1], (ctrl[i + 1] + ctrl[i + 2]) / 2
+        return (1 - t)^2 * b0 + 2t * (1 - t) * b1 + t^2 * b2
+    end
+    us = range(0, 3, length=301)
+    @test maximum(abs(db.h(on_side(u)..., 0.0)[2] - basis(20 + 40u)) for u in us) < 1e-12
+    # Off the sheet's plane, the point is not on the curve, and the field gives it.
+    @test db.h(on_side(1.5)..., 5.0)[2] ≈ 0.75 / 2 atol = 1e-3
+    # The gradient at nodes on the curve is contracted with the curve's velocities.
+    rng = Random.Xoshiro(5)
+    X = hcat(
+        reduce(hcat, [[on_side(u)..., 0.0] for u in us]),
+        [
+            160 .* rand(rng, 1, 300)
+            40 .* rand(rng, 1, 300) .- 5
+            10 .* rand(rng, 1, 300) .- 5
+        ]
+    )
+    G = randn(rng, 3, size(X, 2))
+    terms = G .* db.h(X)
+    @test SM.design_gradient(db.h, X, G) ≈ sum(terms) atol = 1e-12 * sum(abs, terms)
+    @test SM.design_displacement(db, (h=2μm,))(X) ≈ 2 .* db.h(X) atol = 1e-12
 
     # A B-spline of four points, whose second point `y` moves: at the points of the curve,
     # its velocity is the derivative of the curve at a fixed parameter.
@@ -444,8 +473,30 @@ end
     for t in (0.1, 0.3, 0.5, 0.7, 0.9)
         x = spline(20.0μm).r(t)
         v = (spline(20.0μm + h).r(t) - spline(20.0μm - h).r(t)) / 2h
-        @test dw.y(ustrip(μm, x.x), ustrip(μm, x.y), 0.0)[1:2] ≈ [v.x, v.y] atol = 1e-3
+        @test dw.y(ustrip(μm, x.x), ustrip(μm, x.y), 0.0)[1:2] ≈ [v.x, v.y] atol = 1e-8
     end
+    # Where the curve crosses another entity's edge, here that of a fixed strip at y = 10 μm,
+    # the point is on both, and the field gives it the velocity of the crossing, which
+    # slides along the fixed edge, instead of the curve's own.
+    function crossed(p)
+        cs = wave(p)
+        render!(cs, Rectangle(Point(-20μm, 10μm), Point(170μm, 12μm)), SemanticMeta(:strip))
+        return cs
+    end
+    dc = SM.design_velocities(crossed, (y=20.0μm,); zlimits)
+    function rising(lo, hi) # the curve's parameter where it rises through y = 10 μm
+        for _ = 1:60
+            mid = (lo + hi) / 2
+            spline(20.0μm).r(mid).y < 10μm ? (lo = mid) : (hi = mid)
+        end
+        return lo
+    end
+    tc = rising(0.0, 0.5)
+    xc = spline(20.0μm).r(tc)
+    own = (spline(20.0μm + h).r(tc) - spline(20.0μm - h).r(tc)) / 2h
+    vc = dc.y(ustrip(μm, xc.x), ustrip(μm, xc.y), 0.0)
+    @test abs(own.y) > 0.1
+    @test abs(vc[2]) < 1e-2 * abs(own.y)
     # The polygon's other edges are fixed.
     @test iszero(dw.y(0.0, 30.0, 0.0)) && iszero(dw.y(150.0, 30.0, 0.0))
     # The pieces are those of the polygon, through styles that leave its geometry unchanged.
@@ -931,6 +982,55 @@ end
     # The file's unit scales the displacement: a mesh in mm moves by d / 1000.
     q1 = SM.morph_mesh(src, joinpath(tdir, "mm.msh2"), X -> ones(size(X)); unit=mm)
     @test q1.max_displacement ≈ sqrt(3) / 1000
+end
+
+@testitem "Morphing meshes of exact curves" setup =
+    [CommonTestSetup, QuietGmshSetup, DesignVelocitySetup] begin
+    using Unitful: uconvert
+    import .SolidModels.gmsh
+    import StaticArrays: SVector
+    # The quadratic B-spline region, in a cutout, with the velocities of `h` declared.
+    function region(p)
+        cs = CoordinateSystem("region", nm)
+        render!(cs, centered(Rectangle(400μm, 300μm)), SemanticMeta(:cutout))
+        c = [Point(40.0μm * j, j == 2 ? uconvert(μm, p.h) : 0.0μm) for j = 0:4]
+        parts = [((c[i] + c[i + 1]) / 2, c[i + 1], (c[i + 1] + c[i + 2]) / 2) for i = 1:3]
+        top = [Point(parts[end][3].x, 30.0μm), Point(parts[1][1].x, 30.0μm)]
+        curves = [
+            Paths.BSpline([b0, b2], 2 * (b1 - b0), 2 * (b2 - b1)) for (b0, b1, b2) in parts
+        ]
+        polygon =
+            CurvilinearPolygon([first.(parts); [parts[end][3]]; top], curves, [1, 2, 3])
+        O, U = Point(0.0, 0.0), Point(0.0, 1.0)
+        v = [1 => [O, O, U / 2], 2 => [U / 2, U, U / 2], 3 => [U / 2, O, O]]
+        place!(
+            cs,
+            SM.WithVelocities(MeshSized(5μm)(polygon), :h => v),
+            SemanticMeta(:region)
+        )
+        return cs
+    end
+    order0 = SM.get_gmsh_number("Mesh.ElementOrder")
+    optimize0 = SM.get_gmsh_number("Mesh.HighOrderOptimize")
+    sm = SolidModel("curve_morph"; overwrite=true)
+    render!(sm, region((h=8.0μm,)); zmap=m -> 0μm)
+    SM.mesh_order(2)
+    gmsh.model.mesh.generate(2)
+    src, dst = joinpath(tdir, "curve.msh2"), joinpath(tdir, "curve_morphed.msh2")
+    save(src, sm)
+    SM.mesh_order(order0, optimize0)
+    # Morphing by δh = 2 μm moves the nodes on the curve onto the curve of h = 10 μm.
+    dv = SM.design_velocities(region, (h=8.0μm,); zlimits=(-10μm, 10μm))
+    SM.morph_mesh(src, dst, dv, (h=2μm,))
+    a, b = SM._with_mesh(m -> m, src, 2.2), SM._with_mesh(m -> m, dst, 2.2)
+    X0, X1 = a.nodes, SM._corresponding_nodes(a, b, src, dst)
+    curve(h) =
+        filter(p -> SM._degree(p) > 1, only(SM._curve_loops(region((h=h,)).elements[2])))
+    c8, c10 = curve(8.0μm), curve(10.0μm)
+    distance(pieces, x) = minimum(last(SM._project(p, SVector(x[1], x[2]))) for p in pieces)
+    on8 = [j for j in axes(X0, 2) if distance(c8, X0[:, j]) < 1e-9]
+    @test length(on8) > 20
+    @test maximum(distance(c10, X1[:, j]) for j in on8) < 1e-9
 end
 
 @testitem "Velocity tables" setup = [CommonTestSetup, QuietGmshSetup, DesignVelocitySetup] begin
