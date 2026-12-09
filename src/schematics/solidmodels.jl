@@ -510,15 +510,52 @@ function _target_design_velocities(f, p0, target_at; kwargs...)
     end
     zmap(m, p) = layer_z(at(p)[2], m)
     layout(p) = at(p)[1].coordinate_system
+    # Postrendering raises geometry from some layers, as the platforms of air bridges.
+    heights = _raised_heights(target0.postrenderer)
+    function raised(m)
+        name = map_meta(m)
+        return isnothing(name) ? 0.0μm : get(heights, string(name), 0.0μm)
+    end
     return SolidModels.design_velocities(
         layout,
         p0;
         map_meta=map_meta,
         zmap=zmap,
         thickness=thickness,
+        raised=raised,
         _without_schematic_options(target0.rendering_options)...,
         kwargs...
     )
+end
+
+# The height to which the postrendering operations `ops` raise geometry made from each
+# rendered group, by translating it in z or extruding it: each operation's output is made
+# from the groups that its inputs are made from, and groups that no operation makes are
+# those of the rendered layers.
+function _raised_heights(ops)
+    sources = Dict{String, Set{String}}()
+    heights = Dict{String, Any}()
+    from(name) = get(sources, name, Set([name]))
+    for op in ops
+        out, f, args = op[1], op[2], op[3]
+        names = String[]
+        for a in args
+            a isa AbstractString && push!(names, a)
+            a isa AbstractVector && append!(names, (x for x in a if x isa AbstractString))
+        end
+        made = isempty(names) ? Set{String}() : union((from(a) for a in names)...)
+        dz =
+            f === SolidModels.translate! ? args[4] :
+            f === SolidModels.extrude_z! ? args[2] : nothing
+        if !isnothing(dz) && !iszero(dz)
+            for l in made
+                h = get(heights, l, zero(dz))
+                abs(dz) > abs(h) && (heights[l] = dz)
+            end
+        end
+        sources[out] = union(get(sources, out, Set{String}()), made)
+    end
+    return heights
 end
 
 """

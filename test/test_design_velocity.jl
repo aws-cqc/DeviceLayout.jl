@@ -934,6 +934,89 @@ end
     @test only(dz.gap.planes).support == (-150.0, 150.0)
 end
 
+@testitem "Design velocities with air bridges" setup = [CommonTestSetup] begin
+    using .SchematicDrivenLayout
+    import .SchematicDrivenLayout.ExamplePDK
+    import .SchematicDrivenLayout.ExamplePDK: LayerVocabulary
+    const SM = DeviceLayout.SolidModels
+    # The single-chip target's staple bridges raise their platforms and legs by 10 μm from
+    # the layers of the bridges and their scaffolds.
+    target = ExamplePDK.singlechip_solidmodel_target()
+    heights = SchematicDrivenLayout._raised_heights(target.postrenderer)
+    @test heights == Dict("bridge" => 10μm, "bridge_base" => 10μm)
+    # A pad whose right edge `x1` moves, with a bridge across it that moves with it.
+    function bridged(p)
+        g = SchematicGraph("bridged")
+        floorplan = plan(g)
+        cs = floorplan.coordinate_system
+        render!(cs, centered(Rectangle(600μm, 400μm)), LayerVocabulary.METAL_NEGATIVE)
+        render!(
+            cs,
+            Rectangle(Point(-120μm, -75μm), Point(p.x1, 75μm)),
+            LayerVocabulary.METAL_POSITIVE
+        )
+        for (meta, size) in (
+            (LayerVocabulary.BRIDGE, (10μm, 60μm)),
+            (LayerVocabulary.BRIDGE_BASE, (12μm, 30μm))
+        )
+            render!(cs, centered(Rectangle(size...), on_pt=Point(p.x1, 0μm)), meta)
+        end
+        area = centered(Rectangle(2mm, 2mm))
+        for m in (
+            LayerVocabulary.SIMULATED_AREA,
+            LayerVocabulary.WRITEABLE_AREA,
+            LayerVocabulary.CHIP_AREA
+        )
+            render!(cs, area, m)
+        end
+        check!(floorplan)
+        return floorplan
+    end
+    dv = SM.design_velocities(bridged, (x1=120.0μm,), target)
+    # The metal plane's field is constant up to the platforms, which move with the edge
+    # below them, rigidly, and decreases to the box's top beyond.
+    pf = only(dv.x1.planes)
+    @test pf.slab == (0.0, 10.0)
+    @test pf.support == (-525.0, 1000.0)
+    for z in (0.0, 5.0, 10.0)
+        @test dv.x1(120.0, 10.0, z) ≈ [1, 0, 0] atol = 1e-9
+    end
+    @test dv.x1(120.0, 10.0, 505.0) ≈ [0.5, 0, 0] atol = 1e-9
+    # Without a target, `raised` gives the heights, and geometry inside them is an error.
+    function pads(p)
+        cs = CoordinateSystem("pads", nm)
+        render!(cs, centered(Rectangle(600μm, 400μm)), SemanticMeta(:cutout))
+        render!(cs, Rectangle(Point(-120μm, -75μm), Point(p.x1, 75μm)), SemanticMeta(:pad))
+        render!(
+            cs,
+            centered(Rectangle(10μm, 60μm), on_pt=Point(p.x1, 0μm)),
+            SemanticMeta(:bridge)
+        )
+        render!(
+            cs,
+            centered(Rectangle(20μm, 20μm), on_pt=Point(0μm, 150μm)),
+            SemanticMeta(:top)
+        )
+        return cs
+    end
+    raised(m) = layer(m) == :bridge ? 5μm : 0μm
+    dp = SM.design_velocities(
+        pads,
+        (x1=120.0μm,);
+        raised,
+        zmap=m -> 0μm,
+        zlimits=(-50μm, 50μm)
+    )
+    @test only(dp.x1.planes).slab == (0.0, 5.0)
+    @test_throws r"lie within the heights" SM.design_velocities(
+        pads,
+        (x1=120.0μm,);
+        raised,
+        zmap=m -> layer(m) == :top ? 3μm : 0μm,
+        zlimits=(-50μm, 50μm)
+    )
+end
+
 @testitem "Design velocities from a flip-chip SolidModelTarget" setup = [CommonTestSetup] begin
     using .SchematicDrivenLayout
     import .SchematicDrivenLayout.ExamplePDK

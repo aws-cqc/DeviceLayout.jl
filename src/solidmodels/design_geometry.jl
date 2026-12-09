@@ -24,9 +24,12 @@ struct _LayoutEntity
     # The declared velocities of each piece of each loop, as pairs of a parameter and the
     # velocities of the piece's control points (`WithVelocities`), or nothing.
     declared::Union{Nothing, Vector{Vector{Vector{Pair{Symbol, Vector{Point}}}}}}
+    # The signed height above its plane to which postrendering raises geometry made from the
+    # entity, such as the platform and legs of an air bridge, in STP_UNIT.
+    raised::Float64
 end
 
-function _layout_entities(cs, map_meta, zmap, thickness; kwargs...)
+function _layout_entities(cs, map_meta, zmap, thickness, raised=(_) -> 0.0; kwargs...)
     cs isa AbstractCoordinateSystem || throw(
         ArgumentError(
             "the layout function must return an AbstractCoordinateSystem, got $(typeof(cs))"
@@ -50,7 +53,8 @@ function _layout_entities(cs, map_meta, zmap, thickness; kwargs...)
                 isnothing(pieces) && has_adaptive_curves(e; kwargs...),
                 _entity_type(e),
                 pieces,
-                _declared_pieces(e)
+                _declared_pieces(e),
+                _stp_float(raised(m))
             )
         )
     end

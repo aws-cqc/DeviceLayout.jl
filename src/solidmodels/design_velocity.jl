@@ -462,6 +462,7 @@ end
         triangle_size=nothing,
         min_angle=25°,
         check=true,
+        raised=(_) -> 0.0,
         kwargs...)
 
 Return a `NamedTuple` mapping each name in `parameters` to its
@@ -522,6 +523,11 @@ if nearer.
     larger side of the window over 40).
   - `min_angle`: The minimum angle of the in-plane triangulation.
   - `check`: Whether to check declared velocities against a difference of the layout.
+  - `raised`: `raised(m)` is the signed height above their plane to which postrendering
+    operations raise geometry made from entities with metadata `m`, such as the platforms
+    and legs of air bridges. The field of a plane with such geometry is constant up to that
+    height, so that it moves with the edges below it. A target supplies it from its
+    postrendering operations.
 
 The construction fails, rather than return a velocity that is not the derivative of the
 rendered geometry, when a step changes the topology of the layout (the number of entities,
@@ -545,6 +551,7 @@ function design_velocities(
     triangle_size=nothing,
     min_angle=25°,
     check=true,
+    raised=(_) -> 0.0,
     kwargs...
 )
     names = Tuple(Symbol(k) for k in parameters)
@@ -557,7 +564,8 @@ function design_velocities(
         f(p),
         map_meta,
         m -> _call_with(zmap, m, p),
-        m -> _call_with(thickness, m, p);
+        m -> _call_with(thickness, m, p),
+        m -> _call_with(raised, m, p);
         kwargs...
     )
     base, velocities, units, curves, vertical =
@@ -619,7 +627,9 @@ function _design_velocities(
     fields = [_PlaneField[] for _ in names]
     for (k, z) in enumerate(levels)
         any(i -> moves[i] && _present(base[i], z), eachindex(base)) || continue
+        slab = _raised_slab(base, levels, z, win, zlo, zhi)
         support = _level_support(levels, k, zlo, zhi)
+        support = (min(support[1], slab[1]), max(support[2], slab[2]))
         mesh, system, given = _plane_velocity(
             base,
             velocities,
@@ -631,7 +641,7 @@ function _design_velocities(
         )
         for j in eachindex(names)
             nnz(given[j]) == 0 && continue
-            push!(fields[j], _PlaneField(mesh, system, (z, z), support, given[j], cs))
+            push!(fields[j], _PlaneField(mesh, system, slab, support, given[j], cs))
         end
     end
     # The velocities of the exact pieces, in the order of the curve set.
@@ -722,6 +732,28 @@ function _levels(base, win)
     return sort!(levels)
 end
 
+# The heights over which the field of the plane `z` is constant: from the plane to the
+# height to which postrendering raises geometry made from the entities on the plane in the
+# window, so that the platforms and legs of air bridges move with the edges below them.
+function _raised_slab(base, levels, z, win, zlo, zhi)
+    lo, hi = z, z
+    for e in base
+        iszero(e.raised) && continue
+        (abs(e.z - z) <= VELOCITY_MERGE_ATOL && _bbox_overlaps(e.loops, win)) || continue
+        lo, hi = min(lo, z + e.raised), max(hi, z + e.raised)
+    end
+    (lo, hi) == (z, z) && return lo, hi
+    # The field must decrease to zero beyond the raised geometry, within `zlimits`.
+    for w in (levels..., zlo, zhi)
+        w == z && continue
+        lo - VELOCITY_MERGE_ATOL <= w <= hi + VELOCITY_MERGE_ATOL || continue
+        error(
+            "Rendered geometry or zlimits at z = $w μm lie within the heights $lo to $hi μm to which postrendering raises geometry from the plane z = $z μm, such as air bridges, which must move with that plane"
+        )
+    end
+    return lo, hi
+end
+
 # The vertical field of a parameter with the velocities `dz` in z of the two planes of each
 # entity: on each plane of the geometry, the velocity of all the geometry on it, which must
 # be the same, interpolated linearly in z to 0 at the planes below and above it, within
@@ -749,6 +781,10 @@ function _vertical_hats(base, dz, zlo, zhi)
     hats = NTuple{4, Float64}[]
     for (k, v) in enumerate(speeds)
         iszero(v) && continue
+        any(e -> !iszero(e.raised) && abs(e.z - levels[k]) <= VELOCITY_MERGE_ATOL, base) &&
+            error(
+                "The plane at z = $(levels[k]) μm moves in z, with geometry that postrendering raises from it, such as air bridges; only planes without raised geometry may move in z"
+            )
         below, above = _level_support(levels, k, zlo, zhi)
         push!(hats, (levels[k], v, below, above))
     end
