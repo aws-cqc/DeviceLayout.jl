@@ -17,16 +17,29 @@ The format of this changelog is based on
     derivative of the rendered solid model's geometry with respect to the parameter as a
     `SolidModels.DesignVelocity`: a field over 3D space that can be evaluated at the nodes of
     any mesh of the model. It is built from the 2D layout by central differences of the
-    rendered vertices, and harmonic interpolations of the edge velocities on each plane of
+    rendered vertices, and of the data of the curves of curvilinear entities as the solid
+    model renders them (control points of lines and B-splines, centers, radii and angles of
+    arcs and ellipses), and harmonic interpolations of the edge velocities on each plane of
     the geometry, on constrained triangulations of a window around the moving geometry,
-    interpolated linearly in z between the planes. It fails rather than return a field that
-    is not the derivative, for example when a parameter changes the layout's topology or
-    the shape of a curve other than a line or an arc, such as a B-spline. A method taking a
-    `SolidModelTarget` uses the target's layer mapping, z positions and extrusions, as
-    `render!` does. `SolidModels.has_adaptive_curves` says which entities `to_polygons`
+    interpolated linearly in z between the planes, which parameters of the technology may
+    move. Mesh nodes on exact curves take the curves' own velocities. It fails rather than
+    return a field that is not the derivative, for example when a parameter changes the
+    layout's topology. A method taking a `SolidModelTarget`, or a function of the parameters
+    returning one, uses the target's layer mapping, z positions and extrusions, as `render!`
+    does, and keeps the field constant up to the air bridges that its postrendering raises. `SolidModels.has_adaptive_curves` says which entities `to_polygons`
     samples by shape, as their curves then may only move rigidly. Entity types from other
     packages are taken to, unless they declare otherwise. Adds DelaunayTriangulation.jl and the
     SparseArrays standard library as dependencies.
+  - `SolidModels.WithVelocities` declares the velocities of an entity's edges' control
+    points for some parameters, which `SolidModels.design_velocities` then needs no
+    layouts for, and checks with one random combination of them.
+  - `SolidModels.parametric_edge_nodes!` moves the inner nodes of high-order mesh edges on
+    B-spline and Bézier curves to evenly spaced parameters, so that the edges, and the nodes
+    of a refined mesh, lie on curves of low degree exactly.
+  - `SolidModels.needs_remesh` says whether morphs have degraded a mesh so far that the
+    design should be re-meshed.
+  - The single-transmon example's `domain_center` fixes the center of its simulation domain,
+    which design velocities need.
   - `SolidModels.morph_mesh` moves the nodes of a Gmsh mesh file (MSH 2.2 and 4.1, ASCII
     and binary), which Gmsh reads and writes, by a displacement, such as the
     `SolidModels.design_displacement` of a set of parameter changes, without re-meshing. It
