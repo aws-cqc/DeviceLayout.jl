@@ -925,6 +925,21 @@
 
     @variant TestCompVariant TestComponent new_defaults =
         (jj_width=nothing, width=nothing, height=nothing)
+    @testset "Component parameter fast paths" begin
+        NTT = SchematicDrivenLayout.NamedTupleTools
+        a = (x=1, s=(t=1, g=2), d=nothing, n=(p=1,))
+        b = (s=(g=3, k=4), y=2, d=(q=1,), n=5)
+        @test SchematicDrivenLayout._merge_recursive(a, b) === NTT.merge_recursive(a, b)
+        @test SchematicDrivenLayout._merge_recursive(a, (;)) === a
+        v = TestCompVariant(; name="v", jj_width=300nm)
+        base = base_variant(v)
+        @test base isa TestComponent
+        @test base_variant(v) === base # created once per variant instance
+        @test SchematicDrivenLayout.parameters(base) === NTT.select(
+            NTT.ntfromstruct(base),
+            SchematicDrivenLayout.parameter_names(base)
+        )
+    end
     @testset "Composite components" begin
         g = SchematicGraph("xyz")
         bq = TestCompVariant(;
