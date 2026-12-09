@@ -174,6 +174,53 @@ function write_velocities(
     return path
 end
 
+######## Exact curves in high-order meshes
+
+"""
+    parametric_edge_nodes!(sm::SolidModel)
+
+Move the inner nodes of the high-order mesh edges of `sm` that lie on B-spline and Bézier
+curves to evenly spaced parameters of their curves, and return how many were moved. Call it
+after `gmsh.model.mesh.generate` with `SolidModels.mesh_order(2)` or higher.
+
+Gmsh places such nodes evenly along the curve's length. They are on the curve, but the
+polynomial edge through them is not, by up to a few nanometres, and neither are the nodes
+that a solver adds when it refines the mesh. Through nodes at evenly spaced parameters, an
+edge of order n is a piece of any curve that is a polynomial of degree at most n in its
+parameter, such as a quadratic Bézier part drawn as a 2-point `Paths.BSpline`, exactly.
+Design velocities give the nodes on such curves the curves' own velocities, so that the
+nodes of a refined, morphed mesh lie on the curves of the new design too.
+"""
+function parametric_edge_nodes!(sm::SolidModel)
+    gmsh.model.set_current(name(sm))
+    moved = 0
+    for (dim, curve) in gmsh.model.get_entities(1)
+        gmsh.model.get_type(dim, curve) in ("BSpline", "Bezier") || continue
+        parameter(node) = only(
+            gmsh.model.get_parametrization(1, curve, gmsh.model.mesh.get_node(node)[1])
+        )
+        types, _, nodes = gmsh.model.mesh.get_elements(1, curve)
+        for (type, ns) in zip(types, nodes)
+            # The nodes of an edge: its two ends, then its inner nodes in order.
+            n = gmsh.model.mesh.get_element_properties(type)[4]
+            n > 2 || continue
+            for e = 1:n:length(ns)
+                u0, u1 = parameter(ns[e]), parameter(ns[e + 1])
+                for j = 1:(n - 2)
+                    u = u0 + (u1 - u0) * j / (n - 1)
+                    gmsh.model.mesh.set_node(
+                        ns[e + 1 + j],
+                        gmsh.model.get_value(1, curve, [u]),
+                        [u]
+                    )
+                    moved += 1
+                end
+            end
+        end
+    end
+    return moved
+end
+
 ######## Reading and writing
 
 # The elements of one type on one entity.

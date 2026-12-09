@@ -1062,6 +1062,60 @@ end
     @test maximum(distance(c10, X1[:, j]) for j in on8) < 1e-9
 end
 
+@testitem "Mesh edges on exact curves" setup =
+    [CommonTestSetup, QuietGmshSetup, DesignVelocitySetup] begin
+    using Unitful: uconvert
+    import .SolidModels.gmsh
+    import StaticArrays: SVector
+    # The quadratic B-spline side, bent, each part a 2-point `BSpline`.
+    function region(p)
+        cs = CoordinateSystem("region", nm)
+        c = [Point(40.0μm * j, j == 2 ? uconvert(μm, p.h) : 0.0μm) for j = 0:4]
+        parts = [((c[i] + c[i + 1]) / 2, c[i + 1], (c[i + 1] + c[i + 2]) / 2) for i = 1:3]
+        top = [Point(parts[end][3].x, 30.0μm), Point(parts[1][1].x, 30.0μm)]
+        curves = [
+            Paths.BSpline([b0, b2], 2 * (b1 - b0), 2 * (b2 - b1)) for (b0, b1, b2) in parts
+        ]
+        polygon =
+            CurvilinearPolygon([first.(parts); [parts[end][3]]; top], curves, [1, 2, 3])
+        place!(cs, MeshSized(4μm)(polygon), SemanticMeta(:region))
+        return cs
+    end
+    pieces =
+        filter(p -> !SM._is_line(p), only(SM._curve_loops(region((h=8.0μm,)).elements[1])))
+    distance(x) = minimum(last(SM._project(p, SVector(x[1], x[2]))) for p in pieces)
+    # Where a refinement puts nodes on the quadratic edges along the curves: a quarter and
+    # three quarters of the way, on the polynomial through each edge's three nodes.
+    function edge_error()
+        worst = 0.0
+        for (dim, curve) in gmsh.model.get_entities(1)
+            gmsh.model.get_type(dim, curve) == "BSpline" || continue
+            _, _, nodes = gmsh.model.mesh.get_elements(1, curve)
+            ns = only(nodes)
+            for e = 1:3:length(ns)
+                a, b, m = (gmsh.model.mesh.get_node(ns[e + k])[1][1:2] for k = 0:2)
+                for s in (0.25, 0.75)
+                    x = (1 - s) * (1 - 2s) .* a .+ 4s * (1 - s) .* m .+ s * (2s - 1) .* b
+                    worst = max(worst, distance(x))
+                end
+            end
+        end
+        return worst
+    end
+    order0 = SM.get_gmsh_number("Mesh.ElementOrder")
+    optimize0 = SM.get_gmsh_number("Mesh.HighOrderOptimize")
+    sm = SolidModel("parametric_nodes"; overwrite=true)
+    render!(sm, region((h=8.0μm,)); zmap=m -> 0μm)
+    SM.mesh_order(2)
+    gmsh.model.mesh.generate(2)
+    # Gmsh puts the middle nodes evenly along the curves' lengths, so that the edges are off
+    # the curves, by up to a few nanometres; at evenly spaced parameters, they are on them.
+    @test edge_error() > 1e-5
+    @test SM.parametric_edge_nodes!(sm) > 0
+    @test edge_error() < 1e-9
+    SM.mesh_order(order0, optimize0)
+end
+
 @testitem "Velocity tables" setup = [CommonTestSetup, QuietGmshSetup, DesignVelocitySetup] begin
     import .SolidModels.gmsh
     # The table of the velocities at the nodes of a mesh file, as a solver reads it.
