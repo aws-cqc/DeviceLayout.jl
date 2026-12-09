@@ -123,7 +123,7 @@ function _check_declared(prepare, p, base, curves, names, js, step, units)
             )
             change, diff = 0.0, 0.0
             for (l, loop) in enumerate(b.pieces), q in eachindex(loop)
-                fd = (_data(lp[i].pieces[l][q]) .- _data(lm[i].pieces[l][q])) ./ 2
+                fd = _data_difference(lp[i].pieces[l][q], lm[i].pieces[l][q]) ./ 2
                 expected = zero(fd)
                 for (j, d) in curves[i][l][q]
                     haskey(steps, j) && (expected .+= steps[j] .* d)
@@ -199,8 +199,11 @@ function _sample_curves!(base, curves, entries, np)
                 vmax[j] = max(vmax[j], abs(v))
             end
         else
-            for loop in curves[i], piece in loop, (j, d) in piece
-                vmax[j] = max(vmax[j], maximum(abs, d))
+            for (l, loop) in enumerate(curves[i]),
+                (q, piece) in enumerate(loop),
+                (j, d) in piece
+
+                vmax[j] = max(vmax[j], _velocity_scale(e.pieces[l][q], d))
             end
         end
     end
@@ -212,8 +215,6 @@ function _sample_curves!(base, curves, entries, np)
             for (q, piece) in enumerate(loop)
                 dv = curves[i][l][q]
                 m = _sample_steps(piece, dv, vmax, CURVE_SAMPLE_ATOL, CURVE_SAMPLE_RTOL)
-                # A curve gives a loop at least two of its vertices.
-                m = _degree(piece) > 1 ? max(m, 2) : m
                 for s = 0:(m - 1)
                     t = s / m
                     x = _position(piece, t)
@@ -347,7 +348,7 @@ function _vertex_velocities(base, plus, minus, h, k)
                 "the curves of an entity on layer $(layer(b.meta)) changed in number or kind"
             )
             curves[i] = [
-                [(_data(pp) .- _data(pm)) ./ (2h) for (pp, pm) in zip(la, lb)] for
+                [_data_difference(pp, pm) ./ (2h) for (pp, pm) in zip(la, lb)] for
                 (la, lb) in zip(bp.pieces, bm.pieces)
             ]
             velocities[i] = Matrix{Float64}[]

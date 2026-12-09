@@ -20,7 +20,7 @@ struct _LayoutEntity
     type::Type
     # The exact pieces of the loops of a curvilinear entity, or nothing. Its loops are then
     # their samples at fixed parameters, which are added once its velocities are known.
-    pieces::Union{Nothing, Vector{Vector{_BezierPiece}}}
+    pieces::Union{Nothing, Vector{Vector{_Piece}}}
     # The declared velocities of each piece of each loop, as pairs of a parameter and the
     # velocities of the piece's control points (`WithVelocities`), or nothing.
     declared::Union{Nothing, Vector{Vector{Vector{Pair{Symbol, Vector{Point}}}}}}
@@ -161,9 +161,12 @@ curve's shape. [`SolidModels.design_velocities`](@ref) then lets parameters move
 only rigidly: the central difference of a vertex would slide along its curve, and the field,
 which is linear between vertices, could miss how the curve bends between them.
 
-DeviceLayout answers for its own entity types: `true` for B-splines, tapered offsets, and
-ellipses that are not circles unless `Δθ` is given, and `false` for polygons, lines and arcs.
-Entity types from other packages are taken to place their vertices by shape. One that has no
+It matters only for entities that are differenced at the vertices of `to_polygons`:
+DeviceLayout's curvilinear entities, as the solid model renders them, are differenced at
+the data of their curves instead. For its others, DeviceLayout answers: `true` for
+B-splines, tapered offsets, and ellipses that are not circles unless `Δθ` is given, and
+`false` for polygons, lines and arcs. Entity types from other packages are taken to place
+their vertices by shape. One that has no
 curves, or whose `to_polygons` samples them at values of their parameters that do not depend
 on the design, such as a fixed number of steps per segment, declares it with a method that
 returns `false`. The method may depend on the keyword arguments that `design_velocities`

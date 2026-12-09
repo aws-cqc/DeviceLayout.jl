@@ -33,13 +33,59 @@ function _project(p::_BezierPiece, x::SVector{2, Float64})
     return t, sqrt(sum(abs2, _bezier_point(c, t) - x))
 end
 
+# On an arc, the nearest point is along the ray from the center, or an end of the arc.
+function _project(p::_ArcPiece, x::SVector{2, Float64})
+    r = x - p.center
+    φ = atan(r[2], r[1])
+    # The parameter of the angle φ along the sweep, from the start, within one turn.
+    t = mod((φ - p.start) * sign(p.sweep), 2π) / abs(p.sweep)
+    if t > 1 # outside the arc: the nearer end
+        t = sum(abs2, _position(p, 1.0) - x) < sum(abs2, _position(p, 0.0) - x) ? 1.0 : 0.0
+    end
+    return t, sqrt(sum(abs2, _position(p, t) - x))
+end
+
+# On an ellipse, Newton's method in its angle, from the nearest of 32 of its points.
+function _project(p::_EllipsePiece, x::SVector{2, Float64})
+    t = argmin(t -> sum(abs2, _position(p, t) - x), range(0.0, 1.0, length=33)[1:32])
+    u, w = _unit(p.angle), _normal(p.angle)
+    a, b = p.radii
+    for _ = 1:30
+        θ = 2π * t
+        r = _position(p, t) - x
+        d1 = 2π * (-a * sin(θ) * u + b * cos(θ) * w)
+        d2 = (2π)^2 * (-a * cos(θ) * u - b * sin(θ) * w)
+        f, fp = _dot(r, d1), _dot(d1, d1) + _dot(r, d2)
+        fp > 0 || break
+        tn = mod(t - f / fp, 1.0)
+        done = abs(tn - t) < 1e-15
+        t = tn
+        done && break
+    end
+    return t, sqrt(sum(abs2, _position(p, t) - x))
+end
+
+# The bounding box of a piece, for the grid of a curve set.
+_piece_box(p::_BezierPiece) = _hull_box(p.points)
+function _piece_box(p::_ArcPiece)
+    q = [_position(p, t) for t in range(0.0, 1.0, length=65)]
+    x0, x1, y0, y1 = _hull_box(q)
+    # The chords are within the sagitta of the arc for 64 steps.
+    s = p.radius * (1 - cos(abs(p.sweep) / 128))
+    return (x0 - s, x1 + s, y0 - s, y1 + s)
+end
+function _piece_box(p::_EllipsePiece)
+    a = p.radii[1]
+    return (p.center[1] - a, p.center[1] + a, p.center[2] - a, p.center[2] + a)
+end
+
 # The exact pieces of the curvilinear entities in a window, with the z extent of their
 # entities and their places in their loops, for the velocities of points on them: a point
 # within VELOCITY_MERGE_ATOL of one piece (or of two consecutive pieces of a loop, where they
 # meet), at the z of its entity, and not near any other entity's edge, takes the velocity of
 # the piece, instead of the field's interpolation between the samples of the curves.
 struct _CurveSet
-    pieces::Vector{_BezierPiece}
+    pieces::Vector{_Piece}
     boxes::Vector{NTuple{4, Float64}} # the bounding box of each piece's control points
     entity::Vector{Int} # the entity of each piece, its loop, and its place in the loop
     loop::Vector{NTuple{2, Int}}
@@ -54,20 +100,29 @@ struct _CurveSet
     edge_grid::_SegmentGrid
 end
 
-# The pieces of the curvilinear entities of `base` that overlap the window `win`.
+# The exact pieces of the curvilinear entities of `base` that overlap the window `win`, in
+# order: entity `i`, loop `l` and piece `q` for each.
+_exact_pieces(base, win) = (
+    (i, l, q) for
+    (i, e) in enumerate(base) if !isnothing(e.pieces) && _bbox_overlaps(e.loops, win) for
+    (l, loop) in enumerate(e.pieces) for q in eachindex(loop) if _exact(loop[q])
+)
+
+# The exact pieces of the curvilinear entities of `base` that overlap the window `win`.
 function _curve_set(base, win)
-    pieces, boxes = _BezierPiece[], NTuple{4, Float64}[]
+    pieces, boxes = _Piece[], NTuple{4, Float64}[]
     entity, loops, place = Int[], NTuple{2, Int}[], NTuple{2, Int}[]
     zrange = NTuple{2, Float64}[]
-    for (i, e) in enumerate(base)
-        (isnothing(e.pieces) || !_bbox_overlaps(e.loops, win)) && continue
+    for (i, l, q) in _exact_pieces(base, win)
+        e = base[i]
         zr = minmax(e.z, e.z + e.thickness)
-        for (l, loop) in enumerate(e.pieces), (q, piece) in enumerate(loop)
+        piece = e.pieces[l][q]
+        begin
             push!(pieces, piece)
-            push!(boxes, _hull_box(piece.points))
+            push!(boxes, _piece_box(piece))
             push!(entity, i)
             push!(loops, (i, l))
-            push!(place, (q, length(loop)))
+            push!(place, (q, length(e.pieces[l])))
             push!(zrange, zr)
         end
     end

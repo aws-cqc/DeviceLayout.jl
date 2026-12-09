@@ -330,7 +330,8 @@ end
     @test da.x(30.0, 0.0, 10.0) ≈ zeros(3) atol = 1e-9
 end
 
-@testitem "Design velocities of curves" setup = [CommonTestSetup, DesignVelocitySetup] begin
+@testitem "Design velocities of curves" setup =
+    [CommonTestSetup, QuietGmshSetup, DesignVelocitySetup] begin
     # A B-spline trace, which `x0` translates and `y1` reshapes.
     function trace(p)
         cs = CoordinateSystem("trace", nm)
@@ -345,15 +346,14 @@ end
         return cs
     end
     p0 = (x0=0.0μm, y1=50.0μm)
-    dv = SM.design_velocities(trace, p0; parameters=(:x0,), zlimits=(-100μm, 100μm))
-    @test dv.x0(0.0, 5.0, 0.0) ≈ [1, 0, 0] atol = 1e-5
-    @test_throws r"may only move rigidly" SM.design_velocities(
-        trace,
-        p0;
-        parameters=(:y1,),
-        zlimits=(-100μm, 100μm)
-    )
-    # The edges of a tapered turn are not arcs.
+    dv = SM.design_velocities(trace, p0; zlimits=(-100μm, 100μm))
+    @test dv.x0(0.0, 5.0, 0.0) ≈ [1, 0, 0] atol = 1e-9
+    # The trace's edges are offsets of the B-spline, which the solid model approximates, so
+    # they are sampled at fixed parameters of the B-spline: `y1` may change its shape. At its
+    # middle, where its tangent is horizontal, the upper edge rises with the spline's point.
+    @test dv.y1(100.0, 55.0, 0.0) ≈ [0, 1, 0] atol = 1e-9
+    # The edges of a tapered turn are not arcs: they are sampled too, and at the end of the
+    # turn the outer edge moves out by half the change in width.
     function taper(p)
         cs = CoordinateSystem("taper", nm)
         pa = Path(Point(0μm, 0μm); α0=0°)
@@ -361,13 +361,10 @@ end
         place!(cs, pa, SemanticMeta(:metal))
         return cs
     end
-    @test_throws r"may only move rigidly" SM.design_velocities(
-        taper,
-        (w=4.0μm,);
-        zlimits=(-100μm, 100μm)
-    )
-    # Arcs: the corner radius of a rounded pad. The midpoint of a corner's arc moves by
-    # 1/√2 - 1 in x and y.
+    dt = SM.design_velocities(taper, (w=4.0μm,); zlimits=(-100μm, 100μm))
+    @test dt.w(102.0, 100.0, 0.0) ≈ [0.5, 0, 0] atol = 1e-9
+    # Arcs, exactly: the corner radius of a rounded pad. The midpoint of a corner's arc moves
+    # by 1/√2 - 1 in x and y.
     function rounded(p)
         cs = CoordinateSystem("rounded", nm)
         render!(cs, centered(Rectangle(600μm, 400μm)), SemanticMeta(:cutout))
@@ -376,7 +373,39 @@ end
     end
     dr = SM.design_velocities(rounded, (r=20.0μm,); zlimits=(-100μm, 100μm))
     mid = (80 + 20 / √2, 55 + 20 / √2)
-    @test dr.r(mid..., 0.0) ≈ [1 / √2 - 1, 1 / √2 - 1, 0] atol = 1e-3
+    @test dr.r(mid..., 0.0) ≈ [1 / √2 - 1, 1 / √2 - 1, 0] atol = 1e-9
+    # An ellipse, as the solid model keeps it: its radii and the angle of its axis.
+    function ellipse(p)
+        cs = CoordinateSystem("ellipse", nm)
+        render!(cs, centered(Rectangle(600μm, 400μm)), SemanticMeta(:cutout))
+        render!(cs, Ellipse(Point(0μm, 0μm), (p.a, 40.0μm), p.θ), SemanticMeta(:ellipse))
+        return cs
+    end
+    de = SM.design_velocities(
+        ellipse,
+        (a=80.0μm, θ=0.0°);
+        zlimits=(-100μm, 100μm),
+        steps=(θ=0.01°,)
+    )
+    @test de.a(80.0, 0.0, 0.0) ≈ [1, 0, 0] atol = 1e-9
+    @test de.a(0.0, 40.0, 0.0) ≈ [0, 0, 0] atol = 1e-9
+    @test de.θ(80.0, 0.0, 0.0) ≈ [0, 80π / 180, 0] atol = 1e-6
+    @test de.θ(-80cos(π / 6), 40sin(π / 6), 0.0) ≈
+          (π / 180) .* [-40sin(π / 6), -80cos(π / 6), 0] atol = 1e-6
+    # The pieces of a path node with a turn, and of a rounded rectangle, are those of the
+    # primitives that the solid model renders.
+    pa = Path(Point(0μm, 0μm); α0=0°)
+    straight!(pa, 50μm, Paths.CPW(10μm, 6μm))
+    turn!(pa, 90°, 40μm)
+    sm = SolidModel("pieces"; overwrite=true)
+    for e in (pa[2], Rounded(20μm)(centered(Rectangle(200μm, 150μm))))
+        prims = SM.to_primitives(sm, e)
+        pieces = reduce(
+            vcat,
+            [SM._curve_loops(q) for q in (prims isa AbstractVector ? prims : [prims])]
+        )
+        @test [[SM._data(q) for q in loop] for loop in SM._curve_loops(e)] == [[SM._data(q) for q in loop] for loop in pieces]
+    end
 end
 
 @testitem "Design velocities of exact curves" setup = [CommonTestSetup, DesignVelocitySetup] begin

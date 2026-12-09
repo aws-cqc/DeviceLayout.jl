@@ -74,10 +74,11 @@ geometry, and it is interpolated linearly in z between the planes. It is zero on
 edges, on the window boundary, outside the window and beyond the planes next to the moving
 geometry. It has no z component, so planar interfaces stay planar.
 
-At points of the exact curves of `CurvilinearPolygon`s and `CurvilinearRegion`s (their lines
-and B-splines), within 1 pm of a curve and at the z of its entity, as are the nodes of a mesh
-of the solid model, ``V`` is the curve's own velocity, so that the mesh's boundary moves with
-the curves exactly. Where entities touch or cross, the interpolation gives the velocity.
+At points of the exact curves of DeviceLayout's curvilinear entities (their lines,
+B-splines, arcs and ellipses), within 1 pm of a curve and at the z of its entity, as are
+the nodes of a mesh of the solid model, ``V`` is the curve's own velocity, so that the
+mesh's boundary moves with the curves exactly. Where entities touch or cross, the
+interpolation gives the velocity.
 """
 struct DesignVelocity
     parameter::Symbol
@@ -450,16 +451,18 @@ parameter changed by `± steps[k]`, so it must be deterministic. A parameter's s
 to 1 nm for a length parameter (or `0.001` for a unitless one, interpreted as μm) and must
 be given otherwise.
 
-  - `CurvilinearPolygon`s and `CurvilinearRegion`s whose curves are lines and B-splines are
-    differenced at the control points of their curves, from the same data as the solid
-    model renders, so that their curves may change shape. Their loops are then sampled at
-    fixed parameters of the curves.
-  - Other entities are differenced at the vertices of `to_polygons`. The differences are
-    exact for vertices that are affine in the parameters, and second order in the step
-    otherwise, provided that each vertex is the same point of the geometry at
-    `p0 ± steps[k]`. Arcs are sampled uniformly in angle, so this holds while their number
-    of vertices is unchanged. Other curves, such as the B-splines of paths, are sampled
-    adaptively, so they may only move rigidly.
+  - DeviceLayout's curvilinear entities (`CurvilinearPolygon`s, `CurvilinearRegion`s,
+    rounded polygons, path nodes with curves, and ellipses) are differenced at the data of
+    their curves, from the same data as the solid model renders, so that their curves may
+    change shape: the control points of lines and B-splines, the centers, radii and angles
+    of arcs and ellipses, and, for curves that the solid model approximates, such as the
+    offsets of B-splines and tapers, their points at fixed parameters. The differences are
+    exact for data affine in the parameters, and second order in the step otherwise. The
+    loops are then sampled at fixed parameters of the curves.
+  - Other entities, such as polygons and entity types from other packages, are
+    differenced at the vertices of `to_polygons`, which must be the same points of the
+    geometry at `p0 ± steps[k]`; [`SolidModels.has_adaptive_curves`](@ref) says which
+    entities sample curves by their shape, which may then only move rigidly.
   - Parameters whose velocities an entity declares with [`SolidModels.WithVelocities`](@ref)
     are not differenced: two layouts in a random combination of them check the
     declarations, unless `check=false`.
@@ -581,14 +584,9 @@ function _design_velocities(
     end
     # The velocities of the exact pieces, in the order of the curve set.
     moving = [Dict{Int, Vector{Float64}}() for _ in names]
-    c = 0
-    for (i, e) in enumerate(base)
-        (isnothing(e.pieces) || !_bbox_overlaps(e.loops, win)) && continue
-        for (l, loop) in enumerate(e.pieces), q in eachindex(loop)
-            c += 1
-            for (j, d) in curves[i][l][q]
-                moving[j][c] = d
-            end
+    for (c, (i, l, q)) in enumerate(_exact_pieces(base, win))
+        for (j, d) in curves[i][l][q]
+            moving[j][c] = d
         end
     end
     return NamedTuple{names}(
