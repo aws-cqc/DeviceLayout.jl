@@ -1017,6 +1017,25 @@ end
     )
 end
 
+@testitem "Design velocities of the single-transmon example" setup = [CommonTestSetup] begin
+    const SM = DeviceLayout.SolidModels
+    include(joinpath(pkgdir(DeviceLayout), "examples", "SingleTransmon", "schematic.jl"))
+    p0 = (cap_length=620.0μm,)
+    floorplan0, target = single_transmon_schematic(; p0..., log_dir=nothing)
+    # Centered on the floorplan, the simulation domain moves with the island's length.
+    moving(p) = first(single_transmon_schematic(; p..., log_dir=nothing))
+    @test_throws r"Should these layers move" SM.design_velocities(moving, p0, target)
+    # Centered on a fixed point, it does not, and the resonator's bridges move with it.
+    c0 = DeviceLayout.center(floorplan0)
+    fixed(p) = first(single_transmon_schematic(; p..., domain_center=c0, log_dir=nothing))
+    dv = SM.design_velocities(fixed, p0, target)
+    pf = only(dv.cap_length.planes)
+    @test pf.slab == (0.0, 10.0)
+    corner = DeviceLayout.lowerleft(DeviceLayout.bounds(floorplan0.coordinate_system))
+    @test iszero(dv.cap_length(ustrip(μm, corner.x) + 1, ustrip(μm, corner.y) + 1, 0.0))
+    @test maximum(abs, SM._values!(pf)) > 0.1
+end
+
 @testitem "Design velocities from a flip-chip SolidModelTarget" setup = [CommonTestSetup] begin
     using .SchematicDrivenLayout
     import .SchematicDrivenLayout.ExamplePDK
