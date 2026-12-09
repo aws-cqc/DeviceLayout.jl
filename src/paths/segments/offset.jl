@@ -86,6 +86,15 @@ function change_handedness!(x::ConstantOffset)
     return change_handedness!(x.seg)
 end
 
+# An offset of a turn transforms with its turn, so that it and the opposite offset of the
+# reversed turn still hold a turn and its reverse afterwards (see `transform(::Turn, f)`).
+function transform(
+    x::ConstantOffset{T, Turn{T}},
+    f::Transformation
+) where {T <: FloatCoordinate}
+    return ConstantOffset{T, Turn{T}}(transform(x.seg, f), xrefl(f) ? -x.offset : x.offset)
+end
+
 function change_handedness!(x::GeneralOffset)
     orig_offset = x.offset
     x.offset = (t -> -orig_offset(t))
@@ -193,6 +202,33 @@ resolve_offset(x::ConstantOffset{T, Straight{T}}; atol=nothing, rtol=nothing) wh
     Straight(x)
 resolve_offset(x::ConstantOffset{T, Turn{T}}; atol=nothing, rtol=nothing) where {T} =
     Turn(x)
+# An offset of a turn and the opposite offset of its reverse resolve to a turn and its
+# reverse, so that they are still discretized at the same points (see `settled_left_turn`).
+function resolve_offset(
+    x::ConstantOffset{T, Turn{T}};
+    atol=nothing,
+    rtol=nothing
+) where {T <: FloatCoordinate}
+    settled, flipped = settled_left_turn(x.seg)
+    if flipped
+        return reverse(Turn(offset(settled, -x.offset)))
+    else
+        return Turn(offset(settled, x.offset))
+    end
+end
+
+# The offset of `forward_spline(s.seg)` that is the same curve as `s`, and whether it runs
+# opposite to `s`.
+function forward_spline(s::ConstantOffset{T, S}) where {T, S <: BSpline{T}}
+    spline, flipped = forward_spline(s.seg)
+    return ConstantOffset{T, S}(spline, flipped ? -s.offset : s.offset), flipped
+end
+function forward_spline(s::GeneralOffset{T, S}) where {T, S <: BSpline{T}}
+    spline, flipped = forward_spline(s.seg)
+    flipped || return GeneralOffset{T, S}(spline, s.offset), false
+    l, off = pathlength(s.seg), s.offset
+    return GeneralOffset{T, S}(spline, t -> -off(l - t)), true
+end
 resolve_offset(
     x::ConstantOffset{T, CompoundSegment{T}};
     atol=nothing,

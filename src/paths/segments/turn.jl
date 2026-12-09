@@ -32,8 +32,17 @@ Outer constructor for `Turn` segments.
 Turn(α, r::T; p0::Point=Point(zero(T), zero(T)), α0=0.0°) where {T <: Coordinate} =
     Turn{T}(α, r, p0, α0)
 Turn(α, r::T, p0::Point{T}, α0) where {T} = Turn{T}(α, r, p0, α0)
-convert(::Type{Turn{T}}, x::Turn) where {T} =
-    Turn{T}(x.α, T(x.r), convert(Point{T}, x.p0), x.α0)
+# Converting coordinates rounds them. A turn and its reverse must still settle into the same
+# pair afterwards (see `settled_left_turn`), so the converted turn is taken from the
+# converted settled turn. Integer coordinates can't hold that turn's start point, so they
+# take the fields as they are.
+function convert(::Type{Turn{T}}, x::Turn) where {T}
+    T <: FloatCoordinate || return Turn{T}(x.α, T(x.r), convert(Point{T}, x.p0), x.α0)
+    settled, flipped = settled_left_turn(x)
+    y = Turn{T}(settled.α, T(settled.r), convert(Point{T}, settled.p0), settled.α0)
+    return flipped ? reverse(y) : y
+end
+convert(::Type{Turn{T}}, x::Turn{T}) where {T} = copy(x)
 convert(::Type{Segment{T}}, x::Turn) where {T} = convert(Turn{T}, x)
 copy(s::Turn{T}) where {T} = Turn{T}(s.α, s.r, s.p0, s.α0)
 
@@ -96,6 +105,50 @@ Set the starting angle of a turn.
 setα0!(s::Turn, α0′) = s.α0 = α0′
 
 α1(s::Turn) = s.α0 + s.α
+
+# The fields of the reverse of the turn with fields (α, r, p0, α0).
+#
+# Reversing shifts the heading by `α ± 180°` and the start point by the turn's chord. The
+# reversed turn's heading shift is the exact negation of this one, and once the heading has
+# settled, so is its chord. A floating-point `x + y - y` stops changing after the first round
+# trip (Reiser and Knuth; Theorem 5 of Goldberg, "What every computer scientist should know
+# about floating-point arithmetic"), so although reversing twice need not return the same
+# bits, reversals settle into a pair of turns that reverse into each other bit for bit.
+# `settled_left_turn` relies on this: an algebraically equivalent way of writing either
+# shift can break it. `normal0` is `_left_normal(α0)`, and the reversed heading's normal is
+# returned with the fields, so that a sequence of reversals calculates each normal once.
+function reversed_fields(α, r, p0, α0, normal0=_left_normal(α0))
+    α0_rev = α0 + (α + copysign(180.0°, α))
+    normal_rev = _left_normal(α0_rev)
+    chord = (r * sign(α)) * (normal0 + normal_rev)
+    return (-α, r, p0 + chord, α0_rev), normal_rev
+end
+_left_normal(θ) = ((s, c) = sincos(θ); Point(-s, c))
+
+# The left-turning member of the pair of turns that reversals of `s` settle into, and
+# whether it runs opposite to `s`. Every turn reached from `s` by reversing settles into the
+# same pair, so points calculated from the returned turn are the same bits for all of them.
+# The pair is in floating point, since integer coordinates can't hold its start points.
+function settled_left_turn(s::Turn{T}) where {T}
+    # One round trip settles the heading and nearly always the start point, which a sum
+    # at a rounding boundary can leave one more round trip from settling. A right turn
+    # takes one more reversal to the left turn of the pair.
+    flipped = signbit(s.α)
+    fields, normal = (s.α, s.r, s.p0, s.α0), _left_normal(s.α0)
+    for _ = 1:(flipped ? 5 : 4)
+        fields, normal = reversed_fields(fields..., normal)
+    end
+    return Turn{float(T)}(fields...), flipped
+end
+
+# A turn and its reverse must still settle into the same pair after both are transformed,
+# so the transformed turn is taken from the transformed settled turn. Turns with integer
+# coordinates use the `Segment` method.
+function transform(x::Turn{<:FloatCoordinate}, f::Transformation)
+    settled, flipped = settled_left_turn(x)
+    y = invoke(transform, Tuple{Segment, Transformation}, settled, f)
+    return flipped ? reverse(y) : y
+end
 
 """
     turn!(p::Path, α, r::Coordinate, sty::Style=nextstyle(p))

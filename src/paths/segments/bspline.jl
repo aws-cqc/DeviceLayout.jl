@@ -372,6 +372,32 @@ function _split(seg::BSpline{T}, x) where {T}
     BSpline(copy(seg.p), seg.t0, seg.t1, s2, p20, p21, α20, α21)
 end
 
+# Whether `b` is the one of a spline and its `reverse` that is discretized: its points, then
+# its end tangents, compare lower than its reverse's. `reverse` reverses the points and
+# negates the tangents exactly, so exactly one of the two runs forward (both, only for a
+# spline that is its own reverse).
+function runs_forward(b::BSpline)
+    n = length(b.p)
+    for i = 1:(n ÷ 2)
+        a, z = b.p[i], b.p[n + 1 - i]
+        a == z || return isless((a.x, a.y), (z.x, z.y))
+    end
+    return !isless((-b.t1.x, -b.t1.y), (b.t0.x, b.t0.y))
+end
+
+# The spline that `b` and its `reverse` both take their points from, and whether it runs
+# opposite to `b`. A piece of a spline, such as one from `split`, has a parameter range other
+# than [0, 1], which `reverse` maps to `1 - t`. Reversing twice need not give back the same
+# bits, but a floating-point `1 - (1 - (1 - t))` is `1 - t` (Reiser and Knuth), so a piece
+# that runs forward is taken as the reverse of its reverse, which is also what its reverse
+# reverses to.
+function forward_spline(b::BSpline)
+    runs_forward(b) || return reverse(b), true
+    tmin, tmax = b.r.ranges[1][1], b.r.ranges[1][end]
+    (tmin == 0 && tmax == 1) && return b, false
+    return reverse(reverse(b)), false
+end
+
 """
     _clamped_bspline(b::BSpline)
 
