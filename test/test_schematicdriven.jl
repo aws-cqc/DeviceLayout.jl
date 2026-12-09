@@ -925,6 +925,13 @@
 
     @variant TestCompVariant TestComponent new_defaults =
         (jj_width=nothing, width=nothing, height=nothing)
+    # A field that is not a parameter, which takes the slow path of `parameters`
+    struct ExtraFieldComponent <: AbstractComponent{typeof(1.0nm)}
+        name::String
+        width::typeof(1.0nm)
+        scratch::Int
+    end
+    SchematicDrivenLayout.parameter_names(::Type{ExtraFieldComponent}) = (:name, :width)
     @testset "Component parameter fast paths" begin
         NTT = SchematicDrivenLayout.NamedTupleTools
         a = (x=1, s=(t=1, g=2), d=nothing, n=(p=1,))
@@ -939,6 +946,8 @@
             NTT.ntfromstruct(base),
             SchematicDrivenLayout.parameter_names(base)
         )
+        @test SchematicDrivenLayout.parameters(ExtraFieldComponent("x", 2.0nm, 3)) ===
+              (name="x", width=2.0nm)
     end
     @testset "Composite components" begin
         g = SchematicGraph("xyz")
