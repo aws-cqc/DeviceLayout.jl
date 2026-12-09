@@ -527,6 +527,7 @@ end
 include("render.jl")
 include("postrender.jl")
 include("import.jl")
+include("design_curves.jl")
 include("design_geometry.jl")
 include("design_derivatives.jl")
 include("design_field.jl")

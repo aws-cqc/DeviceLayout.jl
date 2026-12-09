@@ -22,21 +22,95 @@ function _boundary_velocities(prepare, p0, names, steps)
     base = prepare(p)
     isempty(base) && error("the layout has no rendered entities")
     entries = _velocity_entries(base)
+    curves = _curve_velocity_lists(base)
     for (j, k) in enumerate(names)
         plus, minus = _with(p, k, p[k] + h[j]), _with(p, k, p[k] - h[j])
         # The step taken, once rounded to the type of the parameter.
         hfloat = _parameter_float((plus[k] - minus[k]) / 2, units[j], k)
-        v = _vertex_velocities(base, prepare(plus), prepare(minus), hfloat, k)
-        _snap_velocities!(v) ||
+        v, d = _vertex_velocities(base, prepare(plus), prepare(minus), hfloat, k)
+        moved = _snap_velocities!(v)
+        moved |= _add_curve_velocities!(curves, d, j)
+        moved ||
             @warn "Parameter :$k does not move any rendered geometry; its design velocity is zero."
         _add_entries!(entries, v, j)
     end
-    return base, _velocity_matrices(base, entries, length(names)), units
+    _sample_curves!(base, curves, entries, length(names))
+    return base, _velocity_matrices(base, entries, length(names)), units, curves
+end
+
+# The velocities of the pieces of each curvilinear entity's loops: for each piece, the pairs
+# `j => d` of the parameters `j` that move it and the derivatives `d` of its data.
+_curve_velocity_lists(base) = [
+    isnothing(e.pieces) ? nothing :
+    [[Pair{Int, Vector{Float64}}[] for _ in loop] for loop in e.pieces] for e in base
+]
+
+# Add the data derivatives `d` of parameter `j`; return whether any piece moves.
+function _add_curve_velocities!(curves, d, j)
+    moved = false
+    for (i, di) in enumerate(d)
+        isnothing(di) && continue
+        for (l, loop) in enumerate(di), (q, dq) in enumerate(loop)
+            any(!iszero, dq) || continue
+            push!(curves[i][l][q], j => dq)
+            moved = true
+        end
+    end
+    return moved
+end
+
+# Sample the pieces of each curvilinear entity at fixed parameters, finely enough for their
+# positions and velocities (`_sample_steps`), as the loops of the entity, and add the
+# velocities of the samples to `entries`.
+const CURVE_SAMPLE_ATOL = 1e-3 # μm
+const CURVE_SAMPLE_RTOL = 1e-3
+
+function _sample_curves!(base, curves, entries, np)
+    vmax = zeros(np)
+    for (i, e) in enumerate(base)
+        if isnothing(e.pieces)
+            for (rows, _, vals) in entries[i], (r, v) in zip(rows, vals)
+                j = (r + 1) ÷ 2
+                vmax[j] = max(vmax[j], abs(v))
+            end
+        else
+            for loop in curves[i], piece in loop, (j, d) in piece
+                vmax[j] = max(vmax[j], maximum(abs, d))
+            end
+        end
+    end
+    for (i, e) in enumerate(base)
+        isnothing(e.pieces) && continue
+        for (l, loop) in enumerate(e.pieces)
+            xs, ys = Float64[], Float64[]
+            rows, cols, vals = entries[i][l]
+            for (q, piece) in enumerate(loop)
+                dv = curves[i][l][q]
+                m = _sample_steps(piece, dv, vmax, CURVE_SAMPLE_ATOL, CURVE_SAMPLE_RTOL)
+                # A curve gives a loop at least two of its vertices.
+                m = _degree(piece) > 1 ? max(m, 2) : m
+                for s = 0:(m - 1)
+                    t = s / m
+                    x = _position(piece, t)
+                    push!(xs, x[1])
+                    push!(ys, x[2])
+                    for (j, d) in dv, (c, vc) in enumerate(_velocity(piece, d, t))
+                        iszero(vc) && continue
+                        push!(rows, 2j - 2 + c)
+                        push!(cols, length(xs))
+                        push!(vals, vc)
+                    end
+                end
+            end
+            push!(e.loops, permutedims(hcat(xs, ys)))
+        end
+    end
 end
 
 # The nonzero velocities of each loop's vertices as they are found, one parameter at a time:
 # rows, columns and values of `vel[i][l]`.
-_velocity_entries(base) = [[(Int32[], Int32[], Float64[]) for _ in e.loops] for e in base]
+_velocity_entries(base) =
+    [[(Int32[], Int32[], Float64[]) for _ in something(e.pieces, e.loops)] for e in base]
 
 function _add_entries!(entries, v, j)
     for (i, loops) in enumerate(v), (l, loop) in enumerate(loops)
@@ -51,6 +125,7 @@ function _add_entries!(entries, v, j)
 end
 
 function _velocity_matrices(base, entries, np)
+    # Curvilinear entities have their loops once sampled (`_sample_curves!`).
     return [
         [
             sparse(rows, cols, vals, 2np, size(e.loops[l], 2)) for
@@ -111,10 +186,14 @@ function _topology_error(k, msg)
     )
 end
 
+# The velocities of the vertices of the polygons of `base`, and the derivatives of the data of
+# the pieces of its curvilinear entities (nothing for the others), from the layouts `plus` and
+# `minus` at p0 ± h.
 function _vertex_velocities(base, plus, minus, h, k)
     (length(plus) == length(base) && length(minus) == length(base)) ||
         _topology_error(k, "the number of rendered entities changed")
     velocities = Vector{Vector{Matrix{Float64}}}(undef, length(base))
+    curves = Vector{Union{Nothing, Vector{Vector{Vector{Float64}}}}}(nothing, length(base))
     for (i, b) in enumerate(base)
         bp, bm = plus[i], minus[i]
         (
@@ -132,6 +211,23 @@ function _vertex_velocities(base, plus, minus, h, k)
             "Cannot compute the design velocity of :$k: it changes the z or thickness " *
             "of entities on layer $(layer(b.meta)), and only in-plane design velocities are supported"
         )
+        if !isnothing(b.pieces)
+            (
+                !isnothing(bp.pieces) &&
+                !isnothing(bm.pieces) &&
+                _same_structure(b.pieces, bp.pieces) &&
+                _same_structure(b.pieces, bm.pieces)
+            ) || _topology_error(
+                k,
+                "the curves of an entity on layer $(layer(b.meta)) changed in number or kind"
+            )
+            curves[i] = [
+                [(_data(pp) .- _data(pm)) ./ (2h) for (pp, pm) in zip(lp, lm)] for
+                (lp, lm) in zip(bp.pieces, bm.pieces)
+            ]
+            velocities[i] = Matrix{Float64}[]
+            continue
+        end
         lp = _align_loops(b.loops, bp.loops)
         lm = _align_loops(b.loops, bm.loops)
         if isnothing(lp) || isnothing(lm)
@@ -144,7 +240,7 @@ function _vertex_velocities(base, plus, minus, h, k)
         velocities[i] = [(lp[l] .- lm[l]) ./ (2h) for l in eachindex(b.loops)]
         b.adaptive && !_is_rigid(b.loops, velocities[i]) && _adaptive_error(k, b)
     end
-    return velocities
+    return velocities, curves
 end
 
 function _adaptive_error(k, b)

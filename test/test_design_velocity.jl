@@ -379,6 +379,108 @@ end
     @test dr.r(mid..., 0.0) ≈ [1 / √2 - 1, 1 / √2 - 1, 0] atol = 1e-3
 end
 
+@testitem "Design velocities of exact curves" setup = [CommonTestSetup, DesignVelocitySetup] begin
+    using Unitful: uconvert
+    # A region whose lower side is a quadratic B-spline of five control points, as
+    # `CurvilinearPolygon`s render it exactly: a 2-point `BSpline` for each part. `h` is the
+    # height of the middle control point, which raises the side by its basis function.
+    function region(p)
+        cs = CoordinateSystem("region", nm)
+        c = [Point(40.0μm * j, j == 2 ? uconvert(μm, p.h) : 0.0μm) for j = 0:4]
+        parts = [((c[i] + c[i + 1]) / 2, c[i + 1], (c[i + 1] + c[i + 2]) / 2) for i = 1:3]
+        top = [Point(parts[end][3].x, 30.0μm), Point(parts[1][1].x, 30.0μm)]
+        curves = [
+            Paths.BSpline([b0, b2], 2 * (b1 - b0), 2 * (b2 - b1)) for (b0, b1, b2) in parts
+        ]
+        polygon =
+            CurvilinearPolygon([first.(parts); [parts[end][3]]; top], curves, [1, 2, 3])
+        place!(cs, MeshSized(2μm)(polygon), SemanticMeta(:region))
+        return cs
+    end
+    basis(x) = (
+        t = (x - 20) / 40;
+        t < 0 || t > 3 ? 0.0 :
+        t < 1 ? t^2 / 2 : t < 2 ? 1 / 2 + (t - 1) - (t - 1)^2 : (3 - t)^2 / 2
+    )
+    zlimits = (-10μm, 10μm)
+    dv = SM.design_velocities(region, (h=0.0μm,); zlimits)
+    # Exact at the samples, among them the ends of each part, and linear between them, within
+    # 10⁻³ of the largest velocity.
+    for x in (20.0, 60.0, 100.0, 140.0)
+        @test dv.h(x, 0.0, 0.0) ≈ [0, basis(x), 0] atol = 1e-12
+    end
+    @test maximum(abs(dv.h(x, 0.0, 0.0)[2] - basis(x)) for x = 20:0.25:140) < 1e-3
+    # The parts are curves at any design, so that the derivative is the same where one more
+    # nanometre of the spline's bend would add a vertex to its polygon.
+    @test SM.design_velocities(region, (h=4.0nm,); zlimits).h(80.0, 0.003, 0.0) ≈
+          [0, 0.75, 0] atol = 1e-6
+
+    # A B-spline of four points, whose second point `y` moves: at the points of the curve,
+    # its velocity is the derivative of the curve at a fixed parameter.
+    spline(y) = Paths.BSpline(
+        [
+            Point(0.0μm, 0.0μm),
+            Point(50.0μm, y),
+            Point(100.0μm, -20.0μm),
+            Point(150.0μm, 0.0μm)
+        ],
+        Point(100.0μm, 0.0μm),
+        Point(100.0μm, 0.0μm)
+    )
+    function wave(p)
+        cs = CoordinateSystem("wave", nm)
+        render!(cs, centered(Rectangle(600μm, 400μm)), SemanticMeta(:cutout))
+        pts = [
+            Point(0.0μm, 0.0μm),
+            Point(150.0μm, 0.0μm),
+            Point(150.0μm, 60.0μm),
+            Point(0.0μm, 60.0μm)
+        ]
+        place!(cs, CurvilinearPolygon(pts, [spline(p.y)], [1]), SemanticMeta(:wave))
+        return cs
+    end
+    dw = SM.design_velocities(wave, (y=20.0μm,); zlimits)
+    h = 1e-3μm
+    for t in (0.1, 0.3, 0.5, 0.7, 0.9)
+        x = spline(20.0μm).r(t)
+        v = (spline(20.0μm + h).r(t) - spline(20.0μm - h).r(t)) / 2h
+        @test dw.y(ustrip(μm, x.x), ustrip(μm, x.y), 0.0)[1:2] ≈ [v.x, v.y] atol = 1e-3
+    end
+    # The polygon's other edges are fixed.
+    @test iszero(dw.y(0.0, 30.0, 0.0)) && iszero(dw.y(150.0, 30.0, 0.0))
+    # The pieces are those of the polygon, through styles that leave its geometry unchanged.
+    polygon = CurvilinearPolygon(
+        [Point(0.0μm, 0.0μm), Point(150.0μm, 0.0μm), Point(150.0μm, 60.0μm)],
+        [spline(20.0μm)],
+        [1]
+    )
+    @test length.(SM._curve_loops(polygon)) == [5] # three spans of the spline and two lines
+    @test SM._curve_loops(MeshSized(1μm)(polygon))[1][2].points ==
+          SM._curve_loops(polygon)[1][2].points
+    @test isnothing(SM._curve_loops(CurvilinearPolygon(points(Rectangle(10μm, 10μm)))))
+    # A step that changes the kind of a curve changes the layout's topology.
+    function kinked(p)
+        cs = CoordinateSystem("kinked", nm)
+        pts = [Point(0.0μm, 0.0μm), Point(150.0μm, 0.0μm), Point(150.0μm, 60.0μm)]
+        n = p.y > 20μm ? 3 : 2
+        curve = Paths.BSpline(
+            [Point(0.0μm, 0.0μm), Point(50.0μm, p.y), Point(150.0μm, 0.0μm)][[
+                1:(n - 1)
+                3
+            ]],
+            Point(100.0μm, 0.0μm),
+            Point(100.0μm, 0.0μm)
+        )
+        place!(cs, CurvilinearPolygon(pts, [curve], [1]), SemanticMeta(:wave))
+        return cs
+    end
+    @test_throws r"changed in number or kind" SM.design_velocities(
+        kinked,
+        (y=20.0μm,);
+        zlimits
+    )
+end
+
 @testitem "Design velocity errors" setup = [CommonTestSetup, DesignVelocitySetup] begin
     # A pad that detaches from the edge it touches changes the layout's topology.
     function detaching(p)

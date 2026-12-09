@@ -18,6 +18,9 @@ struct _LayoutEntity
     # (`has_adaptive_curves`), and the type of the entity.
     adaptive::Bool
     type::Type
+    # The exact pieces of the loops of a curvilinear entity, or nothing. Its loops are then
+    # their samples at fixed parameters, which are added once its velocities are known.
+    pieces::Union{Nothing, Vector{Vector{_BezierPiece}}}
 end
 
 function _layout_entities(cs, map_meta, zmap, thickness; kwargs...)
@@ -30,8 +33,9 @@ function _layout_entities(cs, map_meta, zmap, thickness; kwargs...)
     entities = _LayoutEntity[]
     for (i, (e, m)) in enumerate(zip(elements(flat), element_metadata(flat)))
         isnothing(map_meta(m)) && continue
-        loops = _boundary_loops(e; kwargs...)
-        isempty(loops) && continue
+        pieces = _curve_loops(e; kwargs...)
+        loops = isnothing(pieces) ? _boundary_loops(e; kwargs...) : Matrix{Float64}[]
+        isempty(loops) && isnothing(pieces) && continue
         push!(
             entities,
             _LayoutEntity(
@@ -40,8 +44,9 @@ function _layout_entities(cs, map_meta, zmap, thickness; kwargs...)
                 _stp_float(zmap(m)),
                 _stp_float(thickness(m)),
                 loops,
-                has_adaptive_curves(e; kwargs...),
-                _entity_type(e)
+                isnothing(pieces) && has_adaptive_curves(e; kwargs...),
+                _entity_type(e),
+                pieces
             )
         )
     end

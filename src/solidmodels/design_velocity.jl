@@ -414,7 +414,7 @@ function design_velocities(
         haskey(p0, k) || throw(ArgumentError("parameter :$k is not in p0"))
     end
     prepare(p) = _layout_entities(f(p), map_meta, zmap, thickness; kwargs...)
-    base, velocities, units = _boundary_velocities(prepare, p0, names, steps)
+    base, velocities, units, _ = _boundary_velocities(prepare, p0, names, steps)
     return _design_velocities(
         names,
         units,
