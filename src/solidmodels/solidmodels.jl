@@ -343,12 +343,16 @@ function _synchronize!(sm::SolidModel)
     return nothing
 end
 
-# Record the members of every group of `sm`. Skipped unless `sm` is the current model, since
-# then the synchronize did not touch `sm`.
+# Record the members of every group of `sm`. A listed group that gmsh no longer has was
+# emptied by an operation consuming its entities, and is recorded with no members, so the
+# import check doesn't report it. Skipped unless `sm` is the current model.
 function _record_members!(sm::SolidModel)
     gmsh.model.getCurrent() == name(sm) || return nothing
     empty!(sm.members)
     merge!(sm.members, _group_members(sm))
+    for d = 0:3, pg in values(dimgroupdict(sm, d))
+        get!(sm.members, (d, pg.grouptag), Int32[])
+    end
     return nothing
 end
 
