@@ -2737,6 +2737,35 @@ end
         @test n_operands[1] == n_operands[2] == 8
     end
 
+    @testset "a retagged bystander without a unique match is dropped with a warning" begin
+        sm = SolidModel("tf_bystander_lost"; overwrite=true)
+        gmsh.model.set_current("tf_bystander_lost")
+        # Two coincident sheets, so two entities have the same bounding box.
+        a = gmsh.model.occ.addRectangle(0, 0, 0, 1, 1)
+        gmsh.model.occ.addRectangle(0, 0, 0, 1, 1)
+        gmsh.model.occ.synchronize()
+        box = Tuple(gmsh.model.getBoundingBox(2, a))
+        gone = (Int32(2), Int32(999))   # a bystander whose tag no longer exists
+        none_before = Set{Tuple{Int32, Int32}}()
+        entmap = [[(Int32(3), Int32(1))]]
+        # Both sheets count as new and match the box, so neither can be chosen.
+        moved =
+            @test_logs (:warn, r"2 new entities share its bounding box") SolidModels._retagged_bystanders(
+                Dict(gone => box),
+                none_before,
+                entmap
+            )
+        @test isempty(moved[gone])
+        # No new entity has the box.
+        moved =
+            @test_logs (:warn, r"0 new entities share its bounding box") SolidModels._retagged_bystanders(
+                Dict(gone => box .+ 100.0),
+                none_before,
+                entmap
+            )
+        @test isempty(moved[gone])
+    end
+
     @testset "several parts in one call, one box per volume" begin
         # A second part resting on far1, and an overlapping pair between the two parts. A single
         # box around both parts would take in the pair and fragment it; one box per volume
