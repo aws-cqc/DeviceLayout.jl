@@ -1497,6 +1497,59 @@ end
         import_solid!(sm, xao; groupname=nothing)
         @test hasgroup(sm, "b1", 2)
     end
+
+    @testset "groups a boolean consumes don't block an import" begin
+        # The cut consumes the tool group and a third group holding the same entities. They
+        # stay listed, empty, and the import doesn't call them stale.
+        sm = SolidModel("stale_consumed_tool"; overwrite=true)
+        big = occ.addRectangle(0, 0, 0, 10, 10)
+        small = occ.addRectangle(2, 2, 0, 2, 2)
+        occ.synchronize()
+        sm["a"] = [(2, big)]
+        sm["b"] = [(2, small)]
+        sm["also_b"] = [(2, small)]
+        SolidModels.difference_geom!(sm, "a", "b", 2, 2; remove_tool=true)
+        @test isempty(dimtags(sm["b", 2])) && isempty(dimtags(sm["also_b", 2]))
+        import_solid!(sm, xao; groupname=nothing)
+        @test hasgroup(sm, "a", 2) && hasgroup(sm, "b1", 2)
+
+        # The same in `render!`, with the import as a post-fragment operation.
+        cs = CoordinateSystem("consumed", nm)
+        place!(cs, Rectangle(100μm, 100μm), SemanticMeta(:a))
+        place!(cs, Rectangle(20μm, 20μm) + Point(10μm, 10μm), SemanticMeta(:b))
+        sm = SolidModel("stale_consumed_render"; overwrite=true)
+        render!(
+            sm,
+            cs;
+            postrender_ops=[(
+                "c",
+                SolidModels.difference_geom!,
+                ("a", "b", 2, 2),
+                :remove_tool => true
+            )],
+            post_fragment_ops=[("part", import_solid!, (xao,), :groupname => nothing)]
+        )
+        @test hasgroup(sm, "c", 2) && hasgroup(sm, "b1", 2)
+    end
+
+    @testset "a consumed group's name doesn't pass to a file group with its tag" begin
+        # "b" holds the 2D tag (2, 1), as the file's "b1" does, and the cut consumes it.
+        sm = SolidModel("stale_consumed_name"; overwrite=true)
+        small = occ.addRectangle(2, 2, 0, 2, 2)
+        big = occ.addRectangle(0, 0, 0, 10, 10)
+        occ.synchronize()
+        sm["b"] = [(2, small)]
+        sm["a"] = [(2, big)]
+        @test sm["b", 2].grouptag == 1
+        SolidModels.difference_geom!(sm, "a", "b", 2, 2; remove_tool=true)
+        import_solid!(sm, xao; groupname=nothing)
+        @test length(dimtags(sm["b1", 2])) == 1
+        @test com(sm["b1", 2])[3] ≈ 50
+        @test !hasgroup(sm, "b", 2) || isempty(dimtags(sm["b", 2]))
+        @test Set(
+            gmsh.model.getPhysicalName(d, t) for (d, t) in gmsh.model.getPhysicalGroups()
+        ) == Set(["a", "b1", "b2"])
+    end
 end
 
 @testitem "SolidModelComponent on an ignored layer is skipped" setup =

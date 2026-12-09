@@ -334,10 +334,12 @@ function _check_groups_current(sm::SolidModel)
         existing = Set(last.(gmsh.model.getPhysicalGroups(d)))
         for (nm, pg) in dimgroupdict(sm, d)
             label = "$(repr(nm)) (dim $d)"
+            recorded = get(sm.members, (d, pg.grouptag), nothing)
             if !(pg.grouptag in existing)
+                # An empty record means an operation consumed the group's entities.
+                isnothing(recorded) || !isempty(recorded) || continue
                 push!(gone, label)
             else
-                recorded = get(sm.members, (d, pg.grouptag), nothing)
                 isnothing(recorded) ||
                     recorded ⊆ get(current, (d, pg.grouptag), Int32[]) ||
                     push!(partial, label)
@@ -483,6 +485,11 @@ function _merge_xao!(sm::SolidModel, filename)
     own_groups =
         [(Int32(d), nm, entitytags(pg)) for d = 0:3 for (nm, pg) in dimgroupdict(sm, d)]
     _strip_physical_groups!()
+    # Gmsh keeps the name of a group an operation emptied under its old tag, where it would
+    # name a file group that arrives with that tag. Every listed group is re-registered.
+    for (_, nm, _) in own_groups
+        gmsh.model.removePhysicalName(nm)
+    end
     before = Set(gmsh.model.getEntities())
     gmsh.merge(filename)
     new_dimtags = [dt for dt in gmsh.model.getEntities() if !(dt in before)]
