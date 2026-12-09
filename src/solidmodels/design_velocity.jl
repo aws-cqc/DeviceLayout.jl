@@ -13,6 +13,7 @@
 
 import Unitful
 import DeviceLayout: Rectangle, lowerleft, upperright
+import SparseArrays: SparseMatrixCSC, nzrange, rowvals, nonzeros, nnz
 
 # The in-plane field of one parameter on one plane, and its profile in z: 1 for z in `slab`
 # (the plane), linear to 0 at `support` (the planes next to it), 0 beyond. The field is the
@@ -22,7 +23,7 @@ struct _PlaneField
     system::_PlaneSystem
     slab::NTuple{2, Float64}
     support::NTuple{2, Float64}
-    given::Matrix{Float64} # 2 × n, zero at the free vertices
+    given::SparseMatrixCSC{Float64, Int} # n × 2, zero at the free vertices
     values::Base.RefValue{Union{Nothing, Matrix{Float64}}} # 2 × n, once solved for
 end
 _PlaneField(mesh, system, slab, support, given) = _PlaneField(
@@ -185,11 +186,11 @@ function design_displacement(velocities, δp::NamedTuple)
                     pf.system,
                     pf.slab,
                     pf.support,
-                    old.given .+ w .* pf.given
+                    old.given + w * pf.given
                 )
             else
                 combined[pf.mesh] =
-                    _PlaneField(pf.mesh, pf.system, pf.slab, pf.support, w .* pf.given)
+                    _PlaneField(pf.mesh, pf.system, pf.slab, pf.support, w * pf.given)
                 push!(order, pf.mesh)
             end
         end
@@ -261,8 +262,9 @@ function _design_gradient(dvs, X, G)
         d = zeros(K)
         for pf in dv.planes
             w = H[pf.mesh][(pf.slab..., pf.support...)]
-            for q = 1:K, i in axes(pf.given, 2)
-                d[q] += pf.given[1, i] * w[1, i, q] + pf.given[2, i] * w[2, i, q]
+            rows, vals = rowvals(pf.given), nonzeros(pf.given)
+            for c = 1:2, a in nzrange(pf.given, c), q = 1:K
+                d[q] += vals[a] * w[c, rows[a], q]
             end
         end
         return ndims(G) == 2 ? d[1] : d
@@ -394,10 +396,17 @@ function _design_velocities(
     for (k, z) in enumerate(levels)
         any(i -> moves[i] && _present(base[i], z), eachindex(base)) || continue
         support = _level_support(levels, k, zlo, zhi)
-        mesh, system, given =
-            _plane_velocity(base, velocities, z, win, triangle_size, min_angle)
+        mesh, system, given = _plane_velocity(
+            base,
+            velocities,
+            length(names),
+            z,
+            win,
+            triangle_size,
+            min_angle
+        )
         for j in eachindex(names)
-            any(!iszero, given[j]) || continue
+            nnz(given[j]) == 0 && continue
             push!(fields[j], _PlaneField(mesh, system, (z, z), support, given[j]))
         end
     end
@@ -406,7 +415,8 @@ function _design_velocities(
     )
 end
 
-_moves(vel, i, l, k) = any(v -> !iszero(v[i][l][1, k]) || !iszero(v[i][l][2, k]), vel)
+# Whether vertex `k` of loop `l` of entity `i` moves with any parameter.
+_moves(vel, i, l, k) = !isempty(nzrange(vel[i][l], k))
 
 function _velocity_window(base, vel, window, margin)
     if !isnothing(window)
@@ -458,7 +468,7 @@ function _bbox_overlaps(loops, win)
     return false
 end
 
-_entity_moves(vel, i) = any(any(!iszero, l) for v in vel for l in v[i])
+_entity_moves(vel, i) = any(v -> nnz(v) > 0, vel[i])
 
 # The planes (z values) of the rendered geometry in the window: those of the sheets and of
 # both ends of the extrusions.

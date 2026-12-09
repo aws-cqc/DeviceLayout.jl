@@ -6,9 +6,13 @@
 
 import Unitful: NoUnits
 import DeviceLayout: onenanometer
+import SparseArrays: SparseMatrixCSC, SparseVector, sparse, nzrange, rowvals, nonzeros, nnz
 
-# The prepared geometry at `p0`, the velocities of its vertices with respect to each
-# parameter in `names`, and the units of the parameters.
+# The prepared geometry at `p0`, the velocities of its vertices with respect to the
+# parameters in `names`, and the units of the parameters. The velocities of loop `l` of
+# entity `i` are the sparse `2np × n` matrix `vel[i][l]`: column `k` holds the velocity of
+# vertex `k`, in rows `2j - 1` and `2j` for parameter `j`, so that they take memory for the
+# vertices that each parameter moves only.
 function _boundary_velocities(prepare, p0, names, steps)
     h = [_parameter_step(p0[k], get(steps, k, nothing), k) for k in names]
     units = Unitful.Units[_velocity_unit(p0[k]) for k in names]
@@ -17,18 +21,42 @@ function _boundary_velocities(prepare, p0, names, steps)
     p = _with_float(p0, names)
     base = prepare(p)
     isempty(base) && error("the layout has no rendered entities")
-    velocities = Vector{Vector{Vector{Matrix{Float64}}}}(undef, length(names))
+    entries = _velocity_entries(base)
     for (j, k) in enumerate(names)
         plus, minus = _with(p, k, p[k] + h[j]), _with(p, k, p[k] - h[j])
         # The step taken, once rounded to the type of the parameter.
         hfloat = _parameter_float((plus[k] - minus[k]) / 2, units[j], k)
-        velocities[j] = _vertex_velocities(base, prepare(plus), prepare(minus), hfloat, k)
-    end
-    for (j, k) in enumerate(names)
-        _snap_velocities!(velocities[j]) ||
+        v = _vertex_velocities(base, prepare(plus), prepare(minus), hfloat, k)
+        _snap_velocities!(v) ||
             @warn "Parameter :$k does not move any rendered geometry; its design velocity is zero."
+        _add_entries!(entries, v, j)
     end
-    return base, velocities, units
+    return base, _velocity_matrices(base, entries, length(names)), units
+end
+
+# The nonzero velocities of each loop's vertices as they are found, one parameter at a time:
+# rows, columns and values of `vel[i][l]`.
+_velocity_entries(base) = [[(Int32[], Int32[], Float64[]) for _ in e.loops] for e in base]
+
+function _add_entries!(entries, v, j)
+    for (i, loops) in enumerate(v), (l, loop) in enumerate(loops)
+        rows, cols, vals = entries[i][l]
+        for k in axes(loop, 2), c = 1:2
+            iszero(loop[c, k]) && continue
+            push!(rows, 2j - 2 + c)
+            push!(cols, k)
+            push!(vals, loop[c, k])
+        end
+    end
+end
+
+function _velocity_matrices(base, entries, np)
+    return [
+        [
+            sparse(rows, cols, vals, 2np, size(e.loops[l], 2)) for
+            (l, (rows, cols, vals)) in enumerate(entries[i])
+        ] for (i, e) in enumerate(base)
+    ]
 end
 
 # `p` with the parameters `names` as floating-point numbers.
@@ -188,19 +216,23 @@ _centroid(a) = SVector(sum(view(a, 1, :)), sum(view(a, 2, :))) / size(a, 2)
 # that of any other of the orders near the nearest vertex.
 function _align_vertices(a, b)
     n = size(a, 2)
-    j0 = argmin([hypot(b[1, j] - a[1, 1], b[2, j] - a[2, 1]) for j = 1:n])
-    best, bestd, second = nothing, Inf, Inf
+    j0 = argmin(j -> hypot(b[1, j] - a[1, 1], b[2, j] - a[2, 1]), 1:n)
+    best, bestd, second = (1, 0), Inf, Inf
     for dir in (1, -1), shift in unique(mod1.(j0 .+ (-2:2), n))
-        idx = [mod1(shift + dir * (i - 1), n) for i = 1:n]
-        d = maximum(hypot(b[1, idx[i]] - a[1, i], b[2, idx[i]] - a[2, i]) for i = 1:n)
+        d = 0.0
+        for i = 1:n
+            j = mod1(shift + dir * (i - 1), n)
+            d = max(d, hypot(b[1, j] - a[1, i], b[2, j] - a[2, i]))
+        end
         if d < bestd
-            best, bestd, second = idx, d, bestd
+            best, bestd, second = (dir, shift), d, bestd
         elseif d < second
             second = d
         end
     end
     bestd < second / 4 || return nothing
-    return best, bestd
+    dir, shift = best
+    return [mod1(shift + dir * (i - 1), n) for i = 1:n], bestd
 end
 
 # Set velocities below round-off of the layout's coordinates to exactly zero, so that fixed
