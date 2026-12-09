@@ -6,6 +6,7 @@
 
 import Unitful: NoUnits
 import DeviceLayout: onenanometer
+import Random
 import SparseArrays: SparseMatrixCSC, SparseVector, sparse, nzrange, rowvals, nonzeros, nnz
 
 # The prepared geometry at `p0`, the velocities of its vertices with respect to the
@@ -13,8 +14,7 @@ import SparseArrays: SparseMatrixCSC, SparseVector, sparse, nzrange, rowvals, no
 # entity `i` are the sparse `2np × n` matrix `vel[i][l]`: column `k` holds the velocity of
 # vertex `k`, in rows `2j - 1` and `2j` for parameter `j`, so that they take memory for the
 # vertices that each parameter moves only.
-function _boundary_velocities(prepare, p0, names, steps)
-    h = [_parameter_step(p0[k], get(steps, k, nothing), k) for k in names]
+function _boundary_velocities(prepare, p0, names, steps; check=true)
     units = Unitful.Units[_velocity_unit(p0[k]) for k in names]
     # The layout is built with parameters of one type, so that it is compiled once: those
     # differentiated as floating-point numbers, and each step in the type of its parameter.
@@ -23,8 +23,23 @@ function _boundary_velocities(prepare, p0, names, steps)
     isempty(base) && error("the layout has no rendered entities")
     entries = _velocity_entries(base)
     curves = _curve_velocity_lists(base)
+    # Parameters with declared velocities (`WithVelocities`) need no layouts.
+    declared = Set{Symbol}()
+    for e in base
+        isnothing(e.declared) && continue
+        for loop in e.declared, piece in loop, (k, _) in piece
+            k in names && push!(declared, k)
+        end
+    end
+    step(j) = _parameter_step(p0[names[j]], get(steps, names[j], nothing), names[j])
     for (j, k) in enumerate(names)
-        plus, minus = _with(p, k, p[k] + h[j]), _with(p, k, p[k] - h[j])
+        if k in declared
+            _add_declared_velocities!(curves, base, j, k, p0[k], units[j]) ||
+                @warn "Parameter :$k does not move any rendered geometry; its design velocity is zero."
+            continue
+        end
+        hj = step(j)
+        plus, minus = _with(p, k, p[k] + hj), _with(p, k, p[k] - hj)
         # The step taken, once rounded to the type of the parameter.
         hfloat = _parameter_float((plus[k] - minus[k]) / 2, units[j], k)
         v, d = _vertex_velocities(base, prepare(plus), prepare(minus), hfloat, k)
@@ -34,8 +49,118 @@ function _boundary_velocities(prepare, p0, names, steps)
             @warn "Parameter :$k does not move any rendered geometry; its design velocity is zero."
         _add_entries!(entries, v, j)
     end
+    js = [j for (j, k) in enumerate(names) if k in declared]
+    check &&
+        !isempty(js) &&
+        _check_declared(prepare, p, base, curves, names, js, step, units)
     _sample_curves!(base, curves, entries, length(names))
     return base, _velocity_matrices(base, entries, length(names)), units, curves
+end
+
+# Add the declared velocities of parameter `j` (`k`) as the data derivatives of the pieces of
+# the entities that declare them; return whether any piece moves.
+function _add_declared_velocities!(curves, base, j, k, pk, u)
+    moved = false
+    for (i, e) in enumerate(base)
+        isnothing(e.declared) && continue
+        for (l, loop) in enumerate(e.declared), (q, piece) in enumerate(loop)
+            for (name, vs) in piece
+                name == k || continue
+                d = reduce(vcat, [_velocity_floats(v, pk, u, k) for v in vs])
+                any(!iszero, d) || continue
+                push!(curves[i][l][q], j => d)
+                moved = true
+            end
+        end
+    end
+    return moved
+end
+
+# A declared velocity `v`, such that `v * δp` is a displacement, in STP_UNIT per `u`.
+function _velocity_floats(v, pk, u, k)
+    try
+        δ = oneunit(pk)
+        return SVector(
+            Float64(ustrip(STP_UNIT, v.x * δ)),
+            Float64(ustrip(STP_UNIT, v.y * δ))
+        ) ./ _parameter_float(δ, u, k)
+    catch e
+        e isa Unitful.DimensionError || rethrow()
+        throw(
+            ArgumentError(
+                "the declared velocity $v of :$k, times a change of the parameter, is not a length"
+            )
+        )
+    end
+end
+
+# Check the declared velocities of the parameters `js`: the layouts at p ± h r, for a random
+# combination r of them, must differ as their velocities say, and entities that declare
+# nothing must not move.
+function _check_declared(prepare, p, base, curves, names, js, step, units)
+    rng = Random.Xoshiro(0x6465636c)
+    plus, minus, steps = p, p, Dict{Int, Float64}()
+    for j in js
+        k, s = names[j], rand(rng, (-1, 1)) * step(j)
+        plus, minus = _with(plus, k, plus[k] + s), _with(minus, k, minus[k] - s)
+        steps[j] = _parameter_float((plus[k] - minus[k]) / 2, units[j], k)
+    end
+    lp, lm = prepare(plus), prepare(minus)
+    (length(lp) == length(base) && length(lm) == length(base)) || error(
+        "The number of rendered entities changes with the declared parameters, at p0 ± step"
+    )
+    # The largest change and the largest difference from the declared one, of each entity.
+    changes = Tuple{Int, Float64, Float64}[]
+    for (i, b) in enumerate(base)
+        if !isnothing(b.pieces)
+            (
+                !isnothing(lp[i].pieces) &&
+                !isnothing(lm[i].pieces) &&
+                _same_structure(b.pieces, lp[i].pieces) &&
+                _same_structure(b.pieces, lm[i].pieces)
+            ) || error(
+                "The curves of an entity on layer $(layer(b.meta)) change in number or kind with the declared parameters"
+            )
+            change, diff = 0.0, 0.0
+            for (l, loop) in enumerate(b.pieces), q in eachindex(loop)
+                fd = (_data(lp[i].pieces[l][q]) .- _data(lm[i].pieces[l][q])) ./ 2
+                expected = zero(fd)
+                for (j, d) in curves[i][l][q]
+                    haskey(steps, j) && (expected .+= steps[j] .* d)
+                end
+                change = max(change, maximum(abs, expected))
+                diff = max(diff, maximum(abs, fd .- expected))
+            end
+            push!(changes, (i, change, diff))
+        else
+            la, lb = _align_loops(b.loops, lp[i].loops), _align_loops(b.loops, lm[i].loops)
+            (isnothing(la) || isnothing(lb)) && error(
+                "The entity on layer $(layer(b.meta)) changes its topology with the declared parameters, but declares no velocities for them"
+            )
+            push!(
+                changes,
+                (
+                    i,
+                    0.0,
+                    maximum(
+                        maximum(abs, (a .- c) ./ 2) for (a, c) in zip(la, lb);
+                        init=0.0
+                    )
+                )
+            )
+        end
+    end
+    scale = maximum(c[2] for c in changes; init=0.0)
+    for (i, change, diff) in changes
+        diff <= 1e-6 * scale + 1e-12 && continue
+        b = base[i]
+        isnothing(b.declared) && error(
+            "The entity on layer $(layer(b.meta)) moves with the declared parameters, by up to $diff μm along a combination of them where the declared velocities move geometry by up to $scale μm, but declares no velocities for them; declare them with `WithVelocities`"
+        )
+        error(
+            "The declared velocities of the entity on layer $(layer(b.meta)) do not give its change along a combination of the declared parameters: its control points move by up to $diff μm more or less than declared, of $change μm. Check the declarations, or pass `check=false`"
+        )
+    end
 end
 
 # The velocities of the pieces of each curvilinear entity's loops: for each piece, the pairs
@@ -222,8 +347,8 @@ function _vertex_velocities(base, plus, minus, h, k)
                 "the curves of an entity on layer $(layer(b.meta)) changed in number or kind"
             )
             curves[i] = [
-                [(_data(pp) .- _data(pm)) ./ (2h) for (pp, pm) in zip(lp, lm)] for
-                (lp, lm) in zip(bp.pieces, bm.pieces)
+                [(_data(pp) .- _data(pm)) ./ (2h) for (pp, pm) in zip(la, lb)] for
+                (la, lb) in zip(bp.pieces, bm.pieces)
             ]
             velocities[i] = Matrix{Float64}[]
             continue

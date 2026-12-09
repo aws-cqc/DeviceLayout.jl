@@ -21,6 +21,9 @@ struct _LayoutEntity
     # The exact pieces of the loops of a curvilinear entity, or nothing. Its loops are then
     # their samples at fixed parameters, which are added once its velocities are known.
     pieces::Union{Nothing, Vector{Vector{_BezierPiece}}}
+    # The declared velocities of each piece of each loop, as pairs of a parameter and the
+    # velocities of the piece's control points (`WithVelocities`), or nothing.
+    declared::Union{Nothing, Vector{Vector{Vector{Pair{Symbol, Vector{Point}}}}}}
 end
 
 function _layout_entities(cs, map_meta, zmap, thickness; kwargs...)
@@ -46,11 +49,72 @@ function _layout_entities(cs, map_meta, zmap, thickness; kwargs...)
                 loops,
                 isnothing(pieces) && has_adaptive_curves(e; kwargs...),
                 _entity_type(e),
-                pieces
+                pieces,
+                _declared_pieces(e)
             )
         )
     end
     return entities
+end
+
+# The declared velocities of the pieces of an entity's loops: its declared edges, as placed,
+# matched to its edges by their ends and middles, and split as its curves are into spans.
+function _declared_pieces(e)
+    edges = _declared_edges(e)
+    isnothing(edges) && return nothing
+    exterior, holes = _curvilinear_loops(DeviceLayout.unstyled(e))
+    declared = [(_stp_point.(d.ends), d) for d in edges]
+    used = falses(length(declared))
+    out = Vector{Vector{Pair{Symbol, Vector{Point}}}}[]
+    for cp in (exterior, holes...)
+        pieces, ranges = _polygon_pieces(cp)
+        loop = [Pair{Symbol, Vector{Point}}[] for _ in pieces]
+        n = length(cp.p)
+        for i = 1:n
+            c = findfirst(==(i), cp.curve_start_idx)
+            ends = _stp_point.(_edge_ends(cp, i))
+            for (m, (key, d)) in enumerate(declared)
+                forward = all(_close.(key, ends))
+                backward = all(_close.(key, reverse(ends)))
+                (forward || backward) || continue
+                used[m] = true
+                for (k, vs) in d.velocities
+                    spans = _declared_spans(cp, c, forward ? vs : reverse(vs))
+                    for (q, span) in zip(ranges[i], spans)
+                        push!(loop[q], k => span)
+                    end
+                end
+                break
+            end
+        end
+        push!(out, loop)
+    end
+    all(used) || error(
+        "An edge with declared velocities is not among the edges of its entity once placed; is the entity's `transform` consistent with `WithVelocities`?"
+    )
+    return out
+end
+
+# The first end, middle and second end of edge `i` of `cp`, as `WithVelocities` keys it.
+function _edge_ends(cp, i)
+    n = length(cp.p)
+    a, b = cp.p[i], cp.p[mod1(i + 1, n)]
+    c = findfirst(==(i), cp.curve_start_idx)
+    return (a, isnothing(c) ? (a + b) / 2 : cp.curves[c](pathlength(cp.curves[c]) / 2), b)
+end
+
+_close(p, q) = hypot((p - q)...) <= VELOCITY_MERGE_ATOL
+
+# The control-point velocities of the spans of edge `i` of `cp`, curve `c` (or nothing for a
+# straight edge), from its declared velocities `vs`.
+function _declared_spans(cp, c, vs)
+    isnothing(c) && return [vs]
+    if length(vs) == 3 # a quadratic Bézier curve, raised to the cubic of its B-spline
+        v0, v1, v2 = vs
+        return [Point[v0, (v0 + 2v1) / 3, (2v1 + v2) / 3, v2]]
+    end
+    _, knots = Paths._clamped_bspline(cp.curves[c])
+    return _span_points(vs, knots)
 end
 
 # The boundary loops of an entity as rendered to a solid model: the contours of a clipped

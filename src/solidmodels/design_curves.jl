@@ -77,7 +77,8 @@ end
 ######## The pieces of DeviceLayout's curvilinear entities
 
 # The loops of pieces of the boundary of `e` as the solid model renders it, or nothing for
-# entities whose curves are not all lines and B-splines: they are differentiated as polygons.
+# entities whose curves are not all lines and B-splines, and for polygons without declared
+# velocities: they are differentiated at their vertices.
 _curve_loops(e; kwargs...) = nothing
 _curve_loops(e::CurvilinearRegion; kwargs...) = _region_loops(e.exterior, e.holes)
 _curve_loops(e::CurvilinearPolygon; kwargs...) = _region_loops(e, CurvilinearPolygon[])
@@ -86,25 +87,39 @@ _curve_loops(
     e::StyledEntity{T, U, <:Union{Plain, MeshSized, WithDirection}};
     kwargs...
 ) where {T, U} = _curve_loops(e.ent; kwargs...)
+# An entity with declared velocities is differentiated at its pieces, lines included.
+function _curve_loops(e::StyledEntity{T, U, <:WithVelocities}; kwargs...) where {T, U}
+    loops = _region_loops(_curvilinear_loops(DeviceLayout.unstyled(e))...; polygons=true)
+    isnothing(loops) && throw(
+        ArgumentError(
+            "an entity with declared velocities must have only lines and B-splines as edges"
+        )
+    )
+    return loops
+end
 
-function _region_loops(exterior, holes)
+function _region_loops(exterior, holes; polygons=false)
     loops = Vector{_BezierPiece}[]
     for cp in (exterior, holes...)
         loop = _polygon_pieces(cp)
         isnothing(loop) && return nothing
-        push!(loops, loop)
+        push!(loops, first(loop))
     end
-    # Only entities with curves: polygons are differenced at their vertices, as in D1.
-    all(loop -> all(p -> _degree(p) == 1, loop), loops) && return nothing
+    # Polygons are differenced at their vertices, as in D1, unless they declare velocities.
+    !polygons && all(loop -> all(p -> _degree(p) == 1, loop), loops) && return nothing
     return loops
 end
 
+# The pieces of the loop of `cp`, and the range of pieces of each of its edges (from vertex i
+# to vertex i + 1), or nothing if it has a curve other than a line or a B-spline.
 function _polygon_pieces(cp::CurvilinearPolygon)
     pts = [SVector(_stp_float(getx(q)), _stp_float(gety(q))) for q in cp.p]
     n = length(pts)
     pieces = _BezierPiece[]
+    edges = UnitRange{Int}[]
     for i = 1:n
         c = findfirst(==(i), cp.curve_start_idx)
+        start = length(pieces) + 1
         if isnothing(c)
             push!(pieces, _BezierPiece([pts[i], pts[mod1(i + 1, n)]]))
         else
@@ -115,9 +130,23 @@ function _polygon_pieces(cp::CurvilinearPolygon)
             spans[end].points[end] = pts[mod1(i + 1, n)]
             append!(pieces, spans)
         end
+        push!(edges, start:length(pieces))
     end
-    return pieces
+    return pieces, edges
 end
+
+# The loops of an entity as `CurvilinearPolygon`s: its exterior and its holes.
+_curvilinear_loops(e::CurvilinearRegion) = (e.exterior, e.holes)
+_curvilinear_loops(e::CurvilinearPolygon) = (e, CurvilinearPolygon[])
+_curvilinear_loops(e::DeviceLayout.AbstractPolygon) = (
+    CurvilinearPolygon(DeviceLayout.points(convert(DeviceLayout.Polygon, e))),
+    CurvilinearPolygon[]
+)
+_curvilinear_loops(e) = throw(
+    ArgumentError(
+        "velocities can be declared for polygons, rectangles, `CurvilinearPolygon`s and `CurvilinearRegion`s, not for $(typeof(e))"
+    )
+)
 
 _curve_pieces(::Paths.Segment) = nothing
 _curve_pieces(s::Paths.Straight) =
@@ -130,13 +159,18 @@ _stp_point(q) = SVector(_stp_float(getx(q)), _stp_float(gety(q)))
 # (`_clamped_bspline`), with each interior knot inserted until it has multiplicity 3.
 function _bezier_spans(s::Paths.BSpline)
     poles, knots = Paths._clamped_bspline(s)
+    return [_BezierPiece(c) for c in _span_points(_stp_point.(poles), knots)]
+end
+
+# The control points of the Bézier spans of the clamped cubic B-spline with poles `poles`
+# (positions or velocities) and distinct knots `knots`.
+function _span_points(poles, knots)
     U = [fill(first(knots), 4); knots[2:(end - 1)]; fill(last(knots), 4)]
     P = poles
     for u in knots[2:(end - 1)], _ = 1:2
         U, P = Paths._insert_knot(U, P, u)
     end
-    c = [_stp_point(q) for q in P]
-    return [_BezierPiece(c[(3k - 2):(3k + 1)]) for k = 1:((length(c) - 1) ÷ 3)]
+    return [P[(3k - 2):(3k + 1)] for k = 1:((length(P) - 1) ÷ 3)]
 end
 
 # Whether two lists of pieces have the same structure, so that their data can be differenced.

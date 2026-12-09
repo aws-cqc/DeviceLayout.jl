@@ -341,6 +341,7 @@ end
         zlimits=(-Inf, Inf),
         triangle_size=nothing,
         min_angle=25°,
+        check=true,
         kwargs...)
 
 Return a `NamedTuple` mapping each name in `parameters` to its
@@ -351,11 +352,21 @@ with respect to that parameter at `p0`.
 rendered to a `SolidModel` for parameters `p`. It is called at `p0` and at `p0` with each
 parameter changed by `± steps[k]`, so it must be deterministic. A parameter's step defaults
 to 1 nm for a length parameter (or `0.001` for a unitless one, interpreted as μm) and must
-be given otherwise. The differences are exact for vertices that are affine in the
-parameters, and second order in the step otherwise, provided that each vertex is the same
-point of the geometry at `p0 ± steps[k]`. Arcs are sampled uniformly in angle, so this holds
-while their number of vertices is unchanged. Other curves, such as B-splines, are sampled
-adaptively, so they may only move rigidly.
+be given otherwise.
+
+  - `CurvilinearPolygon`s and `CurvilinearRegion`s whose curves are lines and B-splines are
+    differenced at the control points of their curves, from the same data as the solid
+    model renders, so that their curves may change shape. Their loops are then sampled at
+    fixed parameters of the curves.
+  - Other entities are differenced at the vertices of `to_polygons`. The differences are
+    exact for vertices that are affine in the parameters, and second order in the step
+    otherwise, provided that each vertex is the same point of the geometry at
+    `p0 ± steps[k]`. Arcs are sampled uniformly in angle, so this holds while their number
+    of vertices is unchanged. Other curves, such as the B-splines of paths, are sampled
+    adaptively, so they may only move rigidly.
+  - Parameters whose velocities an entity declares with [`SolidModels.WithVelocities`](@ref)
+    are not differenced: two layouts in a random combination of them check the
+    declarations, unless `check=false`.
 
 `map_meta`, `zmap` and `kwargs` have the same meaning as in
 [`render!(::SolidModel, ::CoordinateSystem)`](@ref): entities whose metadata `map_meta` maps
@@ -386,11 +397,13 @@ if nearer.
   - `triangle_size`: The largest triangle size of the in-plane triangulation (default: the
     larger side of the window over 40).
   - `min_angle`: The minimum angle of the in-plane triangulation.
+  - `check`: Whether to check declared velocities against a difference of the layout.
 
 The construction fails, rather than return a velocity that is not the derivative of the
 rendered geometry, when a step changes the topology of the layout (the number of entities,
-boundary loops or vertices, or whether features touch), when it changes the shape of a curve
-other than a line or an arc, when the window does not contain all moving geometry, when a
+boundary loops, vertices or curves, or whether features touch), when it changes the shape of
+a curve other than a line, an arc or a B-spline of a curvilinear polygon, when declared
+velocities disagree with the layout, when the window does not contain all moving geometry, when a
 parameter changes the z or thickness of an entity, or when nothing bounds the profile in z.
 """
 function design_velocities(
@@ -406,6 +419,7 @@ function design_velocities(
     zlimits=(-Inf, Inf),
     triangle_size=nothing,
     min_angle=25°,
+    check=true,
     kwargs...
 )
     names = Tuple(Symbol(k) for k in parameters)
@@ -414,7 +428,7 @@ function design_velocities(
         haskey(p0, k) || throw(ArgumentError("parameter :$k is not in p0"))
     end
     prepare(p) = _layout_entities(f(p), map_meta, zmap, thickness; kwargs...)
-    base, velocities, units, _ = _boundary_velocities(prepare, p0, names, steps)
+    base, velocities, units, _ = _boundary_velocities(prepare, p0, names, steps; check)
     return _design_velocities(
         names,
         units,

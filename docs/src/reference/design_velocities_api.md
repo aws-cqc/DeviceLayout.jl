@@ -8,6 +8,7 @@ together.
 ```@docs
     SolidModels.design_velocities
     SolidModels.has_adaptive_curves
+    SolidModels.WithVelocities
     SolidModels.DesignVelocity
     SolidModels.parameter_unit
     SolidModels.design_displacement

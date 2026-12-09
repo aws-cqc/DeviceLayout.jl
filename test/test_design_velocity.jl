@@ -481,6 +481,157 @@ end
     )
 end
 
+@testitem "Declared design velocities" setup =
+    [CommonTestSetup, QuietGmshSetup, DesignVelocitySetup] begin
+    using Unitful: uconvert
+    import Random
+    # The quadratic B-spline region, with the velocities of `h` declared: the middle control
+    # point c₃ moves up, and with it the last control point of part 1, ((c₂ + c₃) / 2), all
+    # of part 2, and the first of part 3.
+    function region(p; scale=1.0, pad=false, x0=0.0μm)
+        cs = CoordinateSystem("region", nm)
+        c = [Point(40.0μm * j + x0, j == 2 ? uconvert(μm, p.h) : 0.0μm) for j = 0:4]
+        parts = [((c[i] + c[i + 1]) / 2, c[i + 1], (c[i + 1] + c[i + 2]) / 2) for i = 1:3]
+        top = [Point(parts[end][3].x, 30.0μm), Point(parts[1][1].x, 30.0μm)]
+        curves = [
+            Paths.BSpline([b0, b2], 2 * (b1 - b0), 2 * (b2 - b1)) for (b0, b1, b2) in parts
+        ]
+        polygon =
+            CurvilinearPolygon([first.(parts); [parts[end][3]]; top], curves, [1, 2, 3])
+        O, U = Point(0.0, 0.0), Point(0.0, scale)
+        v = [1 => [O, O, U / 2], 2 => [U / 2, U, U / 2], 3 => [U / 2, O, O]]
+        place!(cs, SM.WithVelocities(polygon, :h => v), SemanticMeta(:region))
+        pad && render!(
+            cs,
+            Rectangle(Point(-50μm, 0μm), Point(-40μm, 10μm + p.h)),
+            SemanticMeta(:pad)
+        )
+        return cs
+    end
+    zlimits = (-10μm, 10μm)
+    # Two layouts check the declaration, and none are needed for the derivative.
+    calls = Ref(0)
+    counted(p) = (calls[] += 1; region(p))
+    dv = SM.design_velocities(counted, (h=0.0μm,); zlimits)
+    @test calls[] == 3
+    calls[] = 0
+    SM.design_velocities(counted, (h=0.0μm,); zlimits, check=false)
+    @test calls[] == 1
+    # They are the velocities of differences of the control points.
+    function undeclared(p)
+        cs = region(p)
+        DeviceLayout.elements(cs)[1] = DeviceLayout.unstyled(DeviceLayout.elements(cs)[1])
+        return cs
+    end
+    du = SM.design_velocities(undeclared, (h=0.0μm,); zlimits)
+    X = [
+        160 .* rand(Random.Xoshiro(2), 1, 200) .+ 0
+        40 .* rand(Random.Xoshiro(3), 1, 200) .- 5
+        zeros(1, 200)
+    ]
+    @test dv.h(X) ≈ du.h(X) atol = 1e-9
+    # A wrong declaration, unless it is not checked, and an entity that moves with `h` but
+    # declares nothing.
+    @test_throws r"do not give its change" SM.design_velocities(
+        p -> region(p; scale=1.01),
+        (h=0.0μm,);
+        zlimits
+    )
+    @test SM.design_velocities(
+        p -> region(p; scale=1.01),
+        (h=0.0μm,);
+        zlimits,
+        check=false
+    ).h(
+        80.0,
+        0.0,
+        0.0
+    ) ≈ [0, 0.7575, 0] atol = 1e-9
+    @test_throws r"declares no velocities" SM.design_velocities(
+        p -> region(p; pad=true),
+        (h=0.0μm,);
+        zlimits
+    )
+    # Parameters without declarations are differenced, here a translation of the region.
+    dx = SM.design_velocities(p -> region(p; x0=p.x0), (h=0.0μm, x0=0.0μm); zlimits)
+    @test dx.x0(80.0, 10.0, 0.0) ≈ [1, 0, 0] atol = 1e-9
+    @test dx.h(80.0, 0.0, 0.0) ≈ [0, 0.75, 0] atol = 1e-9
+    # A placement that reflects the region carries the velocities with it: (x, y) is
+    # reflected to (x, -y), then turned to (y, x).
+    function placed(p)
+        cs = CoordinateSystem("placed", nm)
+        addref!(cs, sref(region(p), Point(0μm, 0μm); xrefl=true, rot=90°))
+        return cs
+    end
+    dp = SM.design_velocities(placed, (h=0.0μm,); zlimits)
+    @test dp.h(0.0, 80.0, 0.0) ≈ [0.75, 0, 0] atol = 1e-9
+    @test dp.h(0.0, 60.0, 0.0) ≈ [0.5, 0, 0] atol = 1e-9
+    # The style leaves the rendering unchanged.
+    styled = only(DeviceLayout.elements(region((h=0.0μm,))))
+    @test to_polygons(styled) == to_polygons(DeviceLayout.unstyled(styled))
+    sm = SolidModel("declared"; overwrite=true)
+    @test SM.to_primitives(sm, styled) isa CurvilinearRegion
+    # A straight edge moves linearly, so a declaration that bends it is an error, as is one
+    # that gives a shared vertex two velocities.
+    @test_throws r"must be a curve" SM.WithVelocities(
+        Rectangle(10μm, 10μm),
+        :h => [1 => [Point(0, 0), Point(0, 1), Point(0, 0)]]
+    )
+    @test_throws r"different velocities" SM.WithVelocities(
+        Rectangle(10μm, 10μm),
+        :h => [1 => [Point(0, 0), Point(0, 1)]]
+    )
+
+    # A closed quadratic B-spline of 240 control points, each moving radially with its own
+    # parameter: 3 layouts, and gradients equal to the contraction of the velocities.
+    P = 240
+    function blob(p)
+        cs = CoordinateSystem("blob", nm)
+        render!(cs, centered(Rectangle(1000μm, 1000μm)), SemanticMeta(:cutout))
+        u = [Point(cos(2π * j / P), sin(2π * j / P)) for j = 1:P]
+        c = [(300.0μm + uconvert(μm, p[j])) * u[j] for j = 1:P]
+        b(i) = ((c[mod1(i, P)] + c[mod1(i + 1, P)]) / 2, c[mod1(i + 1, P)])
+        starts = [first(b(i)) for i = 1:P]
+        curves = [
+            Paths.BSpline(
+                [first(b(i)), first(b(i + 1))],
+                2 * (b(i)[2] - first(b(i))),
+                2 * (first(b(i + 1)) - b(i)[2])
+            ) for i = 1:P
+        ]
+        polygon = CurvilinearPolygon(starts, curves, collect(1:P))
+        O = Point(0.0, 0.0)
+        # Control point j is the middle of part j - 1 and an end of parts j - 2 and j.
+        v = [
+            Symbol("r$j") => [
+                mod1(j - 2, P) => [O, O, u[j] / 2],
+                mod1(j - 1, P) => [u[j] / 2, u[j], u[j] / 2],
+                j => [u[j] / 2, O, O]
+            ] for j = 1:P
+        ]
+        place!(cs, SM.WithVelocities(polygon, v...), SemanticMeta(:blob))
+        return cs
+    end
+    p0 = NamedTuple{Tuple(Symbol("r$j") for j = 1:P)}(Tuple(0.0μm for _ = 1:P))
+    calls[] = 0
+    counted_blob(p) = (calls[] += 1; blob(p))
+    db = SM.design_velocities(counted_blob, p0; zlimits=(-100μm, 100μm))
+    @test calls[] == 3
+    # At the end of part j - 1, (c_j + c_{j+1}) / 2, a point moves by half of each.
+    j = 10
+    e = 300 * (cos(2π * j / P) + cos(2π * (j + 1) / P)) / 2,
+    300 * (sin(2π * j / P) + sin(2π * (j + 1) / P)) / 2
+    @test db[j](e..., 0.0)[1:2] ≈ [cos(2π * j / P), sin(2π * j / P)] ./ 2 atol = 1e-9
+    rng = Random.Xoshiro(4)
+    Xb = [800 .* rand(rng, 2, 3000) .- 400; 200 .* rand(rng, 1, 3000) .- 100]
+    Gb = randn(rng, 3, 3000)
+    dg = SM.design_gradient(db, Xb, Gb)
+    for k in (1, 120, 240)
+        terms = Gb .* db[k](Xb)
+        @test dg[k] ≈ sum(terms) atol = 1e-12 * sum(abs, terms)
+    end
+end
+
 @testitem "Design velocity errors" setup = [CommonTestSetup, DesignVelocitySetup] begin
     # A pad that detaches from the edge it touches changes the layout's topology.
     function detaching(p)
