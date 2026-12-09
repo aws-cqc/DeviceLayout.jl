@@ -394,17 +394,10 @@ function _place_in_scratch!(sm, filename, transforms, zs, flips, scale; map_copi
     end
 end
 
-# Whether `_place_imported!` moves anything for this placement. Keep in step with the
-# identity checks there, which skip each step that does nothing.
+# Whether `_place_imported!` moves anything for this placement.
 function _moves(transform::DeviceLayout.ScaledIsometry, z, scale, flip)
-    o = DeviceLayout.origin(transform)
-    return flip ||
-           DeviceLayout.xrefl(transform) ||
-           DeviceLayout.mag(transform) * scale != 1 ||
-           scale != 1 ||
-           !iszero(mod(ustrip(°, DeviceLayout.rotation(transform)), 360)) ||
-           !(isnothing(o) || (iszero(getx(o)) && iszero(gety(o)))) ||
-           !iszero(z)
+    s = _placement_steps(transform, z, scale, flip)
+    return s.mirror || s.flip || !all(isnothing, (s.dilate, s.rotate, s.translate))
 end
 
 # A gmsh model name starting with `base` that no model has.
@@ -664,17 +657,26 @@ function _place_imported!(
     flip=false
 )
     occ = gmsh.model.occ
+    s = _placement_steps(transform, z, scale, flip)
     # Diagonal part first (reflection, scale, and the flip are all diagonal, so they commute
     # with each other; only their order relative to `R(φ)` matters).
-    DeviceLayout.xrefl(transform) && occ.mirror(dimtags, 0, 1, 0, 0)   # y -> -y
-    m = DeviceLayout.mag(transform) * scale
-    (m != 1 || scale != 1) && occ.dilate(dimtags, 0, 0, 0, m, m, scale)
+    s.mirror && occ.mirror(dimtags, 0, 1, 0, 0)   # y -> -y
+    isnothing(s.dilate) ||
+        occ.dilate(dimtags, 0, 0, 0, s.dilate[1], s.dilate[1], s.dilate[2])
     # (x, y, z) -> (x, -y, -z) as a rotation, which keeps analytic surfaces. It acts in the
     # part's own frame, before `R(φ)`, so `transform` places a flipped part like an
     # unflipped one.
-    flip && occ.rotate(dimtags, 0, 0, 0, 1, 0, 0, π)
+    s.flip && occ.rotate(dimtags, 0, 0, 0, 1, 0, 0, π)
+    isnothing(s.rotate) || occ.rotate(dimtags, 0, 0, 0, 0, 0, 1, s.rotate)
+    isnothing(s.translate) || occ.translate(dimtags, s.translate...)
+    return dimtags
+end
+
+# The OCC steps of `_place_imported!` for one placement, each `false` or `nothing` when it
+# would do nothing. `_moves` reads the same steps, so the two can't disagree.
+function _placement_steps(transform::DeviceLayout.ScaledIsometry, z, scale, flip)
+    m = DeviceLayout.mag(transform) * scale
     φ = ustrip(°, DeviceLayout.rotation(transform))
-    iszero(mod(φ, 360)) || occ.rotate(dimtags, 0, 0, 0, 0, 0, 1, deg2rad(φ))
     # Translation in model units (μm). `origin` may be `nothing`, meaning no translation.
     o = DeviceLayout.origin(transform)
     t = (
@@ -682,8 +684,13 @@ function _place_imported!(
         isnothing(o) ? 0.0 : ustrip(STP_UNIT, gety(o)),
         ustrip(STP_UNIT, z)
     )
-    all(iszero, t) || occ.translate(dimtags, t...)
-    return dimtags
+    return (
+        mirror=DeviceLayout.xrefl(transform),
+        flip=flip,
+        dilate=(m != 1 || scale != 1) ? (m, scale) : nothing,
+        rotate=iszero(mod(φ, 360)) ? nothing : deg2rad(φ),
+        translate=all(iszero, t) ? nothing : t
+    )
 end
 
 # Run `f()` with a gmsh number option temporarily set to `value`.
