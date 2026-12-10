@@ -1308,6 +1308,16 @@ function overlaps_itself(pieces)
     end
     return false
 end
+# Whether a B-spline's radius of curvature falls to `extent` or below, so that an edge of a
+# style that wide runs backward on the inside of the bend: the user's error that
+# discretization warns about. Sampled every 0.001 in `t`.
+function bends_tighter_than(b::Paths.BSpline, extent)
+    return any(range(0.0, 1.0; length=1001)) do t
+        g = Paths.Interpolations.gradient(b.r, t)[1]
+        h = Paths.Interpolations.hessian(b.r, t)[1]
+        return abs(g[1] * h[2] - g[2] * h[1]) * extent >= norm(g)^3
+    end
+end
 # A compound node of two to four straight or turning segments of up to ±180° each, so the
 # path can wind back close to itself, without overlapping itself. `Trace` and `CPW` turns
 # can be tighter than the style's extent, so that an inner edge collapses to the turn's
@@ -1341,8 +1351,9 @@ winding_compound_case = @composed function _winding_compound_case(
 end
 # A compound node of two or three segments, at least one of them a B-spline whose speeds,
 # like those of `auto_speed`, follow its chord. Its curvature can then come close to the
-# style's extent, and an offset edge close to another piece, without overlapping it.
-# `Trace` and `CPW` only, as for tight turns. Returned with its segments as pieces.
+# style's extent, but not reach it, and an offset edge close to another piece, without
+# overlapping it. `Trace` and `CPW` only, as for tight turns. Returned with its segments
+# as pieces.
 bspline_compound_case = @composed function _bspline_compound_case(
     nseg=Data.Integers(2, 3),
     kind=Data.Vectors(
@@ -1374,6 +1385,9 @@ bspline_compound_case = @composed function _bspline_compound_case(
         end
     end
     pieces = collect(Paths.nodes(pa))
+    # Before `overlaps_itself`, whose discretization would warn
+    any(n -> n.seg isa Paths.BSpline && bends_tighter_than(n.seg, extent), pieces) &&
+        reject!()
     overlaps_itself(pieces) && reject!()
     simplify!(pa)
     return (; node=pa[1], pieces, nsides, nholes=0)
