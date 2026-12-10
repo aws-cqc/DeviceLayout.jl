@@ -181,13 +181,14 @@ which is linear between vertices, could miss how the curve bends between them.
 
 It matters only for entities that are differenced at the vertices of `to_polygons`:
 DeviceLayout's curvilinear entities, as the solid model renders them, are differenced at
-the data of their curves instead. For the others, it is `false` for polygons and for
-curves of lines and arcs, and `true` for B-splines, tapered offsets, ellipses that are not
-circles unless `Δθ` is given, and any other entity type. An entity type that has no curves,
-or whose `to_polygons` samples them at values of their parameters that do not depend on the
-design, such as a fixed number of steps per segment, declares it with a method that returns
-`false`. The method may depend on the keyword arguments that `design_velocities` passes on
-to `to_polygons`, such as a number of `pieces` per curve that its `to_polygons` takes:
+the data of their curves instead. For the others, it is `false` for entities without curves,
+such as polygons, and for curves of lines and arcs, and `true` for B-splines, tapered
+offsets, ellipses that are not circles unless `Δθ` is given, and any other entity type. An
+entity type that has no curves, or whose `to_polygons` samples them at values of their
+parameters that do not depend on the design, such as a fixed number of steps per segment,
+declares it with a method that returns `false`. The method may depend on the keyword
+arguments that `design_velocities` passes on to `to_polygons`, such as a number of `pieces`
+per curve that its `to_polygons` takes:
 
 ```julia
 SolidModels.has_adaptive_curves(::MyEntity; pieces=nothing, kwargs...) = isnothing(pieces)
@@ -198,7 +199,13 @@ of the number of steps.
 """
 has_adaptive_curves(e; kwargs...) = true
 has_adaptive_curves(
-    ::Union{DeviceLayout.Polygon, DeviceLayout.Rectangle, ClippedPolygon};
+    ::Union{
+        DeviceLayout.Polygon,
+        DeviceLayout.Rectangle,
+        ClippedPolygon,
+        DeviceLayout.Texts.Text,
+        DeviceLayout.Polygons.D1
+    };
     kwargs...
 ) = false
 has_adaptive_curves(e::StyledEntity; kwargs...) = has_adaptive_curves(e.ent; kwargs...)

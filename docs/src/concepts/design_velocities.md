@@ -4,7 +4,7 @@
     
     This API may change in minor versions. Palace's support for it, the velocity tables it
     reads and the gradients it writes, is in
-    [awslabs/palace#1127](https://github.com/awslabs/palace/pull/1127), not yet merged.
+    [awslabs/palace#1127](https://github.com/awslabs/palace/pull/1127), under review.
 
 Simulation-driven design adjusts a component's parameters until the simulated device meets
 its targets, for example a qubit's frequency or a coupler's capacitance. Each change to the
@@ -170,9 +170,9 @@ Rather than return a field that is not the derivative of the rendered geometry,
 
   - a step changes the layout's topology: the number of entities, boundary loops, vertices
     or curves, or whether features touch;
-  - a parameter changes the shape of an entity's curves that are differenced at vertices
-    sampled by shape, such as those of an entity type from another package that does not
-    declare a sampling of its curves that does not depend on the design;
+  - a parameter changes the shape of curves differenced at their vertices that
+    [`SolidModels.has_adaptive_curves`](@ref) says are sampled by their shape, such as
+    those of an entity type from another package;
   - declared velocities disagree with the layout, or an entity moves with declared
     parameters without declaring them;
   - a moving edge crosses the window boundary;

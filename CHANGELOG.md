@@ -25,8 +25,8 @@ The format of this changelog is based on
   - Design velocities follow DeviceLayout's exact curves (lines, B-splines, arcs and
     ellipses), which parameters may reshape, and give the mesh's nodes on them the curves'
     own velocities. `SolidModels.WithVelocities` declares the velocities of an entity's
-    edges, so that their parameters need no layouts. Parameters may move planes in z, and air
-    bridges move with the edges below them. `SolidModels.parametric_edge_nodes!` places
+    edges, so that their parameters need no layouts. Parameters may move planes in z, and
+    air bridges move with the edges below them. `SolidModels.parametric_edge_nodes!` places
     high-order mesh nodes on curves at evenly spaced parameters, and
     `SolidModels.needs_remesh` says when morphs call for re-meshing
     ([#421](https://github.com/aws-cqc/DeviceLayout.jl/pull/421)).
