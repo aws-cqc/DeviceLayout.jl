@@ -802,4 +802,88 @@
         cp2 = difference2d(outline, pieces)
         @test_broken first(region_within(cp2, difference2d(outline, u), 1))
     end
+
+    # L21 — A compound node lowered to one region per segment. Found by: P2
+    # `lowering_regions_compound`. Class: DL. `pathtopolys` lowered each segment of a
+    # `CompoundSegment` separately, so a side of the compound was several regions that
+    # met at seams with corners of their own. `Rounded` on the node would round those
+    # corners, so it unions the regions first. Fixed by lowering the node to the union of
+    # its pieces; kept as a regression.
+    @testset "> L21 compound lowers to one region per segment (fixed)" begin
+        pa = Path(Point(0.0, 0.0))
+        straight!(pa, 10.0, Paths.Trace(2.0))
+        turn!(pa, π / 2, 5.0)
+        pieces = collect(Paths.nodes(pa))
+        simplify!(pa)
+        @test lowering_has_regions(pa[1], 1, 0)
+        @test lowering_covers_pieces(pa[1], pieces)
+    end
+
+    # L22 — A full turn lowered to two half rings per side. Found by: P2
+    # `lowering_regions_fullturn`. Class: DL. A turn through a multiple of 360° has
+    # coincident endpoints, which one `CurvilinearPolygon` can't represent, so
+    # `pathtopolys` splits it into halves (#252). Fixed by unioning the halves into one
+    # ring per side; kept as a regression.
+    @testset "> L22 full turn lowers to two half rings (fixed)" begin
+        pa = Path(Point(0.0, 0.0))
+        turn!(pa, 2π, 10.0, Paths.Trace(2.0))
+        @test lowering_has_regions(pa[1], 1, 1)
+        @test lowering_covers_pieces(pa[1], collect(split(pa[1], pathlength(pa[1]) / 2)))
+    end
+
+    # L23 — `xor2d` returns a contour along a hole when one operand covers it twice. Found
+    # by: P1 `lowering_covers_fullturn`, before it unioned each operand. Class: Clipper1
+    # defect, correct on Clipper2; kept as a regression. The halves of a 720° turn
+    # coincide in pairs, so the clip operand covers the ring twice. Clipper1 returned the
+    # circle of the ring's hole twice, once in each direction, which DeviceLayout kept as
+    # one zero-area contour. P1 unions both operands first.
+    @testset "> L23 xor2d with a doubly covered operand" begin
+        pa = Path(Point(0.0, 0.0))
+        turn!(pa, 4π, 21.0, Paths.Trace(2.0))
+        quarters = collect(split(pa[1], pathlength(pa[1]) .* [0.25, 0.5, 0.75]))
+        B = reduce(vcat, [vcat(to_polygons(n)) for n in quarters])
+        @test isempty(to_polygons(xor2d(to_polygons(union2d(B)), B)))
+        @test isempty(to_polygons(xor2d(to_polygons(union2d(B)), union2d(B))))
+    end
+
+    # L24 — The union of a node's pieces had loops with no points. Found by: the challenge
+    # review of the single-region lowering; P5 `lowering_loops_bound_area_bspline` finds it
+    # too.
+    # Class: DL. Where an edge overlaps another by a hair, Clipper returns a contour so
+    # small that the `CurvilinearPolygon` constructor merges all its points, and
+    # `substitute_curves` kept it as an empty exterior or hole, which OpenCASCADE can't
+    # make a wire from. Fixed by dropping such loops; kept as a regression.
+    @testset "> L24 union of pieces has empty loops (fixed)" begin
+        pa = Path(Point(0.0, 0.0))
+        straight!(pa, 1.0, Paths.CPW(6.0, 1.0))
+        bspline!(pa, [Point(-39.0, -40.0)], π; endpoints_speed=40√2)
+        simplify!(pa)
+        @test lowering_loops_bound_area(pa[1])
+    end
+
+    # L25 — The union of a node's pieces had a hole of one point. Found by: the council
+    # review of the single-region lowering. Class: DL. As in L24, but the contour's points
+    # merge to one instead of none, so L24's fix kept it. `to_polygons` then threw cutting
+    # the hole into its exterior, and OpenCASCADE couldn't make a wire from it. Fixed by
+    # dropping every loop that bounds no area; kept as a regression. The B-spline bends
+    # tighter than the CPW's extent, which path lowering doesn't support, so discretizing
+    # the CPW's edges warns.
+    @testset "> L25 union of pieces has a one-point hole (fixed)" begin
+        pa = Path(Point(0.0, 0.0))
+        sty = Paths.CPW(3.0, 4.0)
+        straight!(pa, 31.0, sty)
+        bspline!(
+            pa,
+            [Paths.p1(pa) + Point(4.0, 9.0)],
+            -π / 12,
+            sty;
+            endpoints_speed=sqrt(97)
+        )
+        straight!(pa, 9.0, sty)
+        simplify!(pa)
+        @test_logs match_mode = :any (:warn, r"runs backward") begin
+            @test lowering_loops_bound_area(pa[1])
+            @test length(to_polygons(pa[1])) == 2
+        end
+    end
 end

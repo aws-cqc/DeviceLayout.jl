@@ -64,8 +64,8 @@ import DeviceLayout:
     dimension,
     elements,
     element_metadata,
-    _compound_pin_render,
     to_polygons,
+    union2d,
     layer,
     level,
     norm,
@@ -87,7 +87,13 @@ import DeviceLayout.Polygons:
     r2,
     radius
 import DeviceLayout.Curvilinear:
-    islinear, round_to_curvilinearpolygon, to_curvilinear, styled_loop
+    islinear,
+    round_to_curvilinearpolygon,
+    to_curvilinear,
+    styled_loop,
+    hole_polygon,
+    bounds_area,
+    styles_each_loop
 import Unitful: μm, mm, ustrip, °, uconvert, Length, unit
 import FileIO: File
 

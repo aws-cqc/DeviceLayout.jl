@@ -99,17 +99,18 @@ end
 #
 # Each run matches at most once globally — `used` is shared across all contours.
 # `report`, if given, collects (status::Symbol, curve, contour_index) tuples with
-# status ∈ (:recovered, :clipped); :clipped runs (never matched) carry contour_index 0.
+# status ∈ (:recovered, :clipped); :clipped runs (never matched, or matched only in a dropped
+# contour) carry contour_index 0. Only contours in the output are counted.
 function substitute_curves(clipped::ClippedPolygon{T}, runs; report=nothing) where {T}
     out = CurvilinearRegion{T}[]
     contour_index = Ref(0)
     used = falses(length(runs))                  # shared across ALL contours
+    # Returns the contour and the indices of the runs it matched.
     function build_cpoly(node)
         pts = collect(node.contour)              # Vector{Point{T}}
         snapped = clipperize.(pts)
         n = length(pts)
-        contour_index[] += 1
-        ci = contour_index[]
+        hits = Int[]
         # Find each surviving run's span: (start, m, segment), start 1-based into `pts`,
         # m = number of contour vertices the run occupies (cyclically start … start+m-1).
         matched = Tuple{Int, Int, Paths.Segment}[]
@@ -125,9 +126,10 @@ function substitute_curves(clipped::ClippedPolygon{T}, runs; report=nothing) whe
             seg = hit.reversed ? reverse(pr.curve) : pr.curve
             push!(matched, (hit.start, length(pr.run), seg))
             used[ri] = true
-            !isnothing(report) && push!(report, (:recovered, pr.curve, ci))
+            push!(hits, ri)
         end
-        isempty(matched) && return CurvilinearPolygon{T}(pts, Paths.Segment{T}[], Int[])
+        isempty(matched) &&
+            return (CurvilinearPolygon{T}(pts, Paths.Segment{T}[], Int[]), hits)
 
         # A curve replaces its discretized run: keep only the run's two endpoints, drop the
         # m-2 interior vertices, and point curve_start_idx at the (reduced-list) start vertex.
@@ -153,14 +155,40 @@ function substitute_curves(clipped::ClippedPolygon{T}, runs; report=nothing) whe
                 push!(csis, length(reduced))      # this vertex's index in `reduced`
             end
         end
-        return CurvilinearPolygon{T}(reduced, curves, csis)
+        return (CurvilinearPolygon{T}(reduced, curves, csis), hits)
+    end
+    # Kept contours are numbered in output order; runs matched only in a dropped contour
+    # are reported as clipped.
+    function record!(hits, kept)
+        if kept
+            contour_index[] += 1
+            outcome, index = :recovered, contour_index[]
+        else
+            outcome, index = :clipped, 0
+        end
+        isnothing(report) && return
+        for ri in hits
+            push!(report, (outcome, runs[ri].curve, index))
+        end
     end
     function add_region(node)
-        ext = build_cpoly(node)
+        ext, ext_hits = build_cpoly(node)
         # Clipper hole contours come out clockwise, already matching the constructor's
         # hole-winding convention, so they are used as-is.
-        holes = CurvilinearPolygon{T}[build_cpoly(child) for child in node.children]
-        push!(out, CurvilinearRegion{T}(ext, holes))
+        built_holes = [build_cpoly(child) for child in node.children]
+        # Where an edge overlaps itself or another input by a hair, Clipper emits contours
+        # whose points the `CurvilinearPolygon` constructor merges to one or two, or none.
+        # They bound no area, and OpenCASCADE can't make a wire from them, so they're
+        # dropped.
+        kept_ext = bounds_area(ext)
+        record!(ext_hits, kept_ext)
+        holes = CurvilinearPolygon{T}[]
+        for (hole, hole_hits) in built_holes
+            kept = kept_ext && bounds_area(hole)
+            record!(hole_hits, kept)
+            kept && push!(holes, hole)
+        end
+        kept_ext && push!(out, CurvilinearRegion{T}(ext, holes))
         for child in node.children
             for gc in child.children
                 add_region(gc)
@@ -176,6 +204,12 @@ function substitute_curves(clipped::ClippedPolygon{T}, runs; report=nothing) whe
         end
     end
     return out
+end
+
+# Two vertices bound an area only when a curve joins them, as in a ring's loops.
+function bounds_area(p::CurvilinearPolygon)
+    n = length(points(p))
+    return n >= 3 || (n == 2 && !isempty(p.curves))
 end
 
 # Normalize a clip operand into a flat Vector of entities, preserving curve-bearing
@@ -221,7 +255,8 @@ end
 Run a boolean operation `op` on `plus` and `minus`, then recover original curves from the
 discretized result wherever they survived the operation intact. Returns
 `Vector{CurvilinearRegion}` — one region per outer contour in the clipped result (each
-disjoint piece becomes a separate region).
+disjoint piece becomes a separate region). Contours so small that their points merge,
+which the clipper can leave where an edge overlaps another by a hair, are dropped.
 
 ## Positional arguments
 

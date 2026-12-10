@@ -30,6 +30,7 @@ jobs:
       matrix:
         file:
           - test_boolean
+          - test_lowering
           - test_offset
           - test_transform
     steps:

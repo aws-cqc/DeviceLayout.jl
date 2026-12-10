@@ -21,7 +21,7 @@ import DeviceLayout:
     Transformation,
     Translation
 import DeviceLayout:
-    _compound_pin_render,
+    compound_pinned_nodes,
     flat_elements,
     to_polygons,
     points,
@@ -482,7 +482,7 @@ function to_polygons(e::CurvilinearRegion{T}; kwargs...) where {T}
     holes = filter(h -> !isempty(points(h)), e.holes)
     isempty(holes) && return [to_polygons(e.exterior; kwargs...)]
     return to_polygons(
-        union2d(vcat(to_polygons(e.exterior; kwargs...), _hole_polygon.(holes; kwargs...)))
+        union2d(vcat(to_polygons(e.exterior; kwargs...), hole_polygon.(holes; kwargs...)))
     ) # Single element for a valid CurvilinearRegion; returns a vector for backwards compatibility
 end
 
@@ -492,7 +492,7 @@ end
 # forward parameterization, so a hole produced by curve recovery re-discretizes to the exact
 # footprint its curves had when first clipped (recover → re-discretize is xor2d-empty
 # against the raw clip result).
-function _hole_polygon(h::CurvilinearPolygon; kwargs...)
+function hole_polygon(h::CurvilinearPolygon; kwargs...)
     return Polygon(reverse(points(to_polygons(_reverse(h); kwargs...))))
 end
 function to_polygons(e::CurvilinearRegion{T}, sty::Polygons.Rounded; kwargs...) where {T}
@@ -535,6 +535,12 @@ points(e::CurvilinearRegion) = vcat(points(e.exterior), points.(e.holes))
 Given a path node represented with a segment and style, construct an equivalent set of
 polygons. For some linear segments and styles, a set of `Polygon{T}` is sufficient, for others
 such as curves then `CurvilinearRegion{T}` is necessary.
+
+A node that lowers in pieces (a `CompoundSegment` or `CompoundStyle`, a `PeriodicStyle`, or a
+turn through a multiple of 360°) returns one `CurvilinearRegion{T}` for each connected part of
+its pieces, such as each side of a CPW. Where a node's pieces can't be joined edge to edge,
+the regions are their union, and curves that the union cuts become polylines within 1 nm of
+the curve. A path that overlaps or touches itself isn't supported.
 
 This is particularly helpful if a Path is being used within the construction of a component
 rather than as part of the SchematicGraph.
@@ -613,6 +619,233 @@ function pathtopolys(p::Paths.Path{T}; kwargs...) where {T}
     return reduce(vcat, vcat.(pathtopolys.(nodes; kwargs...)))
 end
 
+# A node that lowers piece by piece (a compound segment or style, a periodic style, a full
+# turn) renders as one region per side of its style, with no seams between pieces for
+# per-region operations such as `Rounded` to take for corners. Where each side can be
+# stitched from the pieces' edges, it is, which keeps every curve and costs a small fraction
+# of the union of the pieces. A path that overlaps itself is the user's error, so neither
+# way checks for it.
+# `nodes` are the node's pieces as nodes, in order along the path.
+function _pieced_lowering(::Type{T}, nodes; kwargs...) where {T}
+    stitched = _stitched_sides(T, nodes)
+    isnothing(stitched) || return stitched
+    pieces = reduce(
+        vcat,
+        (vcat(pathtopolys(n; kwargs...)) for n in nodes);
+        init=GeometryEntity{T}[]
+    )
+    return _union_of_pieces(T, pieces)
+end
+
+function _union_of_pieces(::Type{T}, pieces) where {T}
+    isempty(pieces) && return CurvilinearRegion{T}[]
+    return union2d_curved(_insert_junction_vertices(T, pieces))
+end
+
+# The regions of consecutive nodes, one per side of their style, each bounded by the nodes'
+# edges in order; or `nothing` where the edges don't bound one region per side. They do
+# when every node is a straight, turn or B-spline in a trace or CPW style of constant or
+# tapered width, and at each junction the nodes meet end to end with each side's edges
+# overlapping, so that a step in width is a step in the side's outline. A turn no wider
+# than its style, whose inner edge `pathtopolys` clips at the turn's center, a full turn,
+# and a node that ends where it starts, closing a ring, take the union instead.
+function _stitched_sides(::Type{T}, nodes) where {T}
+    atol = DeviceLayout.onenanometer(T) / 1000
+    # A piece no longer than the tolerance, such as the sliver that `resolve_periodic` can
+    # leave at the end of a node, would put two points within the tolerance at each corner
+    # it ends at, and both would be taken for vertices along a straight edge and dropped.
+    nodes = filter(n -> pathlength(n.seg) > atol, nodes)
+    isempty(nodes) && return nothing
+    edges = [_side_edges(n.sty) for n in nodes]
+    any(isnothing, edges) && return nothing
+    nsides = length(first(edges))
+    all(e -> length(e) == nsides, edges) || return nothing
+    all(i -> _stitchable(nodes[i], edges[i], atol), eachindex(nodes)) || return nothing
+    for i = 1:(length(nodes) - 1)
+        _stitchable_junction(nodes[i], nodes[i + 1], edges[i], edges[i + 1], atol) ||
+            return nothing
+    end
+    norm(Paths.p1(last(nodes).seg) - Paths.p0(first(nodes).seg)) <= atol && return nothing
+    return [_stitched_side(T, nodes, [e[k] for e in edges], atol) for k = 1:nsides]
+end
+
+# The offsets of the right and left edges of each side of a style, right to left, as
+# constants or functions of arc length.
+_side_edges(::Paths.Style) = nothing
+_side_edges(sty::Paths.SimpleTrace) = ((-Paths.extent(sty), Paths.extent(sty)),)
+_side_edges(sty::Paths.TaperTrace) =
+    ((t -> -Paths.extent(sty, t), t -> Paths.extent(sty, t)),)
+_side_edges(sty::Paths.SimpleCPW) =
+    ((-Paths.extent(sty), -Paths.trace(sty) / 2), (Paths.trace(sty) / 2, Paths.extent(sty)))
+_side_edges(sty::Paths.TaperCPW) = (
+    (t -> -Paths.extent(sty, t), t -> -Paths.trace(sty, t) / 2),
+    (t -> Paths.trace(sty, t) / 2, t -> Paths.extent(sty, t))
+)
+_edge_offset(o::DeviceLayout.Coordinate, t) = o
+_edge_offset(o, t) = o(t)
+_edge_offsets(edges, t) = [_edge_offset(o, t) for side in edges for o in side]
+
+_left_normal(α) = Point(-sin(α), cos(α))
+_edge_start(seg, o) =
+    Paths.p0(seg) + _edge_offset(o, zero(pathlength(seg))) * _left_normal(Paths.α0(seg))
+_edge_end(seg, o) =
+    Paths.p1(seg) + _edge_offset(o, pathlength(seg)) * _left_normal(Paths.α1(seg))
+
+# Widths vary at most linearly, so edges in order at both ends stay in order between.
+function _stitchable(n::Paths.Node, edges, atol)
+    l = pathlength(n.seg)
+    o0, o1 = _edge_offsets(edges, zero(l)), _edge_offsets(edges, l)
+    (all(>(atol), diff(o0)) && all(>(atol), diff(o1))) || return false
+    n.seg isa Union{Paths.Straight, Paths.BSpline} && return true
+    n.seg isa Paths.Turn || return false
+    extent = max(-first(o0), last(o0), -first(o1), last(o1))
+    return !_is_full_turn(n.seg) && n.seg.r - extent > atol
+end
+
+# The nodes meet end to end, and each side's edges at the end of `a` overlap its edges at
+# the start of `b`, so the side is one region across the junction.
+function _stitchable_junction(a::Paths.Node, b::Paths.Node, edges_a, edges_b, atol)
+    oa = _edge_offsets(edges_a, pathlength(a.seg))
+    ob = _edge_offsets(edges_b, zero(pathlength(b.seg)))
+    extent = maximum(abs, [oa; ob])
+    norm(Paths.p1(a.seg) - Paths.p0(b.seg)) <= atol || return false
+    Δα = rem2pi(uconvert(NoUnits, Paths.α0(b.seg) - Paths.α1(a.seg)), RoundNearest)
+    abs(Δα) * extent <= atol || return false
+    return all(1:2:length(oa)) do k
+        return max(oa[k], ob[k]) < min(oa[k + 1], ob[k + 1]) - atol
+    end
+end
+
+# One side's region: its right edges forward along the nodes, then its left edges back.
+# Where the width steps at a junction, the outline steps along the junction's normal.
+function _stitched_side(::Type{T}, nodes, edges, atol) where {T}
+    pts = Point{T}[]
+    curves = Paths.Segment[]
+    starts = Int[]
+    for (n, (right, _)) in zip(nodes, edges)
+        _push_apart!(pts, _edge_start(n.seg, right), atol)
+        if !(n.seg isa Paths.Straight)
+            push!(curves, Paths.offset(n.seg, right))
+            push!(starts, length(pts))
+        end
+        push!(pts, _edge_end(n.seg, right))
+    end
+    for k in reverse(eachindex(nodes))
+        seg, left = nodes[k].seg, last(edges[k])
+        _push_apart!(pts, _edge_end(seg, left), atol)
+        if !(seg isa Paths.Straight)
+            push!(curves, Paths.offset(seg, left))
+            push!(starts, -length(pts))
+        end
+        push!(pts, _edge_start(seg, left))
+    end
+    keep = [!_straight_through(pts, abs.(starts), i, atol) for i in eachindex(pts)]
+    starts = [sign(s) * count(view(keep, 1:abs(s))) for s in starts]
+    return CurvilinearRegion(CurvilinearPolygon{T}(pts[keep], curves, starts))
+end
+_push_apart!(pts, p, atol) = (isempty(pts) || norm(p - last(pts)) > atol) && push!(pts, p)
+
+# Whether the edges at vertex `i` of a loop are straight and continue each other in one
+# line, as where two straights meet with the same width.
+function _straight_through(pts, curve_starts, i, atol)
+    n = length(pts)
+    (i in curve_starts || mod1(i - 1, n) in curve_starts) && return false
+    a, b, c = pts[mod1(i - 1, n)], pts[i], pts[mod1(i + 1, n)]
+    len = norm(c - a)
+    return len > 2atol &&
+           abs(_cross(c - a, b - a)) <= atol * len &&
+           zero(len^2) < (b - a) ⋅ (c - a) < len^2
+end
+
+# Where the width changes at a junction, a corner of one piece lies partway along the end of
+# the other. Clipper rounds both to its grid, which moves the corner off a slanted end, and
+# the pieces stay separate unless the end has a vertex there too. So each straight edge of a
+# piece gets the corners of other pieces that lie on it. Pieces meet only at their straight
+# ends, so curved edges are left alone, and only pieces whose bounds touch are compared.
+# All pairs of bounds are still checked, but that is cheap next to the point-on-edge tests
+# it saves. A 1 pm tolerance is far above the float error at a junction and far below any
+# feature.
+function _insert_junction_vertices(::Type{T}, pieces) where {T}
+    atol = DeviceLayout.onenanometer(T) / 1000
+    corners = [_piece_vertices(p) for p in pieces]
+    boxes = [_padded_bounds(c, atol) for c in corners]
+    return map(eachindex(pieces)) do i
+        others = Point{T}[]
+        for j in eachindex(pieces)
+            (j == i || !_boxes_touch(boxes[i], boxes[j])) && continue
+            append!(others, corners[j])
+        end
+        return _with_junction_vertices(pieces[i], others, atol)
+    end
+end
+_piece_vertices(p::Union{Polygon, CurvilinearPolygon}) = points(p)
+_piece_vertices(r::CurvilinearRegion) =
+    reduce(vcat, points.(r.holes); init=points(r.exterior))
+# Other entities, which a user's style may return, take no part in junction noding.
+_piece_vertices(::GeometryEntity{T}) where {T} = Point{T}[]
+# A piece's straight edges join its vertices, so the vertices' bounds contain them.
+function _padded_bounds(pts::Vector{Point{T}}, pad) where {T}
+    isempty(pts) && return nothing
+    return (
+        xmin=minimum(p -> p.x, pts) - pad,
+        xmax=maximum(p -> p.x, pts) + pad,
+        ymin=minimum(p -> p.y, pts) - pad,
+        ymax=maximum(p -> p.y, pts) + pad
+    )
+end
+_boxes_touch(a, b) =
+    !isnothing(a) &&
+    !isnothing(b) &&
+    a.xmin <= b.xmax &&
+    b.xmin <= a.xmax &&
+    a.ymin <= b.ymax &&
+    b.ymin <= a.ymax
+
+_with_junction_vertices(p::Polygon, others, atol) =
+    Polygon(first(_loop_with_junction_vertices(points(p), Int[], others, atol)))
+function _with_junction_vertices(p::CurvilinearPolygon{T}, others, atol) where {T}
+    pts, newidx = _loop_with_junction_vertices(points(p), p.curve_start_idx, others, atol)
+    length(pts) == length(points(p)) && return p
+    return CurvilinearPolygon{T}(pts, copy(p.curves), newidx[p.curve_start_idx])
+end
+_with_junction_vertices(r::CurvilinearRegion{T}, others, atol) where {T} =
+    CurvilinearRegion{T}(
+        _with_junction_vertices(r.exterior, others, atol),
+        [_with_junction_vertices(h, others, atol) for h in r.holes]
+    )
+_with_junction_vertices(p::GeometryEntity, others, atol) = p
+
+# The loop's points with `others` that lie strictly inside its straight edges inserted in
+# order along each edge, and the new index of each original point.
+function _loop_with_junction_vertices(
+    pts::Vector{Point{T}},
+    curve_starts,
+    others,
+    atol
+) where {T}
+    n = length(pts)
+    out = Point{T}[]
+    newidx = Vector{Int}(undef, n)
+    for i = 1:n
+        push!(out, pts[i])
+        newidx[i] = length(out)
+        i in curve_starts && continue
+        a, b = pts[i], pts[mod1(i + 1, n)]
+        len = norm(b - a)
+        len > 2atol || continue
+        u = (b - a) / len
+        hits = [
+            q for q in others if
+            abs(_cross(u, q - a)) <= atol && atol < (q - a) ⋅ u < len - atol
+        ]
+        sort!(hits; by=q -> (q - a) ⋅ u)
+        for q in hits
+            norm(q - out[end]) > atol && push!(out, q)
+        end
+    end
+    return out, newidx
+end
+
 # The two PeriodicStyle methods below exist for dispatch specificity (CompoundSegment
 # has its own generic-Style method); they share this body.
 function _pathtopolys_periodic(
@@ -621,14 +854,7 @@ function _pathtopolys_periodic(
     kwargs...
 ) where {T}
     subsegs, substys = Paths.resolve_periodic(seg, sty)
-    return reduce(
-        vcat,
-        (
-            vcat(pathtopolys(Paths.Node(se, st); kwargs...)) for
-            (se, st) in zip(subsegs, substys)
-        ),
-        init=GeometryEntity{T}[]
-    )
+    return _pieced_lowering(T, Paths.Node.(subsegs, substys); kwargs...)
 end
 pathtopolys(seg::Paths.Segment{T}, sty::Paths.PeriodicStyle; kwargs...) where {T} =
     _pathtopolys_periodic(seg, sty; kwargs...)
@@ -672,17 +898,17 @@ function _compound_style_grid_render(
         stop = min(i == last_style ? len : s.grid[i + 1], len)
         return start < stop
     end
-    isempty(valid) && return Polygon{T}[]
+    isempty(valid) && return CurvilinearRegion{T}[]
 
-    pieces = map(valid) do i
+    nodes = map(valid) do i
         grid_start = s.grid[i]
         start = max(grid_start, zero(T))
         stop = min(i == last_style ? len : s.grid[i + 1], len)
         piece = _compound_segment_slice(f, start, stop)
         sty = Paths.pin(s.styles[i]; start=start - grid_start, stop=stop - grid_start)
-        return vcat(pathtopolys(Paths.Node(piece, sty); kwargs...))
+        return Paths.Node(piece, sty)
     end
-    return reduce(vcat, pieces)
+    return _pieced_lowering(T, nodes; kwargs...)
 end
 
 function pathtopolys(
@@ -692,19 +918,14 @@ function pathtopolys(
 ) where {T}
     # Same simplification tag: segment/style boundaries align.
     if f.tag == s.tag
-        return vcat(
-            (
-                pathtopolys(Paths.Node(se, st); kwargs...) for
-                (se, st) in zip(f.segments, s.styles)
-            )...
-        )
+        return _pieced_lowering(T, Paths.Node.(f.segments, s.styles); kwargs...)
     end
     # Mismatched tags use the CompoundStyle grid over the whole path.
     return _compound_style_grid_render(f, s; kwargs...)
 end
 
 pathtopolys(f::Paths.CompoundSegment{T}, s::Paths.Style; kwargs...) where {T} =
-    _compound_pin_render(f, s, (se, sty) -> pathtopolys(se, sty; kwargs...))
+    _pieced_lowering(T, compound_pinned_nodes(f, s); kwargs...)
 # Wrapper segments route here; concrete-style methods only accept BaseContinuousSegment.
 pathtopolys(
     f::Paths.CompoundSegment{T},
@@ -834,13 +1055,16 @@ function _is_full_turn(seg::Paths.Turn{T}) where {T}
            isapprox(Paths.p0(seg), Paths.p1(seg); atol=1e-3 * DeviceLayout.onenanometer(T))
 end
 
-# Full turns split into two nodes (avoid closed-loop segments and OCC-unfriendly keyhole geometry)
-function _split_full_turn(seg::Paths.Turn{T}, sty::Paths.Style; kwargs...) where {T}
+# A full turn lowers to one ring per side of its style: the union of its two halves, each of
+# which is an ordinary turn. A ring is a `CurvilinearRegion` with a hole rather than a keyhole
+# polygon, which OpenCASCADE rejects.
+function _full_turn_rings(seg::Paths.Turn{T}, sty::Paths.Style; kwargs...) where {T}
     seg1, seg2, sty1, sty2 = split(seg, sty, pathlength(seg) / 2)
-    return vcat(
+    halves = vcat(
         vcat(pathtopolys(Paths.Node(seg1, sty1); kwargs...)),
         vcat(pathtopolys(Paths.Node(seg2, sty2); kwargs...))
     )
+    return _union_of_pieces(T, halves)
 end
 
 # Closed segments other than full turns (e.g. a closed BSpline) are not split but fail loudly
@@ -862,7 +1086,7 @@ function pathtopolys(
     sty::Paths.SimpleTrace;
     kwargs...
 ) where {T}
-    _is_full_turn(seg) && return _split_full_turn(seg, sty; kwargs...)
+    _is_full_turn(seg) && return _full_turn_rings(seg, sty; kwargs...)
     pts = corner_points(seg, sty, true)
     # Check if the points are degenerate (inner edge clipped to the curve origin when
     # radius ≤ extent). Coincident segment endpoints also make these checks fire — for
@@ -891,7 +1115,7 @@ function pathtopolys(seg::Paths.BSpline{T}, sty::Paths.SimpleTrace; kwargs...) w
 end
 
 function pathtopolys(seg::BaseContinuousSegment{T}, sty::Paths.Trace; kwargs...) where {T}
-    _is_full_turn(seg) && return _split_full_turn(seg, sty; kwargs...)
+    _is_full_turn(seg) && return _full_turn_rings(seg, sty; kwargs...)
     pts = corner_points(seg, sty, false)
     return CurvilinearPolygon(
         pts,
@@ -909,7 +1133,7 @@ function pathtopolys(
     sty::Paths.SimpleCPW;
     kwargs...
 ) where {T}
-    _is_full_turn(seg) && return _split_full_turn(seg, sty; kwargs...)
+    _is_full_turn(seg) && return _full_turn_rings(seg, sty; kwargs...)
     pts = corner_points(seg, sty, true)
     # As for SimpleTrace above: the degenerate-point checks below are for the
     # radius ≤ extent clip, not for closed segments.
@@ -955,7 +1179,7 @@ function pathtopolys(seg::Paths.BSpline{T}, sty::Paths.SimpleCPW; kwargs...) whe
 end
 
 function pathtopolys(seg::BaseContinuousSegment{T}, sty::Paths.CPW; kwargs...) where {T}
-    _is_full_turn(seg) && return _split_full_turn(seg, sty; kwargs...)
+    _is_full_turn(seg) && return _full_turn_rings(seg, sty; kwargs...)
     pts = corner_points(seg, sty, false)
     return [
         CurvilinearPolygon(
@@ -980,7 +1204,7 @@ end
 # Strands generate 2*num polygons (plus and minus side for each strand).
 # Each strand is a trace-like shape at a computed offset from center.
 function pathtopolys(seg::BaseContinuousSegment{T}, sty::Paths.Strands; kwargs...) where {T}
-    _is_full_turn(seg) && return _split_full_turn(seg, sty; kwargs...)
+    _is_full_turn(seg) && return _full_turn_rings(seg, sty; kwargs...)
     polys = Union{CurvilinearPolygon{T}, Polygon{T}}[]
     for i = 0:(Paths.num(sty) - 1)
         # Offset to center of strand i, plus half-width for edges
@@ -1978,6 +2202,15 @@ styled_loop(::CurvilinearPolygon{T}, ::NoRender; kwargs...) where {T} =
 styled_loop(l::Union{Polygon, CurvilinearPolygon}, sty::StyleDict; kwargs...) =
     styled_loop(l, Polygons._single_contour_style(sty); kwargs...)
 
+# Whether `styled_loop` styles a loop of type `L` with `sty`. A style without a method, such
+# as a user's bias, can depend on which side of a hole the material is on, so a region under
+# it is styled as a whole, through `to_polygons`.
+styles_each_loop(::Type{L}, sty) where {L} = hasmethod(styled_loop, Tuple{L, typeof(sty)})
+styles_each_loop(::Type{L}, sty::OptionalStyle) where {L} =
+    styles_each_loop(L, sty.true_style) && styles_each_loop(L, sty.false_style)
+styles_each_loop(::Type{L}, sty::StyleDict) where {L} =
+    styles_each_loop(L, sty.default) && all(s -> styles_each_loop(L, s), values(sty.styles))
+
 # Expand a styled entity into curve-bearing geometry. Entry points accept a bare style
 # (single style applied to the whole entity) and dispatch by entity type below.
 # To AbstractPolygon, CurvilinearPolygon, CurvilinearRegion, or vector of those.
@@ -2037,19 +2270,16 @@ to_curvilinear(ent::StyledEntity, sty::OptionalStyle; kwargs...) = to_curvilinea
     kwargs...
 )
 
-# If rounding, inner boundaries need to be healed (compound or full-turn Paths.Node and styled Paths.Node)
-# Healing is unnecessary for CPW/Strands or styled multi-polygon ClippedPolygon, but we pay the tax
+# Rounding needs inner boundaries healed, so styled entities that lower to several polygons
+# are unioned first. A path node needs no union: a node that lowers in pieces returns their
+# union already.
 to_curvilinear(ent::StyledEntity; kwargs...) = to_curvilinear(ent.ent, ent.sty; kwargs...)
 to_curvilinear(ent::Paths.Node; kwargs...) = pathtopolys(ent; kwargs...)
 function to_curvilinear(ent::Paths.Node, sty::Rounded; kwargs...)
     inner = to_curvilinear(ent; kwargs...)
-    if inner isa AbstractVector
-        regions = union2d_curved(inner)
-        return to_curvilinear.(regions, Ref(sty); kwargs...)
-    end
+    inner isa AbstractVector && return to_curvilinear.(inner, Ref(sty); kwargs...)
     return to_curvilinear(inner, sty; kwargs...)
 end
-# Identical to Paths.Node method, define separately to avoid ambiguity
 function to_curvilinear(ent::StyledEntity, sty::Rounded; kwargs...)
     inner = to_curvilinear(ent; kwargs...)
     if inner isa AbstractVector
@@ -2152,7 +2382,7 @@ end
 # style resolves to a plain Polygon (losing arc info), so the outer Rounded could only do
 # line-line rounding. Routing the inner styles through `to_curvilinear` yields exact fillet
 # arcs, so the outer Rounded can apply line-arc rounding via to_polygons(_, ::Rounded).
-function to_polygons(ent::Union{StyledEntity, Paths.Node}, sty::Rounded; kwargs...)
+function to_polygons(ent::StyledEntity, sty::Rounded; kwargs...)
     inner = to_curvilinear(ent; kwargs...)
     if inner isa AbstractVector
         regions = union2d_curved(inner) # Heal internal boundaries
@@ -2161,6 +2391,11 @@ function to_polygons(ent::Union{StyledEntity, Paths.Node}, sty::Rounded; kwargs.
     end
     rounded_inner = to_curvilinear(inner, sty; kwargs...)
     return to_polygons(rounded_inner; kwargs...)
+end
+function to_polygons(ent::Paths.Node, sty::Rounded; kwargs...)
+    rounded = to_curvilinear(ent, sty; kwargs...)
+    rounded isa AbstractVector || return to_polygons(rounded; kwargs...)
+    return [p for r in rounded for p in vcat(to_polygons(r; kwargs...))]
 end
 
 include("curve_recovery.jl")

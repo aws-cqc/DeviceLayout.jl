@@ -85,7 +85,7 @@
         attach!(pa, cref, range(0μm, stop=pathlength(pa), length=3), location=:left)
         render!(c, pa)
 
-        @test length(c.elements) == 3
+        @test length(c.elements) == 1 # One trace for the whole compound node
         @test length(c.refs) == 3
         empty!(c.elements)
         empty!(c.element_metadata)
@@ -550,23 +550,21 @@
     end
 
     @testset "CompoundSegment" begin
-        # CompoundSegment, CompoundStyle should render as if the path wasn't simplified,
-        # provided that's possible. This is done for rendering and filesize efficiency.
+        # A compound node renders as the union of its pieces, one region per side of its
+        # style, with no seam where the segments meet.
         c = Cell{Float64}("main")
         pa = Path{Float64}()
         straight!(pa, 20.0, Paths.Trace(1))
         straight!(pa, 30.0)
         simplify!(pa)
         render!(c, pa)
-        @test points(c.elements[1]) ≈ [p(0, -0.5), p(20, -0.5), p(20, 0.5), p(0, 0.5)]
-        @test points(c.elements[2]) ≈ [p(20, -0.5), p(50, -0.5), p(50, 0.5), p(20, 0.5)]
+        @test points(only(c.elements)) ≈ [p(0, -0.5), p(50, -0.5), p(50, 0.5), p(0, 0.5)]
 
-        # OTOH, if we swap out the style, fall back to rendering using the CompoundSegment's
-        # path function. In this case it should be the same
+        # The same with one style over the whole compound segment
         c = Cell{Float64}("main")
         setstyle!(pa[1], Paths.Trace(1.0))
         render!(c, pa)
-        @test points(c.elements[1]) ≈ [p(0, -0.5), p(20, -0.5), p(20, 0.5), p(0, 0.5)]
+        @test points(only(c.elements)) ≈ [p(0, -0.5), p(50, -0.5), p(50, 0.5), p(0, 0.5)]
 
         # Mismatched tags must use the CompoundStyle grid, not the original segment boundary.
         c = Cell{Float64}("main")
@@ -581,19 +579,11 @@
         )
         setstyle!(pa3[1], swapped)
         render!(c, pa3)
-        # The first style spans 0..25 from the style grid; zipping would stop at 20.
-        # The curvilinear path still emits leaves at the underlying segment boundary.
-        style1 = filter(e -> extrema(gety.(points(e))) == (-0.5, 0.5), c.elements)
-        style2 = filter(e -> extrema(gety.(points(e))) == (-1.0, 1.0), c.elements)
-        @test length(style1) == 2
-        @test length(style2) == 1
-
-        style1_pts = vcat(points.(style1)...)
-        @test extrema(getx.(style1_pts)) == (0.0, 25.0)
-        @test extrema(gety.(style1_pts)) == (-0.5, 0.5)
-        style2_pts = vcat(points.(style2)...)
-        @test extrema(getx.(style2_pts)) == (25.0, 50.0)
-        @test extrema(gety.(style2_pts)) == (-1.0, 1.0)
+        # The first style spans 0..25 from the style grid; zipping would stop at 20. The
+        # trace steps from width 1 to width 2 at x = 25.
+        stepped = only(c.elements)
+        @test Polygons.area(stepped) ≈ 25 * 1 + 25 * 2
+        @test all(q -> any(≈(q), points(stepped)), [p(25, 0.5), p(25, 1), p(25, -1)])
 
         # Test behavior if we swap out the segment
         c = Cell("main", nm)
@@ -624,12 +614,14 @@
 
         setsegment!(pa[1], Paths.Straight(120.0μm, p(0.0μm, 0.0μm), 0.0))
         render!(c, pa, GDSMeta())
-        @test lowerleft(bounds(c.elements[1])) ≈ Point(0μm, -5μm)
-        @test upperright(bounds(c.elements[1])) ≈ Point(20μm, 5μm)
-        @test lowerleft(bounds(c.elements[2])) ≈ Point(20μm, -7.5μm)
-        @test upperright(bounds(c.elements[2])) ≈ Point(40μm, 7.5μm)
-        @test lowerleft(bounds(c.elements[3])) ≈ Point(40μm, -10μm)
-        @test upperright(bounds(c.elements[3])) ≈ Point(120μm, 10μm)
+        # One trace stepping from 10 μm to 15 μm at 20 μm and to 20 μm at 40 μm
+        stepped = only(c.elements)
+        @test bounds(stepped) ≈ Rectangle(Point(0μm, -10μm), Point(120μm, 10μm))
+        @test Polygons.area(stepped) ≈ (20 * 10 + 20 * 15 + 80 * 20)μm^2
+        @test all(
+            q -> any(≈(q), points(stepped)),
+            [Point(20μm, 5μm), Point(20μm, 7.5μm), Point(40μm, 7.5μm), Point(40μm, 10μm)]
+        )
 
         # Split-then-render should preserve a curved compound node with a translated style grid.
         pa_curved = Path(0.0μm, 0.0μm)
@@ -745,7 +737,8 @@
 
         c = Cell("pathonly", nm)
         render!(c, p1, GDSMeta(0))
-        @test points(c.elements[3]) ≈ Point{typeof(1.0nm)}[
+        @test length(c.elements) == 3 # Each compound node is one trace
+        @test points(c.elements[2]) ≈ Point{typeof(1.0nm)}[
             p(200.0nm, -5.0nm),
             p(300.0nm, -10.0nm),
             p(300.0nm, 10.0nm),
@@ -943,7 +936,7 @@
 
         c = Cell("test", nm)
         render!(c, ScaledIsometry(Point(10μm, 10μm), 45°, true)(path), GDSMeta())
-        @test length(c.elements) == 6 # 6 CPW segments in base path
+        @test length(c.elements) == 2 # The two sides of the simplified CPW path
         @test length(c.refs) == 7 # 4 overlays, 3 attachments
 
         # Reverse
@@ -971,12 +964,12 @@
         c = Cell("halo", nm)
         render!(c, hp)
         flatten!(c)
-        @test length(c.elements) == 23 # 4 rectangles + 11 traces + 8 terminations
-        @test count(c.element_metadata .== GDSMeta(0)) == 5 # original path + terminations
+        @test length(c.elements) == 19 # 4 rectangles + 7 traces + 8 terminations
+        @test count(c.element_metadata .== GDSMeta(0)) == 3 # original path + terminations
         @test count(c.element_metadata .== GDSMeta(1)) == 4 # rectangles
         @test count(c.element_metadata .== GDSMeta(2)) == 7 # 3 overlays + halo overlay reference + terminations
         @test count(c.element_metadata .== GDSMeta(3)) == 2 # 1 overlay + termination
-        @test count(c.element_metadata .== GDSMeta(4)) == 5 # final overlay + terminations
+        @test count(c.element_metadata .== GDSMeta(4)) == 3 # final overlay + terminations
     end
 
     @testset "OffsetSegments" begin
@@ -1054,7 +1047,7 @@
         end
 
         @test comp.tag == compsty.tag
-        test_direct_polygons(to_polygons(comp, compsty), 4)   # 2 CPW gaps x 2 subsegments
+        test_direct_polygons(to_polygons(comp, compsty), 2)   # 2 CPW gaps
 
         # Mismatched tags should use the generic CompoundStyle grid fallback.
         mismatched_compsty = let pa = Path(μm)
@@ -1064,11 +1057,11 @@
             pa[1].sty
         end
         @test comp.tag != mismatched_compsty.tag
-        test_direct_polygons(to_polygons(comp, mismatched_compsty), 4)
+        test_direct_polygons(to_polygons(comp, mismatched_compsty), 2)
 
         psty =
             Paths.PeriodicStyle([Paths.CPW(10μm, 6μm), Paths.CPW(8μm, 4μm)], [10μm, 10μm])
-        test_direct_polygons(to_polygons(comp, psty), 4)
+        test_direct_polygons(to_polygons(comp, psty), 2)
 
         # Build compounds whose lengths match each termination's `_termlength`. The short and
         # trace cases use nonzero rounding so the output has area to validate.
@@ -1272,9 +1265,10 @@ end
 end
 
 @testitem "Full turns render non-degenerate (#252)" setup = [CommonTestSetup] begin
-    # Turns sweeping an exact multiple of 360° have coincident endpoints; they are
-    # split into two half turns at pathtopolys so neither the degenerate-point checks
-    # nor the CurvilinearPolygon constructor dedup can silently collapse them.
+    # Turns sweeping an exact multiple of 360° have coincident endpoints; pathtopolys
+    # lowers them to the union of two half turns, one ring per side, so neither the
+    # degenerate-point checks nor the CurvilinearPolygon constructor dedup can silently
+    # collapse them. A Cell gets each ring as one keyhole polygon.
     annulus_area(r, w) = 2π * r * w
     function ring_polys(α, sty; r=100μm)
         pa = Path(0μm, 0μm)
@@ -1285,13 +1279,13 @@ end
 
     @testset "Trace/CPW/Strands full turns" begin
         polys = ring_polys(360°, Paths.Trace(10μm))
-        @test length(polys) == 2
+        @test length(polys) == 1
         @test all(pp -> length(points(pp)) >= 3, polys)
         @test total_area(polys) ≈ annulus_area(100μm, 10μm) rtol = 1e-4
 
         # Docs example direction (concepts/paths.md ring)
         polys = ring_polys(-360°, Paths.CPW(10μm, 6μm))
-        @test length(polys) == 4
+        @test length(polys) == 2
         @test total_area(polys) ≈ 2 * annulus_area(100μm, 6μm) rtol = 1e-4
 
         # SimpleTrace/SimpleCPW take the clipped corner-point branch
@@ -1300,22 +1294,41 @@ end
         polys = ring_polys(360°, Paths.SimpleCPW(10μm, 6μm))
         @test total_area(polys) ≈ 2 * annulus_area(100μm, 6μm) rtol = 1e-4
 
-        # Strands: two strands, two sides, two halves
+        # Strands: two strands, two sides
         polys = ring_polys(360°, Paths.Strands(2μm, 2μm, 2μm, 2))
-        @test length(polys) == 8
+        @test length(polys) == 4
         @test all(pp -> length(points(pp)) >= 3, polys)
     end
 
+    @testset "One ring per side" begin
+        function rings(r, sty)
+            pa = Path(0μm, 0μm)
+            turn!(pa, 360°, r, sty)
+            return vcat(pathtopolys(pa[1]))
+        end
+        ring = only(rings(100μm, Paths.Trace(10μm)))
+        @test ring isa CurvilinearRegion
+        @test length(ring.holes) == 1
+        cpw = rings(100μm, Paths.CPW(10μm, 6μm))
+        @test length(cpw) == 2
+        @test all(r -> r isa CurvilinearRegion && length(r.holes) == 1, cpw)
+        # Radius under half the width: the inner edge collapses to the center, so the
+        # ring is a disk
+        disk = only(rings(3μm, Paths.SimpleTrace(10μm)))
+        @test isempty(disk.holes)
+        @test total_area(to_polygons(disk)) ≈ π * (8μm)^2 rtol = 1e-3
+    end
+
     @testset "Exact multiples and radians input" begin
-        # 720° recurses into four half turns
+        # 720° recurses into four half turns, whose union is one ring
         polys = ring_polys(720°, Paths.Trace(10μm))
-        @test length(polys) == 4
-        @test total_area(polys) ≈ 2 * annulus_area(100μm, 10μm) rtol = 1e-4
+        @test length(polys) == 1
+        @test total_area(polys) ≈ annulus_area(100μm, 10μm) rtol = 1e-4
 
         # Radian (plain-number) input must be caught too: detection is by endpoint
         # coincidence, not by exact angle arithmetic
         polys = ring_polys(2π, Paths.Trace(10μm))
-        @test length(polys) == 2
+        @test length(polys) == 1
         @test total_area(polys) ≈ annulus_area(100μm, 10μm) rtol = 1e-4
     end
 
@@ -1358,11 +1371,193 @@ end
     @testset "Closed segments fail loudly" begin
         # The degenerate-point branches are guarded against closed segments (coincident
         # endpoints), which would otherwise silently lose the inner offset curve. Full
-        # turns never reach the guard (split above), so exercise the backstop directly.
+        # turns never reach the guard (lowered as rings above), so exercise the backstop
+        # directly.
         closed = Paths.Turn(360°, 100.0μm; p0=Point(0.0μm, 0.0μm))
         @test_throws ArgumentError DeviceLayout.Curvilinear._assert_open_segment(closed)
         open_seg = Paths.Turn(90°, 100.0μm; p0=Point(0.0μm, 0.0μm))
         @test DeviceLayout.Curvilinear._assert_open_segment(open_seg) === nothing
+    end
+end
+
+@testitem "Compound and periodic nodes lower to one region per side" setup =
+    [CommonTestSetup] begin
+    # A node that lowers piece by piece renders as the union of its pieces: each side of
+    # its style is one region, with no seams where the pieces meet.
+    area(polys) = sum(Polygons.area, polys; init=0.0μm^2)
+    same_region(a, b) = all(is_sliver.(to_polygons(xor2d(a, b))))
+    function rendered(pa)
+        c = Cell("c", nm)
+        render!(c, pa, GDSMeta())
+        return elements(c)
+    end
+
+    @testset "Compound CPW" begin
+        pa = Path(0.0μm, 0.0μm)
+        straight!(pa, 100μm, Paths.CPW(10μm, 6μm))
+        turn!(pa, 90°, 50μm)
+        straight!(pa, 100μm)
+        pieces = rendered(pa)
+        @test length(pieces) == 6
+        simplify!(pa)
+        regions = pathtopolys(pa[1])
+        @test length(regions) == 2
+        @test all(r -> r isa CurvilinearRegion && isempty(r.holes), regions)
+        @test all(r -> length(r.exterior.curves) == 2, regions) # The turn's arcs survive
+        @test length(rendered(pa)) == 2
+        @test same_region(rendered(pa), pieces)
+    end
+
+    @testset "Width changes at a slanted junction" begin
+        # Each segment's taper starts narrower than the last one ends, so a corner of the
+        # second piece lies partway along the slanted end of the first
+        pa = Path(0.0μm, 0.0μm)
+        turn!(pa, -30°, 2.5μm, Paths.TaperTrace(1μm, 3μm))
+        turn!(pa, -60°, 2.5μm, Paths.TaperTrace(1μm, 3μm))
+        pieces = rendered(pa)
+        simplify!(pa)
+        region = only(pathtopolys(pa[1]))
+        @test length(points(region.exterior)) == 8 # Four corners and the two steps
+        @test same_region(rendered(pa), pieces)
+    end
+
+    @testset "Periodic styles" begin
+        pa = Path(0.0μm, 0.0μm)
+        psty =
+            Paths.PeriodicStyle([Paths.CPW(10μm, 6μm), Paths.CPW(8μm, 4μm)], [10μm, 10μm])
+        straight!(pa, 100μm, psty)
+        @test length(pathtopolys(pa[1])) == 2
+        # Pieces separated by `NoRender` stay separate
+        pb = Path(0.0μm, 0.0μm)
+        straight!(
+            pb,
+            100μm,
+            Paths.PeriodicStyle([Paths.Trace(2μm), Paths.NoRender()], [10μm, 10μm])
+        )
+        @test length(pathtopolys(pb[1])) == 5
+        # Float rounding can leave a last piece far shorter than the stitching tolerance,
+        # here 5e-11 nm, whose ends must not take each side's corners with them
+        seg = Paths.Straight(100_000.0nm, Point(0.0nm, 0.0nm), 0.0)
+        sliver =
+            Paths.PeriodicStyle([Paths.CPW(10μm, 6μm), Paths.CPW(10μm, 6μm)], [5μm, 5μm])
+        @test pathlength(last(first(Paths.resolve_periodic(seg, sliver)))) < 1e-10nm
+        regions = pathtopolys(Paths.Node(seg, sliver))
+        @test all(r -> length(points(r.exterior)) == 4, regions)
+        @test area(reduce(vcat, to_polygons.(regions))) ≈ 2 * 100μm * 6μm
+    end
+
+    @testset "Pieces of other entity types" begin
+        # A user's `pathtopolys` style may return any entity; junction noding skips those
+        pieces = [
+            Rounded(1.0μm)(Rectangle(10.0μm, 10.0μm)),
+            Rectangle(5.0μm, 5.0μm) + Point(10.0μm, 0.0μm)
+        ]
+        @test length(DeviceLayout.Curvilinear._union_of_pieces(typeof(1.0μm), pieces)) == 1
+    end
+
+    @testset "Stitched without a union" begin
+        stitched(pa) = DeviceLayout.Curvilinear._stitched_sides(
+            typeof(1.0nm),
+            [n for n in pa if !iszero(pathlength(n.seg))]
+        )
+        # Returns the stitched regions, after checking they match the union of the pieces
+        function check_stitched(pa)
+            pieces = rendered(pa)
+            regions = stitched(pa)
+            simplify!(pa)
+            @test !isnothing(regions)
+            lowered = [points(r.exterior) for r in pathtopolys(pa[1])]
+            @test length.(lowered) == [length(points(r.exterior)) for r in regions]
+            @test all(zip(lowered, regions)) do (pts, r)
+                return all(isapprox.(pts, points(r.exterior); atol=1e-3nm))
+            end
+            @test same_region(rendered(pa), pieces)
+            return regions
+        end
+
+        pa = Path(0.0μm, 0.0μm)
+        straight!(pa, 100μm, Paths.CPW(10μm, 6μm))
+        turn!(pa, 90°, 50μm)
+        straight!(pa, 50μm)
+        turn!(pa, -180°, 30μm)
+        straight!(pa, 20μm)
+        straight!(pa, 20μm)
+        regions = check_stitched(pa)
+        # Every arc kept, and no vertex where the two straights meet
+        @test all(r -> length(r.exterior.curves) == 4, regions)
+        @test all(r -> length(points(r.exterior)) == 12, regions)
+
+        # Tapers that meet at the same width
+        pa = Path(0.0μm, 0.0μm)
+        turn!(pa, 90°, 50μm, Paths.TaperCPW(10μm, 6μm, 20μm, 10μm))
+        turn!(pa, -90°, 50μm, Paths.TaperCPW(20μm, 10μm, 10μm, 6μm))
+        check_stitched(pa)
+
+        # A meander whose rows are 2 μm apart
+        pa = Path(0.0μm, 0.0μm)
+        straight!(pa, 100μm, Paths.Trace(10μm))
+        for i = 1:6
+            turn!(pa, isodd(i) ? 180° : -180°, 6μm)
+            straight!(pa, 100μm)
+        end
+        check_stitched(pa)
+
+        # A step in width steps the outline at the junction
+        pa = Path(0.0μm, 0.0μm)
+        straight!(pa, 10μm, Paths.CPW(10μm, 6μm))
+        turn!(pa, 90°, 30μm, Paths.CPW(12μm, 4μm))
+        straight!(pa, 10μm, Paths.TaperCPW(10μm, 6μm, 20μm, 10μm))
+        regions = check_stitched(pa)
+        @test all(r -> length(points(r.exterior)) == 12, regions)
+
+        # A turn through more than 180°
+        pa = Path(0.0μm, 0.0μm)
+        straight!(pa, 10μm, Paths.Trace(5μm))
+        turn!(pa, 270°, 20μm)
+        straight!(pa, 10μm)
+        check_stitched(pa)
+
+        # B-splines keep their offset curves
+        pa = Path(0.0μm, 0.0μm)
+        straight!(pa, 20μm, Paths.CPW(10μm, 6μm))
+        bspline!(pa, [Point(70μm, 30μm), Point(120μm, 0μm)], 0°; auto_speed=true)
+        straight!(pa, 20μm)
+        regions = check_stitched(pa)
+        @test all(
+            r -> count(c -> c isa Paths.ConstantOffset, r.exterior.curves) == 2,
+            regions
+        )
+        pa = Path(0.0μm, 0.0μm)
+        bspline!(
+            pa,
+            [Point(50μm, 20μm), Point(100μm, 0μm)],
+            0°,
+            Paths.Trace(5μm);
+            auto_speed=true
+        )
+        turn!(pa, 90°, 20μm, Paths.TaperTrace(5μm, 10μm))
+        check_stitched(pa)
+
+        # Where the edges don't bound one region per side
+        function unioned(build!)
+            pa = Path(0.0μm, 0.0μm)
+            build!(pa)
+            return isnothing(stitched(pa))
+        end
+        # Two half turns in a row, closing a ring
+        @test unioned(pa -> (turn!(pa, 180°, 20μm, Paths.Trace(5μm));
+        turn!(pa, 180°, 20μm)))
+        # A turn tighter than the trace
+        @test unioned(pa -> (straight!(pa, 10μm, Paths.Trace(10μm));
+        turn!(pa, 90°, 4μm)))
+        # A step in width that leaves no overlap between the gaps of a CPW
+        @test unioned(pa -> (straight!(pa, 10μm, Paths.CPW(10μm, 6μm));
+        straight!(pa, 10μm, Paths.CPW(30μm, 2μm))))
+        # A change in the number of sides
+        @test unioned(pa -> (straight!(pa, 10μm, Paths.Trace(10μm));
+        straight!(pa, 10μm, Paths.CPW(10μm, 6μm))))
+        # Styles without known edges
+        @test unioned(pa -> straight!(pa, 10μm, Paths.Strands(1μm, 2μm, 1μm, 2)))
     end
 end
 
@@ -1392,11 +1587,12 @@ end
     @test length(c2.elements) == 4
 
     # Zero-length subsegments inside a CompoundSegment: matching CompoundStyle
-    # (per-subsegment zip) and a plain style pinned over the compound segment
+    # (per-subsegment zip) and a plain style pinned over the compound segment. The two
+    # straights join into one trace.
     pc = zpath(Paths.SimpleTrace(10μm))
     simplify!(pc)
-    @test length(pathtopolys(pc.nodes[1])) == 2
-    @test length(vcat(pathtopolys(pc.nodes[1].seg, Paths.SimpleTrace(10μm)))) == 2
+    @test length(pathtopolys(pc.nodes[1])) == 1
+    @test length(vcat(pathtopolys(pc.nodes[1].seg, Paths.SimpleTrace(10μm)))) == 1
 end
 
 @testitem "NoRender loops don't produce empty polygons" setup = [CommonTestSetup] begin
