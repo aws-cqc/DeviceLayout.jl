@@ -21,6 +21,10 @@ The format of this changelog is based on
 
 ### Changed
 
+  - In `SolidModelsExperimental`, the error for a metal connected component with no
+    `Terminal` or `Ground` locator gives the number of surfaces and the bounding box of the
+    component, so you can find it in the model.
+
   - The curve-preserving Booleans (`difference2d_curved` and so on) and `recover_curves` also
     recover the pieces of curves that the operation cuts, each trimmed where it was cut,
     instead of discretizing those curves
