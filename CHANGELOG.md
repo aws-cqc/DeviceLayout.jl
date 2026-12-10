@@ -13,8 +13,8 @@ The format of this changelog is based on
     every placement. Physical groups from a `.xao` file are assigned to each copy, under one
     shared name or per-copy names. `SolidModelComponent` instances that share a file and
     `scale` are imported this way automatically.
-  - Experimental design velocities: the derivatives of a rendered solid model's geometry with
-    respect to layout parameters, for shape sensitivities and mesh morphing
+  - Experimental design velocities: the derivatives of a rendered solid model's geometry
+    with respect to layout parameters, for shape sensitivities and mesh morphing
     ([#373](https://github.com/aws-cqc/DeviceLayout.jl/pull/373)).
     `SolidModels.design_velocities` builds them; `write_velocities` writes them at the nodes
     of a Gmsh mesh for solvers such as Palace

@@ -121,7 +121,8 @@ end
 
 Write to `path` the table of `velocities` at the nodes of the mesh in the file `mesh`, the
 input of solvers that compute shape sensitivities, such as the `"Velocities"` of Palace's
-`"Sensitivity"` configuration.
+`"Sensitivity"` configuration
+([awslabs/palace#1127](https://github.com/awslabs/palace/pull/1127)).
 
 `velocities` is the `NamedTuple` returned by [`SolidModels.design_velocities`](@ref), or
 any collection of fields like [`SolidModels.DesignVelocity`](@ref) keyed by parameter name.

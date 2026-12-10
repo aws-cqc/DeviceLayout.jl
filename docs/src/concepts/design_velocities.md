@@ -1,5 +1,11 @@
 # [Design Velocities and Mesh Morphing](@id concept-design-velocities)
 
+!!! warning "Experimental API"
+    
+    This API may change in minor versions. Palace's support for it, the velocity tables it
+    reads and the gradients it writes, is in
+    [awslabs/palace#1127](https://github.com/awslabs/palace/pull/1127), not yet merged.
+
 Simulation-driven design adjusts a component's parameters until the simulated device meets
 its targets, for example a qubit's frequency or a coupler's capacitance. Each change to the
 parameters normally means rendering, meshing and simulating again. Two tools in
@@ -74,15 +80,14 @@ The construction has three steps:
     in angle, so their vertices are the same points while their number is unchanged, and
     other curves, such as B-splines, adaptively, so they may only move rigidly.
     [`SolidModels.has_adaptive_curves`](@ref) says which entities sample their curves by
-    shape. Entity types from other packages are taken to, unless they declare a sampling
-    that does not depend on the design, such as a fixed number of steps per segment.
-    Between vertices the field is linear. With the OpenCASCADE kernel, the solid model's
-    curves are exact, and the velocities of arcs differ from those of their discretization
-    by about the discretization tolerance (`atol`, 1 nm by default) over the radius of
-    curvature, since an arc's velocity turns as its points do. A curve that a parameter
-    bends needs more vertices than its shape does: one edge is within `atol` of a straight
-    curve, but not of its velocity. With a fixed number of steps, the error falls as its
-    square.
+    shape. Entity types it does not know, such as those of other packages, are taken to,
+    unless they declare a sampling that does not depend on the design, such as a fixed
+    number of steps per segment. Between vertices the field is linear. The velocity of an
+    arc's discretization differs from that of the exact arc, which OpenCASCADE renders, by
+    a fraction of about `atol / r`: the discretization tolerance (1 nm by default) over the
+    radius. A curve that a parameter bends may need more vertices than its shape: a straight
+    part is one edge, whose velocity is linear even where the curve's is not. With a fixed
+    number of steps, that error falls as the square of their number.
  2. **In-plane fields.** The rendered geometry lies on planes: those of its sheets and of
     both ends of its extrusions. On each plane where geometry moves, the edges present on
     the plane in a rectangular window around the moving geometry, those of its sheets and
@@ -115,12 +120,11 @@ Rather than return a field that is not the derivative of the rendered geometry,
   - a moving edge crosses the window boundary;
   - a parameter changes the z or thickness of an entity (only in-plane velocities are
     supported);
-  - other rendered geometry lies strictly inside a moving extrusion, for example because a
-    simulation area centered on the layout's bounding box moves with its extent: center it
-    on a fixed point instead;
   - nothing bounds the profile in z, in which case `zlimits` must be given.
 
-A parameter that moves nothing gives a warning and a zero velocity.
+A parameter that moves nothing gives a warning and a zero velocity. A simulation area
+centered on the layout's bounding box moves with its extent: center it on a fixed point to
+keep the domain fixed.
 
 Geometry created by postrendering operations, such as the decks of air bridges, is not part
 of the 2D layout, so design velocities do not account for it. Keep such geometry away from
@@ -172,8 +176,8 @@ as the transpose of evaluating the velocities at the nodes:
 
 ```julia
 # X: the 3 × N positions of the nodes, and G: the 3 × N gradient of a quantity there (or
-# 3 × N × K for K quantities), as the solver writes them
-dJ = SolidModels.design_gradient(dv, X, G) # (gap = ..., width = ...)
+# 3 × N × K for K quantities), in the mesh's length unit, as the solver writes them
+dJ = SolidModels.design_gradient(dv, X, G; unit=μm) # (gap = ..., width = ...)
 ```
 
 Each node is located once on the triangulation of each plane, and the adjoint of the
