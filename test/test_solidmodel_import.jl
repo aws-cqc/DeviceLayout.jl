@@ -584,6 +584,137 @@ end
     end
 end
 
+@testitem "SolidModel CAD import upside down" setup = [CommonTestSetup, QuietGmshSetup] begin
+    import DeviceLayout: ScaledIsometry, Point
+    using DeviceLayout.SolidModels
+    import DeviceLayout.SolidModels: import_solid!, dimtags, gmsh, hasgroup
+
+    # Source: a 10 × 20 × 5 μm box at the origin and a free cylinder (r = 2, h = 3) beside
+    # it, with groups on the solids, on two faces of the box, and on the cylinder's side. The
+    # same geometry goes to a BREP (no groups) and a .xao (groups).
+    src = SolidModel("flip_author"; overwrite=true)
+    gmsh.model.set_current("flip_author")
+    box = gmsh.model.occ.addBox(0, 0, 0, 10, 20, 5)
+    post = gmsh.model.occ.addCylinder(30, 10, 0, 0, 0, 3, 2)
+    gmsh.model.occ.synchronize()
+    face_at(x, y, z) = only(
+        (2, t) for (_, t) in gmsh.model.getEntities(2) if
+        all(isapprox.(gmsh.model.occ.getCenterOfMass(2, t), (x, y, z); atol=1e-9))
+    )
+    src["box"] = [(3, box)]
+    src["post"] = [(3, post)]
+    src["box_top"] = [face_at(5, 10, 5)]
+    src["box_front"] = [face_at(5, 0, 2.5)]
+    src["post_side"] = [
+        (2, t) for
+        (_, t) in gmsh.model.getEntities(2) if gmsh.model.getType(2, t) == "Cylinder"
+    ]
+    xao = joinpath(tdir, "flip_part.xao")
+    brep = joinpath(tdir, "flip_part.brep")
+    DeviceLayout.save(xao, src)
+    gmsh.write(brep)
+    gmsh.model.remove()
+
+    vol(dts) = sum(gmsh.model.occ.getMass(d, t) for (d, t) in dts)
+    com(dts) = gmsh.model.occ.getCenterOfMass(dts[1]...)
+    function surface_types(sm)
+        gmsh.model.set_current(SolidModels.name(sm))
+        return Set(gmsh.model.getType(2, t) for (_, t) in gmsh.model.getEntities(2))
+    end
+    # Where a point (x, y, z) of the file lands when flipped and then placed by `tr` and `z`.
+    flipped(tr, z, (x, y, zp)) = (ustrip.(μm, tr(Point(x * μm, -y * μm)))..., z - zp)
+    exact_post = π * 2^2 * 3
+    place = ScaledIsometry(Point(100μm, 50μm), 30°, false, 1.0)
+
+    @testset "a flipped cylinder keeps analytic surfaces and its exact volume" begin
+        for (nm, file) in (("flip_brep", brep), ("flip_xao", xao))
+            sm = SolidModel(nm; overwrite=true)
+            placed = import_solid!(sm, file; transform=place, z=40μm, flip=true)
+            # A half-turn is a rotation: no surface becomes a BSpline, unlike a mirror image.
+            @test surface_types(sm) == Set(["Plane", "Cylinder"])
+            vols = sort([gmsh.model.occ.getMass(dt...) for dt in placed])
+            @test vols[1] ≈ exact_post rtol = 1e-12
+            @test vols[2] ≈ 1000.0 rtol = 1e-12
+            # The box lands upside down below z = 40, its centroid where the map sends it.
+            b = only(dt for dt in placed if gmsh.model.occ.getMass(dt...) ≈ 1000)
+            @test all(isapprox.(com([b]), flipped(place, 40, (5, 10, 2.5)); atol=1e-6))
+            bb = gmsh.model.getBoundingBox(b...)
+            @test bb[3] ≈ 35.0 atol = 1e-6
+            @test bb[6] ≈ 40.0 atol = 1e-6
+        end
+    end
+
+    @testset ".xao groups survive the flip on the right entities" begin
+        sm = SolidModel("flip_groups"; overwrite=true)
+        gmsh.model.set_current("flip_groups")
+        c = gmsh.model.occ.addBox(500, 500, 500, 1, 1, 1)
+        gmsh.model.occ.synchronize()
+        sm["existing"] = [(3, c)]
+        import_solid!(sm, xao; transform=place, z=40μm, flip=true, groupname="part")
+        @test length(dimtags(sm["existing", 3])) == 1
+        @test length(dimtags(sm["part", 3])) == 2
+        b, p = dimtags(sm["box", 3]), dimtags(sm["post", 3])
+        @test vol(b) ≈ 1000.0 rtol = 1e-12
+        @test vol(p) ≈ exact_post rtol = 1e-12
+        box_faces = Set(gmsh.model.getBoundary(b, false, false, false))
+        post_faces = Set(gmsh.model.getBoundary(p, false, false, false))
+        # The former top is now the bottom face of the box, at z = 40 - 5.
+        top = dimtags(sm["box_top", 2])
+        @test length(top) == 1 && top[1] in box_faces
+        @test all(isapprox.(com(top), flipped(place, 40, (5, 10, 5)); atol=1e-6))
+        front = dimtags(sm["box_front", 2])
+        @test length(front) == 1 && front[1] in box_faces
+        @test all(isapprox.(com(front), flipped(place, 40, (5, 0, 2.5)); atol=1e-6))
+        side = dimtags(sm["post_side", 2])
+        @test length(side) == 1 && side[1] in post_faces
+        @test gmsh.model.getType(side[1]...) == "Cylinder"
+    end
+
+    @testset "per-copy flips match single imports" begin
+        trs = [place, ScaledIsometry(Point(-60μm, 0μm), 90°, true, 1.0), place]
+        flips = [false, true, true]
+        sm = SolidModel("flip_copies"; overwrite=true)
+        placed = import_solid!(
+            sm,
+            xao,
+            trs;
+            z=[0μm, 10μm, 20μm],
+            flip=flips,
+            groupname=nothing,
+            group_map=[n -> "c$(i)_$n" for i = 1:3]
+        )
+        for i = 1:3
+            ref = SolidModel("flip_copies_ref$i"; overwrite=true)
+            import_solid!(
+                ref,
+                xao;
+                transform=trs[i],
+                z=10μm * (i - 1),
+                flip=flips[i],
+                group_map=n -> "c$(i)_$n"
+            )
+            for (g, d) in (("box", 3), ("post", 3), ("box_top", 2), ("box_front", 2))
+                gmsh.model.set_current("flip_copies_ref$i")
+                expected = com(dimtags(ref["c$(i)_$g", d]))
+                gmsh.model.set_current("flip_copies")
+                @test all(isapprox.(com(dimtags(sm["c$(i)_$g", d])), expected; atol=1e-6))
+            end
+        end
+        # The unflipped copy's top is above its z, the flipped copies' tops below theirs.
+        gmsh.model.set_current("flip_copies")
+        box_top_z(i) = com(dimtags(sm["c$(i)_box_top", 2]))[3]
+        @test box_top_z(1) ≈ 5.0 atol = 1e-6
+        @test box_top_z(2) ≈ 5.0 atol = 1e-6
+        @test box_top_z(3) ≈ 15.0 atol = 1e-6
+    end
+
+    @testset "argument checks" begin
+        sm = SolidModel("flip_err"; overwrite=true)
+        @test_throws ArgumentError import_solid!(sm, brep, [place, place]; flip=[true])
+        @test_throws ArgumentError import_solid!(sm, brep; flip=1)
+    end
+end
+
 @testitem "SolidModel CAD import conformal fusion" setup = [CommonTestSetup, QuietGmshSetup] begin
     using DeviceLayout.SolidModels
     import DeviceLayout.SolidModels: import_solid!, dimtags, gmsh, _fragment_and_map!

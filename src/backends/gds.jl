@@ -719,6 +719,7 @@ function save(
         name_map = IdDict{Cell, String}()
         local_counter = Dict{String, Int}()
         names = Dict{String, Cell}() # Only used to identify duplicates if not renaming them
+        lowercase_names = Dict{String, String}() # lowercase => first name seen with it
         for c in ordered
             if options.rename_duplicates
                 new_name = uniquename(
@@ -732,13 +733,20 @@ function save(
                     name_map[c] = new_name
                     @info "Renamed duplicate cell '$(c.name)' to '$(new_name)' during GDS save."
                 end
-            elseif (haskey(names, c.name) && names[c.name] != c) ||
-                   (!haskey(names, c.name) && lowercase(c.name) in lowercase.(keys(names)))
-                match = first(filter(s -> lowercase(s) == lowercase(c.name), keys(names)))
-                @warn("""Duplicate cell name '$(c.name)' will lead to undefined behavior. \
-                  Use `GDSWriterOptions(rename_duplicates=true)` to auto-rename.
-                  Original: $(names[match])
-                  With duplicate name: $c""")
+            else
+                # Cell names are compared case-insensitively, as GDS readers do
+                key = lowercase(c.name)
+                match = get(lowercase_names, key, nothing)
+                if isnothing(match)
+                    lowercase_names[key] = c.name
+                elseif get(names, c.name, names[match]) != c
+                    @warn(
+                        """Duplicate cell name '$(c.name)' will lead to undefined behavior. \
+                    Use `GDSWriterOptions(rename_duplicates=true)` to auto-rename.
+                    Original: $(get(names, c.name, names[match]))
+                    With duplicate name: $c"""
+                    )
+                end
             end
             names[c.name] = c
         end
