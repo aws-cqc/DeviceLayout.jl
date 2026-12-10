@@ -44,6 +44,15 @@ The format of this changelog is based on
     Some rare Clipper2 edge-case bugs (see 1.24.0) are fixed or much rarer, and again
     most clipping operations are faster.
 
+  - Component construction and `parameters` resolve parameter names at compile time instead
+    of looking each one up dynamically, and a `@variant` component creates its base variant
+    once instead of on every call to `hooks`, `_geometry!`, or the rotation checks. Planning
+    and rendering schematics with many-parameter components or variants is several times
+    faster. Because the base variant is no longer recreated, fewer `uniquename` counters are
+    consumed, so automatically numbered coordinate system and cell names can differ from
+    earlier versions; geometry is unchanged.
+  - Saving a GDS file checks for duplicate cell names in linear rather than quadratic time.
+
 ### Fixed
 
   - A curve-preserving Boolean of two regions that share a curve, such as a region and the
