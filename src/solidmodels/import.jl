@@ -89,6 +89,12 @@ re-registered with fresh gmsh tags, so look them up by name afterwards rather th
 authored in mm needs `scale=1000`. `format` is ignored, and the file's own groups cover all
 dimensions.
 
+Every physical group listed in `sm` must still exist in gmsh with all its entities, or
+`import_solid!` throws an error naming the groups. Gmsh takes an entity moved or removed
+outside the `SolidModel`, for example by a raw `gmsh.model.occ.translate` or `rotate`, out
+of its groups; re-register such groups with `sm[name] = dimtags`, or remove them with
+`remove_group!(sm, name, dim; remove_entities=false)`, before importing.
+
 Once imported, make it conformal with existing geometry, e.g. with
 `fragment_near!(sm, groupname)` (see [`fragment_near!`](@ref)) or
 `fragment_geom!(sm, groupname, "pad_metal", 3, 3)`.
@@ -156,6 +162,10 @@ function import_solid!(
     group_maps = _per_copy(group_map, n, :group_map)
 
     gmsh.model.set_current(name(sm))
+    # Before anything is read: an import re-registers the model's groups and, for a `.xao`,
+    # names the file's groups from gmsh's registry, so a stale group would be lost or
+    # mislabeled without a trace.
+    _check_groups_current(sm)
     is_xao = lowercase(splitext(filename)[2]) == ".xao"
     if is_xao
         proto, file_groups, own_groups = _merge_xao!(sm, filename)
@@ -345,6 +355,50 @@ function _restore_groups!(sm::SolidModel, groups)
     end
 end
 
+"""
+    _check_groups_current(sm::SolidModel)
+
+Throw an error if a physical group listed in `sm` no longer exists in gmsh or lost entities
+since `sm` last recorded its members. Gmsh takes an entity moved or removed outside the
+`SolidModel` API out of its groups, and an import would then drop or mislabel the groups.
+"""
+function _check_groups_current(sm::SolidModel)
+    # Gmsh updates the groups only at a synchronize. A plain one: `_synchronize!` would
+    # overwrite the records with the damaged groups.
+    kernel(sm).synchronize()
+    gone, partial = String[], String[]
+    current = _group_members(sm)
+    for d = 0:3
+        isempty(dimgroupdict(sm, d)) && continue
+        existing = Set(last.(gmsh.model.getPhysicalGroups(d)))
+        for (nm, pg) in dimgroupdict(sm, d)
+            label = "$(repr(nm)) (dim $d)"
+            recorded = get(sm.members, (d, pg.grouptag), nothing)
+            if !(pg.grouptag in existing)
+                # An empty record means an operation consumed the group's entities.
+                isnothing(recorded) || !isempty(recorded) || continue
+                push!(gone, label)
+            else
+                isnothing(recorded) ||
+                    recorded ⊆ get(current, (d, pg.grouptag), Int32[]) ||
+                    push!(partial, label)
+            end
+        end
+    end
+    isempty(gone) && isempty(partial) && return nothing
+    # `Dict` order is arbitrary; sorted lists read and test reproducibly
+    problems = String[]
+    isempty(gone) || push!(problems, "$(join(sort!(gone), ", ")) no longer exist in gmsh")
+    isempty(partial) || push!(problems, "$(join(sort!(partial), ", ")) lost entities")
+    return error(
+        "import_solid!: physical groups of SolidModel $(repr(name(sm))): " *
+        "$(join(problems, "; ")), probably because their entities were " *
+        "moved or removed by a raw `gmsh.model.occ` call. Re-register them with " *
+        "`sm[name] = dimtags`, or drop them with `remove_group!(sm, name, dim; " *
+        "remove_entities=false)`, before importing."
+    )
+end
+
 # Expand a keyword of the multi-placement `import_solid!` to one value per copy.
 function _per_copy(x::AbstractVector, n, kw)
     length(x) == n || throw(
@@ -470,6 +524,11 @@ function _merge_xao!(sm::SolidModel, filename)
     own_groups =
         [(Int32(d), nm, entitytags(pg)) for d = 0:3 for (nm, pg) in dimgroupdict(sm, d)]
     _strip_physical_groups!()
+    # Gmsh keeps the name of a group an operation emptied under its old tag, where it would
+    # name a file group that arrives with that tag. Every listed group is re-registered.
+    for (_, nm, _) in own_groups
+        gmsh.model.removePhysicalName(nm)
+    end
     before = Set(gmsh.model.getEntities())
     gmsh.merge(filename)
     new_dimtags = [dt for dt in gmsh.model.getEntities() if !(dt in before)]

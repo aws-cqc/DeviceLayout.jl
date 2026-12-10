@@ -1448,6 +1448,241 @@ end
     end
 end
 
+@testitem "import_solid! rejects a model with stale groups" setup =
+    [CommonTestSetup, QuietGmshSetup] begin
+    using DeviceLayout.SolidModels
+    import DeviceLayout.SolidModels:
+        import_solid!, dimtags, dimgroupdict, gmsh, hasgroup, remove_group!, translate!
+    occ = gmsh.model.occ
+
+    # A file whose first group gets the lowest 2D tag gmsh hands out, (2, 1): the same tag as
+    # the destination's first group below.
+    gmsh.model.add("stale_author")
+    s1 = occ.addRectangle(0, 0, 50, 0.5, 0.5)
+    s2 = occ.addRectangle(2, 0, 50, 0.5, 0.5)
+    occ.synchronize()
+    gmsh.model.addPhysicalGroup(2, [s1], -1, "b1")
+    gmsh.model.addPhysicalGroup(2, [s2], -1, "b2")
+    xao = joinpath(tdir, "stale_squares.xao")
+    gmsh.write(xao)
+    brep = joinpath(tdir, "stale_squares.brep")
+    gmsh.write(brep)
+    gmsh.model.remove()
+
+    # Two unit boxes with groups "top" (the top face of the first, tag (2, 1)), "vac" (the
+    # first box) and "sol" (the second).
+    topface(b, z) = [
+        (2, abs(f[2])) for f in gmsh.model.getBoundary([(3, b)], false, false, false) if
+        occ.getCenterOfMass(2, abs(f[2]))[3] ≈ z
+    ]
+    function boxes(nm)
+        sm = SolidModel(nm; overwrite=true)
+        b1 = occ.addBox(0, 0, 0, 1, 1, 1)
+        b2 = occ.addBox(2, 0, 0, 1, 1, 1)
+        occ.synchronize()
+        sm["top"] = topface(b1, 1)
+        sm["vac"] = [(3, b1)]
+        sm["sol"] = [(3, b2)]
+        return sm, b1, b2
+    end
+    com(pg) = occ.getCenterOfMass(only(dimtags(pg))...)
+    groups(sm) = Set((nm, d) for d = 0:3 for nm in keys(dimgroupdict(sm, d)))
+    caught(f) =
+        try
+            f()
+            nothing
+        catch e
+            e
+        end
+
+    @testset "a raw OCC transform makes the import throw" begin
+        sm, b1, b2 = boxes("stale_xao")
+        # gmsh deletes the groups of the moved boxes at the next synchronize. The import used
+        # to drop "vac" and "sol" and register the file's "b1" square as "top".
+        occ.translate([(3, b1), (3, b2)], 0, 0, 10)
+        err = caught(() -> import_solid!(sm, xao; groupname=nothing))
+        @test err isa ErrorException
+        msg = sprint(showerror, err)
+        @test occursin("\"sol\" (dim 3), \"top\" (dim 2), \"vac\" (dim 3)", msg)
+        @test occursin("gmsh.model.occ", msg)
+        @test occursin("sm[name] = dimtags", msg)
+        # Nothing was read and the dictionary is untouched.
+        @test groups(sm) == Set([("top", 2), ("vac", 3), ("sol", 3)])
+        @test length(gmsh.model.getEntities(3)) == 2
+
+        # Re-registering the moved entities clears the error, and every group is right.
+        sm["vac"] = [(3, b1)]
+        sm["sol"] = [(3, b2)]
+        sm["top"] = topface(b1, 11)
+        import_solid!(sm, xao; groupname=nothing)
+        @test com(sm["top", 2])[3] ≈ 11
+        @test com(sm["vac", 3])[3] ≈ 10.5
+        @test com(sm["b1", 2])[1] ≈ 0.25 && com(sm["b1", 2])[3] ≈ 50
+        @test com(sm["b2", 2])[1] ≈ 2.25
+    end
+
+    @testset "BREP imports are checked too" begin
+        sm, b1, b2 = boxes("stale_brep")
+        occ.translate([(3, b2)], 0, 0, 10)
+        err = caught(() -> import_solid!(sm, brep; groupname="sq"))
+        @test err isa ErrorException
+        @test occursin("\"sol\" (dim 3)", sprint(showerror, err))
+        # Dropping the stale group also clears the error.
+        remove_group!(sm, "sol", 3; remove_entities=false)
+        import_solid!(sm, brep; groupname="sq")
+        @test !hasgroup(sm, "sol", 3)
+        @test length(dimtags(sm["sq", 2])) == 2
+    end
+
+    @testset "translate!(copy=false) and remove_group! leave no stale groups" begin
+        sm, b1, b2 = boxes("stale_inplace")
+        # Groups that hold the moved box together with another, and faces of both.
+        sm["both"] = [(3, b1), (3, b2)]
+        sm["tops"] = [topface(b1, 1); topface(b2, 1)]
+        @test translate!(sm, "vac", 0μm, 0μm, 10μm, 3; copy=false) == [(3, b1)]
+        @test groups(sm) ==
+              Set([("top", 2), ("vac", 3), ("sol", 3), ("both", 3), ("tops", 2)])
+        @test com(sm["vac", 3])[3] ≈ 10.5
+        @test com(sm["top", 2])[3] ≈ 11         # followed its face to a new tag
+        @test Set(dimtags(sm["both", 3])) == Set([(3, b1), (3, b2)])
+        @test sort([occ.getCenterOfMass(dt...)[3] for dt in dimtags(sm["tops", 2])]) ≈ [1, 11]
+        @test only(dimtags(sm["top", 2])) in [
+            (2, abs(t)) for (_, t) in gmsh.model.getBoundary([(3, b1)], false, false, false)
+        ]
+        import_solid!(sm, xao; groupname=nothing)
+
+        # Removing the box removes its faces: "top" is emptied and its record goes with it,
+        # while "tops" and "both" keep their members on the other box.
+        remove_group!(sm, "vac", 3)
+        @test groups(sm) ==
+              Set([("sol", 3), ("both", 3), ("tops", 2), ("b1", 2), ("b2", 2)])
+        @test dimtags(sm["both", 3]) == [(3, b2)]
+        @test length(dimtags(sm["tops", 2])) == 1
+        import_solid!(sm, brep; groupname="sq")
+        @test length(dimtags(sm["sq", 2])) == 2
+    end
+
+    @testset "every raw OCC operation named in the error is caught" begin
+        ops = [
+            dt -> occ.rotate(dt, 0, 0, 0, 1, 0, 0, π),
+            dt -> occ.mirror(dt, 0, 1, 0, 0),
+            dt -> occ.dilate(dt, 0, 0, 0, 2, 2, 2),
+            dt -> occ.affineTransform(dt, [1.0, 0, 0, 5, 0, 1, 0, 0, 0, 0, 1, 0]),
+            dt -> occ.remove(dt, true)
+        ]
+        for (i, op) in enumerate(ops)
+            sm, b1, b2 = boxes("stale_op_$i")
+            op([(3, b2)])
+            err = caught(() -> import_solid!(sm, xao; groupname=nothing))
+            @test err isa ErrorException
+            @test occursin("\"sol\" (dim 3)", sprint(showerror, err))
+        end
+    end
+
+    @testset "groups kept through the API pass the check" begin
+        sm, b1, b2 = boxes("stale_api")
+        # Booleans and copying translations keep every listed group in gmsh.
+        sm["cut"] = SolidModels.difference_geom!(sm, "vac", "sol", 3, 3)
+        sm["moved"] = translate!(sm, "sol", 0μm, 0μm, 10μm, 3; copy=true)
+        import_solid!(sm, xao; groupname=nothing)
+        import_solid!(sm, brep; groupname="sq")
+        @test com(sm["b1", 2])[1] ≈ 0.25
+        @test com(sm["moved", 3])[3] ≈ 10.5
+        @test com(sm["top", 2])[3] ≈ 1
+        @test length(dimtags(sm["sq", 2])) == 2
+    end
+
+    @testset "a group that loses some of its entities is caught" begin
+        # A raw move of an ungrouped box takes its face out of a group that also holds a
+        # face of another box, so the group survives with one member. With or without a raw
+        # synchronize after the move, the import compares with the record from before it.
+        for raw_sync in (true, false)
+            sm = SolidModel("stale_partial"; overwrite=true)
+            a = occ.addBox(0, 0, 0, 1, 1, 1)
+            b = occ.addBox(3, 0, 0, 1, 1, 1)
+            occ.synchronize()
+            sm["b"] = [(3, b)]
+            sm["two_faces"] = [topface(a, 1); topface(b, 1)]
+            occ.translate([(3, a)], 0, 0, 5)
+            raw_sync && occ.synchronize()
+            err = caught(() -> import_solid!(sm, xao; groupname=nothing))
+            @test err isa ErrorException
+            msg = sprint(showerror, err)
+            @test occursin("\"two_faces\" (dim 2) lost entities", msg)
+            @test !occursin("\"b\"", msg)
+            @test length(dimtags(sm["two_faces", 2])) == 1
+            sm["two_faces"] = [topface(a, 6); topface(b, 1)]
+            import_solid!(sm, xao; groupname=nothing)
+            @test length(dimtags(sm["two_faces", 2])) == 2
+        end
+    end
+
+    @testset "entities removed through the API are not lost entities" begin
+        sm, b1, b2 = boxes("stale_consumed")
+        sm["both"] = [(3, b1), (3, b2)]
+        sm["faces"] = [topface(b1, 1); topface(b2, 1)]
+        # The cut consumes `b1`, which "both" also held, and `remove_group!` removes `b2`
+        # with its faces, one of which "faces" held.
+        SolidModels.difference_geom!(sm, "vac", "sol", 3, 3; remove_object=true)
+        remove_group!(sm, "sol", 3)
+        import_solid!(sm, xao; groupname=nothing)
+        @test hasgroup(sm, "b1", 2)
+    end
+
+    @testset "groups a boolean consumes don't block an import" begin
+        # The cut consumes the tool group and a third group holding the same entities. They
+        # stay listed, empty, and the import doesn't call them stale.
+        sm = SolidModel("stale_consumed_tool"; overwrite=true)
+        big = occ.addRectangle(0, 0, 0, 10, 10)
+        small = occ.addRectangle(2, 2, 0, 2, 2)
+        occ.synchronize()
+        sm["a"] = [(2, big)]
+        sm["b"] = [(2, small)]
+        sm["also_b"] = [(2, small)]
+        SolidModels.difference_geom!(sm, "a", "b", 2, 2; remove_tool=true)
+        @test isempty(dimtags(sm["b", 2])) && isempty(dimtags(sm["also_b", 2]))
+        import_solid!(sm, xao; groupname=nothing)
+        @test hasgroup(sm, "a", 2) && hasgroup(sm, "b1", 2)
+
+        # The same in `render!`, with the import as a post-fragment operation.
+        cs = CoordinateSystem("consumed", nm)
+        place!(cs, Rectangle(100μm, 100μm), SemanticMeta(:a))
+        place!(cs, Rectangle(20μm, 20μm) + Point(10μm, 10μm), SemanticMeta(:b))
+        sm = SolidModel("stale_consumed_render"; overwrite=true)
+        render!(
+            sm,
+            cs;
+            postrender_ops=[(
+                "c",
+                SolidModels.difference_geom!,
+                ("a", "b", 2, 2),
+                :remove_tool => true
+            )],
+            post_fragment_ops=[("part", import_solid!, (xao,), :groupname => nothing)]
+        )
+        @test hasgroup(sm, "c", 2) && hasgroup(sm, "b1", 2)
+    end
+
+    @testset "a consumed group's name doesn't pass to a file group with its tag" begin
+        # "b" holds the 2D tag (2, 1), as the file's "b1" does, and the cut consumes it.
+        sm = SolidModel("stale_consumed_name"; overwrite=true)
+        small = occ.addRectangle(2, 2, 0, 2, 2)
+        big = occ.addRectangle(0, 0, 0, 10, 10)
+        occ.synchronize()
+        sm["b"] = [(2, small)]
+        sm["a"] = [(2, big)]
+        @test sm["b", 2].grouptag == 1
+        SolidModels.difference_geom!(sm, "a", "b", 2, 2; remove_tool=true)
+        import_solid!(sm, xao; groupname=nothing)
+        @test length(dimtags(sm["b1", 2])) == 1
+        @test com(sm["b1", 2])[3] ≈ 50
+        @test !hasgroup(sm, "b", 2) || isempty(dimtags(sm["b", 2]))
+        @test Set(
+            gmsh.model.getPhysicalName(d, t) for (d, t) in gmsh.model.getPhysicalGroups()
+        ) == Set(["a", "b1", "b2"])
+    end
+end
+
 @testitem "SolidModelComponent on an ignored layer is skipped" setup =
     [CommonTestSetup, QuietGmshSetup] begin
     using .SchematicDrivenLayout
