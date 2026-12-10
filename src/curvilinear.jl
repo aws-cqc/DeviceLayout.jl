@@ -58,13 +58,16 @@ export recover_curves, difference2d_curved, intersect2d_curved, union2d_curved, 
 """
     struct CurvilinearPolygon{T} <: GeometryEntity{T}
         p::Vector{Point{T}}
-        curves::Vector{<:Paths.Segment}
+        curves::Vector{Paths.Segment{T}}
         curve_start_idx::Vector{Int}
     end
 
 A curvilinear polygon defined by a list of coordinates and curves between them. Straight
 sections are implicit, whereas any curve is specified by the start index. A `Polygon` can be
 represented using a `CurvilinearPolygon` with an empty `curves` and `curve_start_idx`.
+
+The constructor copies the vectors it's given, converting the points to `Point{T}` and the
+curves to `Paths.Segment{T}`, so the caller's vectors are never modified.
 
 The key distinction between `CurvilinearPolygon` and `Polygon` comes in their interaction
 with boolean operations. A `Polygon` can be differenced using `Clipper` (see
@@ -77,11 +80,17 @@ operation between `CurvilinearPolygon`.
 """
 struct CurvilinearPolygon{T} <: GeometryEntity{T}
     p::Vector{Point{T}}
-    curves::Vector{<:Paths.Segment} # Only need to store non-line-segment curves
+    curves::Vector{Paths.Segment{T}} # Only need to store non-line-segment curves
     curve_start_idx::Vector{Int} # And the indices at which they start
     # Backward-parameterized curves (negative start idx) are normalized in the constructor:
     # the segment is reversed and the index flipped positive.
     function CurvilinearPolygon{T}(p, c, csi) where {T} # Make sure you don't have zero-length curves
+        # The normalization below edits all three vectors in place; copying first keeps
+        # the caller's vectors untouched (and `Vector{S}(x)` always copies, even if `x`
+        # is already a `Vector{S}`).
+        p = Vector{Point{T}}(p)
+        c = Vector{Paths.Segment{T}}(c)
+        csi = Vector{Int}(csi)
         # Normalize backward-parameterized curves: reverse segment, flip index positive.
         for i in eachindex(csi)
             if csi[i] < 0
@@ -129,7 +138,7 @@ CurvilinearPolygon(points::Vector{Point{T}}, curves, curve_start_idx) where {T} 
     CurvilinearPolygon{T}(points, curves, curve_start_idx)
 function CurvilinearPolygon(points::Vector{Point{T}}) where {T}
     # Straight segments are implicit
-    return CurvilinearPolygon{T}(points, Paths.Segment[], Int[])
+    return CurvilinearPolygon{T}(points, Paths.Segment{T}[], Int[])
 end
 CurvilinearPolygon(p::Polygon{T}) where {T} = CurvilinearPolygon(points(p))
 
@@ -353,10 +362,8 @@ function transform(e::CurvilinearPolygon, f::Transformation)
     csi_rev = (i, N) -> mod1(i + 1, N) - N - 1
     return CurvilinearPolygon(
         f.(xrefl(f) ? reverse(e.p) : e.p),
-        isempty(e.curves) ? deepcopy(e.curves) :
         transform.(xrefl(f) ? reverse(e.curves) : e.curves, Ref(f)),
-        xrefl(f) ? reverse(csi_rev.(e.curve_start_idx, length(e.p))) :
-        copy(e.curve_start_idx)
+        xrefl(f) ? reverse(csi_rev.(e.curve_start_idx, length(e.p))) : e.curve_start_idx
     )
 end
 
@@ -364,13 +371,8 @@ convert(::Type{GeometryEntity{T}}, e::CurvilinearPolygon) where {T} =
     convert(CurvilinearPolygon{T}, e)
 convert(::Type{GeometryEntity{T}}, e::CurvilinearPolygon{T}) where {T} = e
 convert(::Type{CurvilinearPolygon{T}}, e::CurvilinearPolygon{T}) where {T} = e
-function convert(::Type{CurvilinearPolygon{T}}, e::CurvilinearPolygon{S}) where {T, S}
-    return CurvilinearPolygon{T}(
-        convert(Vector{Point{T}}, e.p),
-        convert(Vector{Paths.Segment{T}}, e.curves),
-        copy(e.curve_start_idx)
-    )
-end
+convert(::Type{CurvilinearPolygon{T}}, e::CurvilinearPolygon{S}) where {T, S} =
+    CurvilinearPolygon{T}(e.p, e.curves, e.curve_start_idx)
 
 ### Utility methods -- accessing members or derived information
 points(e::CurvilinearPolygon) = e.p
