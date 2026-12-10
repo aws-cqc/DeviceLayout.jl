@@ -507,6 +507,53 @@ end
     ) < 60
 end
 
+@testitem "CurvilinearPolygon curve storage (#262)" setup = [CommonTestSetup] begin
+    # Curves are stored as a concrete Vector{Paths.Segment{T}}, so a polygon may mix
+    # segment types (as curve recovery produces) and field access is type-stable.
+    bs = Paths.BSpline(
+        [Point(0.0μm, 0.0μm), Point(3.0μm, 2.0μm), Point(6.0μm, 0.0μm)],
+        Point(1.0μm, 1.0μm),
+        Point(1.0μm, -1.0μm)
+    )
+    arc = Paths.Turn(120°, 3.0μm; p0=Paths.p1(bs), α0=Paths.α1(bs) + 30°)
+    pts = [Point(0.0μm, 0.0μm), Paths.p1(bs), Paths.p1(arc)]
+    cp = CurvilinearPolygon(pts, [bs, arc], [1, 2])
+    @test cp.curves isa Vector{Paths.Segment{typeof(1.0μm)}}
+    @test cp.curves[1] === bs && cp.curves[2] === arc
+    @inferred (x -> x.curves)(cp)
+
+    # Homogeneous and untyped input vectors are converted, including to the polygon's
+    # coordinate type
+    @test CurvilinearPolygon(pts, Paths.Segment[bs], [1]).curves isa
+          Vector{Paths.Segment{typeof(1.0μm)}}
+    cpnm = CurvilinearPolygon{typeof(1.0nm)}(pts, [bs, arc], [1, 2])
+    @test cpnm.curves isa Vector{Paths.Segment{typeof(1.0nm)}}
+    @test cpnm.curves[2] isa Paths.Turn{typeof(1.0nm)}
+    @test points(to_polygons(cpnm)) ≈ points(to_polygons(cp))
+    # Curves whose coordinates can't convert to T are rejected rather than stored
+    @test_throws Unitful.DimensionError CurvilinearPolygon{Float64}(
+        [Point(0.0, 0.0), Point(1.0, 0.0), Point(1.0, 1.0)],
+        [Paths.Turn(90°, 1.0μm)],
+        [1]
+    )
+
+    # The constructor normalizes copies, leaving the caller's vectors untouched, even
+    # when they already have the stored types
+    dup_pts = [Point(0.0μm, 0.0μm), Point(0.0μm, 0.0μm), Point(1.0μm, 0.0μm)]
+    turn = Paths.Turn(180°, 0.5μm; α0=90°, p0=dup_pts[3])
+    curves = Paths.Segment{typeof(1.0μm)}[reverse(turn)]
+    csi = [-3]
+    dup_cp = CurvilinearPolygon(dup_pts, curves, csi)
+    @test dup_cp.curve_start_idx == [2] && length(dup_cp.p) == 2
+    @test length(dup_pts) == 3
+    @test curves[1] == reverse(turn)
+    @test csi == [-3]
+    @test dup_cp.p !== dup_pts && dup_cp.curves !== curves
+    poly = Polygon(dup_pts)
+    @test length(CurvilinearPolygon(poly).p) == 2
+    @test length(points(poly)) == 3
+end
+
 @testitem "CurvilinearRegion holes (#241)" setup = [CommonTestSetup] begin
     total_area(x) = sum(abs(Polygons.area(p)) for p in to_polygons(x); init=0.0μm^2)
 

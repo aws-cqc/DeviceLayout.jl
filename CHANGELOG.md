@@ -23,6 +23,9 @@ The format of this changelog is based on
       + **A path that overlaps or touches itself isn't supported**, such as one that crosses itself, one whose rows touch, or a CPW on a B-spline that bends tighter than its extent. Its regions can cross or touch themselves, where the pieces used to overlap or touch.
       + `Rounded` on a path node rounds each region of its lowering without a union first.
       + Nodes in other styles than `Trace` and `CPW` of constant or tapered width, turns no wider than their style, nodes with a step in width so large that a side's pieces don't meet, and nodes that close a ring, such as full turns, are unioned. They take longer to render, and so does their `bounds`, and curves that the union cuts, where a turn's laps coincide, become polylines within 1 nm of the curve, whatever the `atol`.
+  - `CurvilinearPolygon{T}` now stores `curves` as a `Vector{Paths.Segment{T}}` rather than any `Vector{<:Paths.Segment}`, so curve coordinates always match the polygon's coordinate type (#262)
+    - The constructor converts the curves to `Paths.Segment{T}`, throwing if a curve's coordinates can't be converted to `T`
+    - The constructor no longer modifies the point, curve, and start-index vectors passed to it, including the points of a `Polygon` it converts; it normalizes copies instead
 
 ### Changed
 
