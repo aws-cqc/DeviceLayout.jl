@@ -253,7 +253,7 @@ function fragment_near!(
     # dimension counts: a free-standing sheet is a valid fragment partner. The fragment
     # selects its own entities; this only decides whether there is work to do.
     others = setdiff(
-        filter(dt -> _in_region(region, bounds3d([dt])), gmsh.model.getEntities()),
+        filter(dt -> _in_region(region, bounds3d([dt])), kernel(sm).get_entities()),
         _boundary_closure(obj)
     )
     # Object entities whose boxes touch may need fragmenting with each other even when

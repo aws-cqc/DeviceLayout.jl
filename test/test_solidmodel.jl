@@ -2895,6 +2895,24 @@ end
         @test isempty(orphan_faces(sm))
     end
 
+    @testset "dim=2: a port at a corner of the shared face" begin
+        # The global pass merges the coincident corner points of the two boxes, and gmsh
+        # keeps listing the merged points' tags. The port's region holds one of them.
+        sm = conformal_stack("tf_port_corner")
+        gmsh.model.set_current("tf_port_corner")
+        @test !isempty(setdiff(gmsh.model.getEntities(0), gmsh.model.occ.getEntities(0)))
+        port = gmsh.model.occ.addRectangle(0, 0, 0, 4, 4)
+        gmsh.model.occ.synchronize()
+        sm["port"] = [(Int32(2), Int32(port))]
+        fragment_near!(sm, "port"; dim=2)
+        port_faces = Set(t for (_, t) in dimtags(sm["port", 2]))
+        @test port_faces ⊆ intersect(faceset(sm, "diel"), faceset(sm, "vac"))
+        @test area(sm, "port") ≈ 16
+        @test area(sm, "interface") ≈ 100
+        @test nentities(sm, 3) == 2
+        @test isempty(orphan_faces(sm))
+    end
+
     @testset "dim=1: a curve is imprinted into a face" begin
         sm = conformal_stack("tf_curve")
         gmsh.model.set_current("tf_curve")
