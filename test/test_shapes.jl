@@ -549,6 +549,9 @@ end
     @test curves[1] == reverse(turn)
     @test csi == [-3]
     @test dup_cp.p !== dup_pts && dup_cp.curves !== curves
+    poly = Polygon(dup_pts)
+    @test length(CurvilinearPolygon(poly).p) == 2
+    @test length(points(poly)) == 3
 end
 
 @testitem "CurvilinearRegion holes (#241)" setup = [CommonTestSetup] begin

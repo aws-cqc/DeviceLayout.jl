@@ -66,8 +66,8 @@ A curvilinear polygon defined by a list of coordinates and curves between them. 
 sections are implicit, whereas any curve is specified by the start index. A `Polygon` can be
 represented using a `CurvilinearPolygon` with an empty `curves` and `curve_start_idx`.
 
-The constructor copies its arguments, converting the points to `Point{T}` and the curves to
-`Paths.Segment{T}`, so the caller's vectors are never modified.
+The constructor copies the vectors it's given, converting the points to `Point{T}` and the
+curves to `Paths.Segment{T}`, so the caller's vectors are never modified.
 
 The key distinction between `CurvilinearPolygon` and `Polygon` comes in their interaction
 with boolean operations. A `Polygon` can be differenced using `Clipper` (see
@@ -362,10 +362,8 @@ function transform(e::CurvilinearPolygon, f::Transformation)
     csi_rev = (i, N) -> mod1(i + 1, N) - N - 1
     return CurvilinearPolygon(
         f.(xrefl(f) ? reverse(e.p) : e.p),
-        isempty(e.curves) ? deepcopy(e.curves) :
         transform.(xrefl(f) ? reverse(e.curves) : e.curves, Ref(f)),
-        xrefl(f) ? reverse(csi_rev.(e.curve_start_idx, length(e.p))) :
-        copy(e.curve_start_idx)
+        xrefl(f) ? reverse(csi_rev.(e.curve_start_idx, length(e.p))) : e.curve_start_idx
     )
 end
 
@@ -373,13 +371,8 @@ convert(::Type{GeometryEntity{T}}, e::CurvilinearPolygon) where {T} =
     convert(CurvilinearPolygon{T}, e)
 convert(::Type{GeometryEntity{T}}, e::CurvilinearPolygon{T}) where {T} = e
 convert(::Type{CurvilinearPolygon{T}}, e::CurvilinearPolygon{T}) where {T} = e
-function convert(::Type{CurvilinearPolygon{T}}, e::CurvilinearPolygon{S}) where {T, S}
-    return CurvilinearPolygon{T}(
-        convert(Vector{Point{T}}, e.p),
-        convert(Vector{Paths.Segment{T}}, e.curves),
-        copy(e.curve_start_idx)
-    )
-end
+convert(::Type{CurvilinearPolygon{T}}, e::CurvilinearPolygon{S}) where {T, S} =
+    CurvilinearPolygon{T}(e.p, e.curves, e.curve_start_idx)
 
 ### Utility methods -- accessing members or derived information
 points(e::CurvilinearPolygon) = e.p
