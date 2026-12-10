@@ -48,6 +48,11 @@ The format of this changelog is based on
     through Clipper.jl 0.8, instead of 2.0.1. The DemoQPU17 example renders identically.
     Some rare Clipper2 edge-case bugs (see 1.24.0) are fixed or much rarer, and again
     most clipping operations are faster.
+  - `fragment_near!` no longer submits the whole boundary of every volume it fragments, so
+    its cost no longer grows with the features on a large enclosing volume far from the
+    parts ([#392](https://github.com/aws-cqc/DeviceLayout.jl/issues/392)). A part that
+    touches a face carrying those features costs as much as before. Physical groups on the
+    volume's boundary outside the region follow the new tags that the fragment gives them.
 
   - Component construction and `parameters` resolve parameter names at compile time instead
     of looking each one up dynamically, and a `@variant` component creates its base variant

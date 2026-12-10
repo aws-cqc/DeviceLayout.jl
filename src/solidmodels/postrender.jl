@@ -175,12 +175,13 @@ with the geometry near them. Requires an `OpenCascade` kernel.
 The region is the union of the bounding boxes of the groups' volumes, each padded
 by `delta`. Every entity of every dimension whose bounding box intersects the region
 (volumes, but also free-standing surfaces and curves such as ports) is submitted to the
-same three-pass fragmentation used by `render!`, together with the full boundary of each
-selected volume. A volume can only overlap entities whose bounding boxes intersect its own,
-so this selects everything the fragmentation can change. Entities outside the region are
-assumed to be conformal already and are not fragmented; those on the boundary of a
-fragmented volume can still be retagged, and as in the global pass, dim-0/1 groups on
-modified boundaries can be dropped.
+same three-pass fragmentation used by `render!`. A volume can only overlap entities whose
+bounding boxes intersect its own, so this selects everything the fragmentation can change.
+Entities outside the region are assumed to be conformal already and are not fragmented.
+
+Fragmenting a volume can retag entities on its boundary outside the region; physical groups
+that hold them follow the new tags. As in the global pass, dim-0/1 groups on modified
+boundaries inside the region can be dropped.
 
 To fragment around several new parts, list all of their groups in one call. Using one box
 per volume keeps the region close to each part instead of spanning the space between them.

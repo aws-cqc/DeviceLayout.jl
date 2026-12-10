@@ -2673,11 +2673,97 @@ end
 
         st = slab_and_top("tf_slab_targeted")
         fragment_near!(st, "top")
-        # Fails if the slab's faces outside the region are not submitted with the slab.
+        # The slab is rebuilt, and gmsh rebinds its faces and edges outside the region under
+        # new tags. Fails if the groups do not follow them.
         @test Set(dimtags(st["slab_faces", 2])) == Set((2, t) for t in faceset(st, "slab"))
-        # Fails if the operands are not in the order the global pass uses.
         @test length(dimtags(st["slab_edges", 1])) == n_edges_global
         @test shared(st, "slab", "top") == 1
+    end
+
+    @testset "a large enclosing volume's far boundary is not submitted (#392)" begin
+        # A container around a slab carrying `n` pads, fragmented globally once. Its boundary
+        # holds the faces of every pad, but a part far from all of them should be fragmented
+        # with the container alone, at a cost that does not grow with `n`.
+        function container(nm, n)
+            sm = SolidModel(nm; overwrite=true)
+            gmsh.model.set_current(nm)
+            occ = gmsh.model.occ
+            vac = occ.addBox(-100, -100, -100, 1000, 1000, 300)
+            slab = occ.addBox(0, 0, 0, 800, 800, 50)
+            pads = [occ.addBox(60 * i, 0, 50, 20, 20, 5) for i = 0:(n - 1)]
+            occ.synchronize()
+            faces = gmsh.model.getBoundary([(3, vac)], false, false, false)
+            curves = gmsh.model.getBoundary(faces, false, false, false)
+            sm["vacuum"] = [(Int32(3), Int32(vac))]
+            sm["slab"] = [(Int32(3), Int32(slab))]
+            sm["pads"] = [(Int32(3), Int32(p)) for p in pads]
+            sm["outer"] = [(d, abs(t)) for (d, t) in faces]
+            sm["outer_edges"] = unique([(d, abs(t)) for (d, t) in curves])
+            _fragment_three_pass!(sm)
+            sm["vacuum"] = setdiff(
+                dimtags(sm["vacuum", 3]),
+                dimtags(sm["slab", 3]),
+                dimtags(sm["pads", 3])
+            )
+            part = occ.addBox(700, 700, 150, 10, 10, 10)   # floating, far from every pad
+            occ.synchronize()
+            sm["part"] = [(Int32(3), Int32(part))]
+            return sm
+        end
+        boxes(sm, g, d) = Set(
+            round.(gmsh.model.getBoundingBox(dt...); digits=6) for dt in dimtags(sm[g, d])
+        )
+        n_operands = map((2, 12)) do n
+            sm = container("tf_container_$n", n)
+            region = [SolidModels.bounds3d(dimtags(sm["part", 3]); delta=1e-3)]
+            ops = SolidModels._entities_in_region(sm, [2, 3], region)
+            outer, edges = boxes(sm, "outer", 2), boxes(sm, "outer_edges", 1)
+            @test (@test_logs min_level = Logging.Warn fragment_near!(sm, "part")) ==
+                  dimtags(sm["part", 3])
+            # The container's outer faces and edges are rebuilt under new tags; their groups
+            # follow them.
+            @test length(dimtags(sm["outer", 2])) == 6
+            @test boxes(sm, "outer", 2) == outer
+            @test length(dimtags(sm["outer_edges", 1])) == 12
+            @test boxes(sm, "outer_edges", 1) == edges
+            @test length(dimtags(sm["pads", 3])) == n
+            vac = setdiff(dimtags(sm["vacuum", 3]), dimtags(sm["part", 3]))
+            @test length(vac) == 1
+            @test length(intersect(faceset(sm, "part"), boundary_tags(vac))) == 6
+            @test isempty(orphan_faces(sm))
+            return length(ops)
+        end
+        # The part, its faces and the container: the pads' faces are not operands.
+        @test n_operands[1] == n_operands[2] == 8
+    end
+
+    @testset "a retagged bystander without a unique match is dropped with a warning" begin
+        sm = SolidModel("tf_bystander_lost"; overwrite=true)
+        gmsh.model.set_current("tf_bystander_lost")
+        # Two coincident sheets, so two entities have the same bounding box.
+        a = gmsh.model.occ.addRectangle(0, 0, 0, 1, 1)
+        gmsh.model.occ.addRectangle(0, 0, 0, 1, 1)
+        gmsh.model.occ.synchronize()
+        box = Tuple(gmsh.model.getBoundingBox(2, a))
+        gone = (Int32(2), Int32(999))   # a bystander whose tag no longer exists
+        none_before = Set{Tuple{Int32, Int32}}()
+        entmap = [[(Int32(3), Int32(1))]]
+        # Both sheets count as new and match the box, so neither can be chosen.
+        moved =
+            @test_logs (:warn, r"2 new entities share its bounding box") SolidModels._retagged_bystanders(
+                Dict(gone => box),
+                none_before,
+                entmap
+            )
+        @test isempty(moved[gone])
+        # No new entity has the box.
+        moved =
+            @test_logs (:warn, r"0 new entities share its bounding box") SolidModels._retagged_bystanders(
+                Dict(gone => box .+ 100.0),
+                none_before,
+                entmap
+            )
+        @test isempty(moved[gone])
     end
 
     @testset "several parts in one call, one box per volume" begin

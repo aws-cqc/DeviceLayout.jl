@@ -1372,10 +1372,12 @@ end
 function _fragment_three_pass!(sm::SolidModel; region=nothing, reporter=nothing)
     for dims in ([0, 1], [1, 2], [2, 3])
         t_fragment = time_ns()
+        operands = _entities_in_region(sm, dims, region)
         _fragment_and_map!(
             sm,
             dims;
-            included_entities=_entities_in_region(sm, dims, region)
+            included_entities=operands,
+            bystanders=_bystanders(sm, operands, region)
         )
         _step(
             reporter,
@@ -1392,21 +1394,37 @@ _entities_in_region(::SolidModel, dims, ::Nothing) = nothing   # all entities of
 function _entities_in_region(sm::SolidModel, dims, region)
     gmsh.model.set_current(name(sm))
     ents = vcat([gmsh.model.get_entities(dim) for dim in dims]...)
-    selected = filter(dt -> _in_region(region, bounds3d([dt])), ents)
-    # A boolean that rebuilds an entity can retag its sub-entities, including those outside
-    # the region. `_fragment_and_map!` can only follow operands, so the full boundary of
-    # every selected top-dimension entity is submitted too, as the global pass does
-    # implicitly.
-    top = maximum(dims)
-    parents = filter(dt -> dt[1] == top, selected)
-    isempty(parents) && return selected
-    closure = filter(
-        dt -> dt[1] in dims,
-        [(d, abs(t)) for (d, t) in gmsh.model.get_boundary(parents, false, false, false)]
-    )
+    # The rest of a selected volume's boundary is left out: for a large enclosing volume it
+    # holds every feature in the model. `_bystanders` follows the groups on it instead.
     # In the global pass's order (dimension, then tag): tag preservation depends on operand
     # order, and a volume listed before its faces retags its boundary curves.
-    return sort!(unique(vcat(selected, closure)))
+    return sort!(filter(dt -> _in_region(region, bounds3d([dt])), ents))
+end
+
+_bystanders(::SolidModel, ::Nothing, ::Nothing) = nothing   # the global pass has none
+"""
+    _bystanders(sm, operands, region)
+
+Group members on the boundary of `operands` but outside `region`, mapped to their bounding
+boxes. The fragment can't change them, but gmsh gives new tags to the parts of a rebuilt
+operand that no other entity holds, so `_fragment_and_map!` matches them by box afterwards.
+"""
+function _bystanders(sm::SolidModel, operands, region)
+    gmsh.model.set_current(name(sm))
+    # Boxes are taken only for group members, not for the whole closure.
+    members = Set{Tuple{Int32, Int32}}(
+        dt for dim = 0:3 for pg in values(dimgroupdict(sm, dim)) for dt in dimtags(pg)
+    )
+    boxes = Dict{Tuple{Int32, Int32}, NTuple{6, Float64}}()
+    (isempty(members) || isempty(operands)) && return boxes
+    opset = Set{Tuple{Int32, Int32}}(operands)
+    for dt in _boundary_closure(operands)
+        (dt in members && !(dt in opset)) || continue
+        b = Tuple(gmsh.model.getBoundingBox(dt...))
+        # A member that meets the region can be split, so it is left to the fragment map.
+        _in_region(region, b) || (boxes[dt] = b)
+    end
+    return boxes
 end
 
 # OCC pads bounding boxes by about 1e-7 (see `bounds3d`), so the boxes of solids that touch
@@ -1686,16 +1704,24 @@ end
 # All groups will point to the same volume/area/etc, but tags, entity count, etc may change.
 # frag_dims specifies the dimensions to be included in fragmentation, whilst
 # excluded_physical_groups are physical groups not to be included in the fragmentation.
+#
+# `bystanders` (see `_bystanders`) are group members outside the operands to follow by box.
 function _fragment_and_map!(
     sm::SolidModel,
     frag_dims;
     excluded_physical_groups=PhysicalGroup[],
-    included_entities=nothing
+    included_entities=nothing,
+    bystanders=nothing
 )
     gmsh.model.set_current(name(sm))
+    # Bystanders can be of lower dimension than the operands, and synchronizing drops
+    # vanished tags from groups, so the groups of those dimensions are read beforehand too.
+    by_dims =
+        isnothing(bystanders) ? Int[] :
+        setdiff(unique(Int[first(dt) for dt in keys(bystanders)]), frag_dims)
     # Get the tags of entities in existing groups
     groups = [
-        (name, dimtags(pg)) for dim in frag_dims for
+        (name, dimtags(pg)) for dim in vcat(frag_dims, by_dims) for
         (name, pg) in pairs(dimgroupdict(sm, dim))
     ]
     allents =
@@ -1714,6 +1740,11 @@ function _fragment_and_map!(
     boxes_before = Dict(dt => gmsh.model.getBoundingBox(dt...) for dt in allents)
     ents_before = Set{Tuple{Int32, Int32}}(
         vcat([gmsh.model.get_entities(dim) for dim in frag_dims]...)
+    )
+    # Entities of the bystanders' other dimensions, for their "new entity" test.
+    by_before = union(
+        ents_before,
+        Tuple{Int32, Int32}[dt for dim in by_dims for dt in gmsh.model.get_entities(dim)]
     )
 
     # Fragment will preserve tags if possible
@@ -1762,19 +1793,73 @@ function _fragment_and_map!(
         kernel(sm).remove(setdiff(allents, frags))
     end
     isempty(entmap) && return _synchronize!(sm)
-    # Members outside the fragment keep their tags. Groups with members inside are re-added even
-    # when tags were preserved: gmsh drops physical membership on rebuilt entities.
+    # Old tag => new tags of bystanders that the fragment retagged.
+    moved =
+        isnothing(bystanders) ? Dict{Tuple{Int32, Int32}, Vector{Tuple{Int32, Int32}}}() :
+        _retagged_bystanders(bystanders, by_before, entmap)
+    # Members outside the fragment keep their tags unless they are retagged bystanders.
+    # Groups with members inside are re-added even when tags were preserved: gmsh drops
+    # physical membership on rebuilt entities.
     for (name, dim_tags) in groups
         isempty(dim_tags) && continue
         idx = indexin(dim_tags, allents)
-        all(isnothing, idx) && continue
+        all(isnothing, idx) && !any(dt -> haskey(moved, dt), dim_tags) && continue
         newtags = Tuple{Int32, Int32}[]
         for (dt, i) in zip(dim_tags, idx)
-            isnothing(i) ? push!(newtags, dt) : append!(newtags, entmap[i])
+            if !isnothing(i)
+                append!(newtags, entmap[i])
+            else
+                append!(newtags, get(moved, dt, (dt,)))
+            end
         end
         sm[name] = newtags
     end
     return _synchronize!(sm)
+end
+
+"""
+    _retagged_bystanders(bystanders, ents_before, entmap)
+
+Map each bystander whose tag vanished or changed shape to its new tag, found by bounding
+box among new entities that no operand maps to, as `_remap_orphans!` does for operands.
+Without a unique match it maps to no tag and is dropped from its groups, with a warning.
+"""
+function _retagged_bystanders(bystanders, ents_before, entmap)
+    moved = Dict{Tuple{Int32, Int32}, Vector{Tuple{Int32, Int32}}}()
+    isempty(bystanders) && return moved
+    dims = unique(Int[first(dt) for dt in keys(bystanders)])
+    exists = Set{Tuple{Int32, Int32}}(
+        Tuple{Int32, Int32}[dt for dim in dims for dt in gmsh.model.get_entities(dim)]
+    )
+    # The same tolerance as `_remap_orphans!`: absorbs OCC's box padding.
+    same_box(a, b) = all(isapprox(a[i], b[i]; atol=1e-5) for i = 1:6)
+    # A surviving tag is checked by box as well, in case gmsh reused it for other geometry.
+    lost = sort!([
+        dt for (dt, b) in bystanders if
+        !(dt in exists) || !same_box(b, gmsh.model.getBoundingBox(dt...))
+    ])
+    isempty(lost) && return moved
+    mapped = Set{Tuple{Int32, Int32}}(vcat(entmap...))
+    unclaimed = [dt for dt in exists if !(dt in ents_before) && !(dt in mapped)]
+    boxes_after = Dict(dt => gmsh.model.getBoundingBox(dt...) for dt in unclaimed)
+    # Each new entity is claimed at most once, so two bystanders cannot move onto it.
+    claimed = Set{Tuple{Int32, Int32}}()
+    for dt in lost
+        cands = [
+            c for c in unclaimed if
+            c[1] == dt[1] && !(c in claimed) && same_box(bystanders[dt], boxes_after[c])
+        ]
+        if length(cands) == 1
+            moved[dt] = cands
+            push!(claimed, only(cands))
+        else
+            moved[dt] = Tuple{Int32, Int32}[]
+            @warn "fragment: $(dt), outside the fragment region, was retagged and " *
+                  "$(length(cands)) new entities share its bounding box; dropping it " *
+                  "from its groups"
+        end
+    end
+    return moved
 end
 """
     _remap_orphans!(entmap, allents, boxes_before, ents_before, frag_dims)
@@ -1824,7 +1909,8 @@ function _fragment_and_map!(
     ::SolidModel{GmshNative},
     frag_dims;
     excluded_physical_groups=PhysicalGroup[],
-    included_entities=nothing
+    included_entities=nothing,
+    bystanders=nothing
 ) end
 
 # Assumes `gmsh` has been initialized and the current model has been set beforehand, and that
