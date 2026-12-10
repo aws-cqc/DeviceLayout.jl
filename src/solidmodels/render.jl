@@ -1393,7 +1393,10 @@ end
 _entities_in_region(::SolidModel, dims, ::Nothing) = nothing   # all entities of `dims`
 function _entities_in_region(sm::SolidModel, dims, region)
     gmsh.model.set_current(name(sm))
-    ents = vcat([gmsh.model.get_entities(dim) for dim in dims]...)
+    # Asked of the kernel rather than the model: a fragment that merges points can leave
+    # their tags listed in the gmsh model after OCC has dropped them (gmsh 4.15), and such a
+    # tag is not a valid operand.
+    ents = vcat([kernel(sm).get_entities(dim) for dim in dims]...)
     # The rest of a selected volume's boundary is left out: for a large enclosing volume it
     # holds every feature in the model. `_bystanders` follows the groups on it instead.
     # In the global pass's order (dimension, then tag): tag preservation depends on operand

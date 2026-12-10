@@ -2848,6 +2848,108 @@ end
         @test dimtags(sm["chip", 3]) == before
     end
 
+    # Two boxes stacked at z = 0, already conformal, with a group on every dimension that a
+    # later imprint could disturb: both volumes, their shared face, and the edges of that face.
+    function conformal_stack(nm)
+        sm = SolidModel(nm; overwrite=true)
+        gmsh.model.set_current(nm)
+        lower = gmsh.model.occ.addBox(0, 0, -10, 10, 10, 10)
+        upper = gmsh.model.occ.addBox(0, 0, 0, 10, 10, 10)
+        gmsh.model.occ.synchronize()
+        sm["diel"] = [(Int32(3), Int32(lower))]
+        sm["vac"] = [(Int32(3), Int32(upper))]
+        _fragment_three_pass!(sm)
+        iface = only(intersect(faceset(sm, "diel"), faceset(sm, "vac")))
+        sm["interface"] = [(Int32(2), Int32(iface))]
+        edges = gmsh.model.getBoundary([(2, iface)], false, false, false)
+        sm["interface_edges"] = unique([(d, abs(t)) for (d, t) in edges])
+        return sm
+    end
+    area(sm, grp) = sum(gmsh.model.occ.getMass(d, t) for (d, t) in dimtags(sm[grp, 2]))
+    volume(sm, grp) = sum(gmsh.model.occ.getMass(d, t) for (d, t) in dimtags(sm[grp, 3]))
+
+    @testset "dim=2: a port face is imprinted and every group is kept" begin
+        sm = conformal_stack("tf_port")
+        gmsh.model.set_current("tf_port")
+        port = gmsh.model.occ.addRectangle(2, 2, 0, 4, 4)   # on the shared face
+        gmsh.model.occ.synchronize()
+        sm["port"] = [(Int32(2), Int32(port))]
+        n_volumes = nentities(sm, 3)
+        n_edges = length(dimtags(sm["interface_edges", 1]))
+
+        res = @test_logs fragment_near!(sm, "port"; dim=2)  # no "nothing to fragment" warning
+        @test Set(res) == Set(dimtags(sm["port", 2]))
+        # No duplicate volumes beside the fragments (cf. `fragment_geom!` with defaults).
+        @test nentities(sm, 3) == n_volumes
+        @test length(vtags(sm, "diel")) == 1 && length(vtags(sm, "vac")) == 1
+        @test volume(sm, "diel") ≈ 1000 && volume(sm, "vac") ≈ 1000
+        # The port is now a face of both volumes, and the shared face holds the port and the
+        # rest of the old face.
+        port_faces = Set(t for (_, t) in dimtags(sm["port", 2]))
+        @test port_faces ⊆ intersect(faceset(sm, "diel"), faceset(sm, "vac"))
+        @test area(sm, "port") ≈ 16
+        @test length(dimtags(sm["interface", 2])) == 2
+        @test area(sm, "interface") ≈ 100
+        # The interface's outer edges lie outside the port and survive as they were.
+        @test length(dimtags(sm["interface_edges", 1])) == n_edges
+        @test isempty(orphan_faces(sm))
+    end
+
+    @testset "dim=2: a port at a corner of the shared face" begin
+        # The global pass merges the coincident corner points of the two boxes, and gmsh
+        # keeps listing the merged points' tags. The port's region holds one of them.
+        sm = conformal_stack("tf_port_corner")
+        gmsh.model.set_current("tf_port_corner")
+        @test !isempty(setdiff(gmsh.model.getEntities(0), gmsh.model.occ.getEntities(0)))
+        port = gmsh.model.occ.addRectangle(0, 0, 0, 4, 4)
+        gmsh.model.occ.synchronize()
+        sm["port"] = [(Int32(2), Int32(port))]
+        fragment_near!(sm, "port"; dim=2)
+        port_faces = Set(t for (_, t) in dimtags(sm["port", 2]))
+        @test port_faces ⊆ intersect(faceset(sm, "diel"), faceset(sm, "vac"))
+        @test area(sm, "port") ≈ 16
+        @test area(sm, "interface") ≈ 100
+        @test nentities(sm, 3) == 2
+        @test isempty(orphan_faces(sm))
+    end
+
+    @testset "dim=1: a curve is imprinted into a face" begin
+        sm = conformal_stack("tf_curve")
+        gmsh.model.set_current("tf_curve")
+        a = gmsh.model.occ.addPoint(0, 5, 10)
+        b = gmsh.model.occ.addPoint(10, 5, 10)
+        line = gmsh.model.occ.addLine(a, b)     # across the top face of `vac`
+        gmsh.model.occ.synchronize()
+        sm["cut"] = [(Int32(1), Int32(line))]
+        top_faces() =
+            filter(faceset(sm, "vac")) do t
+                bb = gmsh.model.getBoundingBox(2, t)
+                return bb[3] ≈ 10 && bb[6] ≈ 10
+            end
+        @test length(top_faces()) == 1
+        fragment_near!(sm, "cut"; dim=1)
+        @test length(top_faces()) == 2          # the top face is split along the curve
+        curves(ts) = Set(
+            abs(t) for
+            (_, t) in gmsh.model.getBoundary([(2, f) for f in ts], false, false, false)
+        )
+        @test Set(t for (_, t) in dimtags(sm["cut", 1])) ⊆ curves(top_faces())
+        @test volume(sm, "vac") ≈ 1000
+        @test isempty(orphan_faces(sm))
+    end
+
+    @testset "dim: validation" begin
+        sm = conformal_stack("tf_dim_valid")
+        gmsh.model.set_current("tf_dim_valid")
+        port = gmsh.model.occ.addRectangle(2, 2, 0, 4, 4)
+        gmsh.model.occ.synchronize()
+        sm["port"] = [(Int32(2), Int32(port))]
+        @test_throws ArgumentError fragment_near!(sm, "port")           # no dim-3 "port"
+        @test_throws ArgumentError fragment_near!(sm, "vac"; dim=2)     # no dim-2 "vac"
+        @test_throws ArgumentError fragment_near!(sm, "port"; dim=0)
+        @test_throws ArgumentError fragment_near!(sm, "port"; dim=4)
+    end
+
     @testset "objects touching only each other are fragmented" begin
         sm = SolidModel("tf_pair"; overwrite=true)
         gmsh.model.set_current("tf_pair")
