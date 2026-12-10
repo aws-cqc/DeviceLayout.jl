@@ -300,6 +300,12 @@ Return a `NamedTuple` mapping each name in `parameters` to its
 [`SolidModels.DesignVelocity`](@ref), the derivative of the rendered solid model's geometry
 with respect to that parameter at `p0`.
 
+!!! warning "Experimental API"
+
+    Design velocities, and the functions that evaluate, write and contract them, are
+    experimental and may change in minor versions. Palace's support for them is in
+    [awslabs/palace#1127](https://github.com/awslabs/palace/pull/1127), under review.
+
 `f(p::NamedTuple)` builds the 2D geometry (an `AbstractCoordinateSystem`) that would be
 rendered to a `SolidModel` for parameters `p`. It is called at `p0` and at `p0` with each
 parameter changed by `± steps[k]`, so it must be deterministic. A parameter's step defaults

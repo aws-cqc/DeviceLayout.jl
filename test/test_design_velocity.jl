@@ -12,7 +12,8 @@
         return cs
     end
     const PAD_P0 = (x0=20.0μm, w=240.0μm)
-    # Run `f`, and then restore the Gmsh options `names`, which it may change, even if it fails.
+    # Run `f`, and then restore the Gmsh options `names`, which it may change, even if it
+    # fails.
     function with_gmsh_options(f, names...)
         saved = [name => SM.get_gmsh_number(name) for name in names]
         try
@@ -141,8 +142,8 @@ end
     @test SM.design_gradient(dv.w, X .* μm, G[:, :, 1]) ≈ sum(terms) atol =
         1e-12 * sum(abs, terms)
     # Positions and a gradient in the mesh's length unit.
-    @test SM.design_gradient(dv.w, X ./ 1000, 1000 .* G[:, :, 1]; unit=mm) ≈ sum(terms) atol =
-        1e-12 * sum(abs, terms)
+    dmm = SM.design_gradient(dv.w, X ./ 1000, 1000 .* G[:, :, 1]; unit=mm)
+    @test dmm ≈ sum(terms) atol = 1e-12 * sum(abs, terms)
     @test_throws ArgumentError SM.design_gradient(dv, X[1:2, :], G)
     @test_throws ArgumentError SM.design_gradient(dv, X, G[:, 1:10, :])
     # A displacement is one solve on each plane, of the sum of the fields' given values.
@@ -273,9 +274,12 @@ end
     ellipse = Ellipse(Point(0.0μm, 0.0μm), (10.0μm, 5.0μm), 0.0°)
     @test SM.has_adaptive_curves([ellipse])
     @test !SM.has_adaptive_curves([ellipse]; Δθ=1°)
-    # Polygons are not.
+    # Entities without curves are not.
     @test !SM.has_adaptive_curves(Rectangle(10μm, 10μm))
     @test !SM.has_adaptive_curves(difference2d(Rectangle(10μm, 10μm), Rectangle(5μm, 5μm)))
+    @test !SM.has_adaptive_curves(
+        DeviceLayout.Polygons.LineSegment(Point(0μm, 0μm), Point(1μm, 0μm))
+    )
 end
 
 @testitem "Design velocities of extrusions that touch other geometry" setup =
@@ -739,8 +743,8 @@ end
             @test SM.write_velocities(path, src, dv) == path
             header, T = read_table(path)
             @test header == ["x", "y", "z", "x0.x", "x0.y", "x0.z", "w.x", "w.y", "w.z"]
-            # Each row is a node of the file, exactly, with its velocities; the nodes it does
-            # not list do not move.
+            # Each row is a node of the file, exactly, with its velocities; the nodes it
+            # does not list do not move.
             X = SM._with_mesh(m -> m.nodes, src, version)
             V = (dv.x0(X), dv.w(X))
             index = Dict(Tuple(X[:, j]) => j for j in axes(X, 2))
