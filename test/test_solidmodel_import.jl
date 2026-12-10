@@ -584,6 +584,196 @@ end
     end
 end
 
+@testitem "SolidModel CAD import placed in a scratch model" setup =
+    [CommonTestSetup, QuietGmshSetup] begin
+    import DeviceLayout: ScaledIsometry, Point
+    using DeviceLayout.SolidModels
+    import DeviceLayout.SolidModels: import_solid!, dimtags, dimgroupdict, gmsh, hasgroup
+    const SM = DeviceLayout.SolidModels
+
+    # A placed `.xao` part is read and placed in a scratch model and merged into the
+    # destination already in place. Compare that with placing it in the destination itself,
+    # which is what `import_solid!` does for a part that does not move: the same steps,
+    # called directly.
+    function place_directly!(
+        sm,
+        file,
+        trs;
+        z=0μm,
+        scale=1.0,
+        groupname="imported",
+        group_map
+    )
+        n = length(trs)
+        group_maps = SM._per_copy(group_map, n, :group_map)
+        gmsh.model.set_current(SM.name(sm))
+        proto, file_groups, own_groups = SM._merge_xao!(sm, file)
+        filter!(g -> !isempty(g[2]), file_groups)
+        placed, placement_groups = SM._place_copies!(
+            sm,
+            file,
+            proto,
+            file_groups,
+            trs,
+            SM._per_copy(z, n, :z),
+            scale;
+            needs_map=!isempty(file_groups) && any(!isnothing, group_maps[1:(n - 1)])
+        )
+        SM._restore_groups!(sm, own_groups)
+        return SM._register_placed!(
+            sm,
+            placed,
+            placement_groups,
+            SM._per_copy(groupname, n, :groupname),
+            group_maps
+        )
+    end
+    # A destination that already holds a group, whose tag collides with the file's.
+    function destination(nm)
+        sm = SolidModel(nm; overwrite=true)
+        gmsh.model.set_current(nm)
+        c = gmsh.model.occ.addBox(500, 500, 500, 1, 1, 1)
+        gmsh.model.occ.synchronize()
+        sm["existing"] = [(3, c)]
+        return sm
+    end
+    r(x) = round.(x; digits=6)
+    entity_sig(dt) = (
+        dt[1],
+        r(first(SM._entity_signature(dt))),
+        r(last(SM._entity_signature(dt))),
+        gmsh.model.getType(dt...)
+    )
+    # Everything but entity tags: each group's tag and entities, how many entities of each
+    # dimension the model holds, and which faces bound each group's solids.
+    function model_sig(sm)
+        gmsh.model.set_current(SM.name(sm))
+        groups = Dict(
+            (nm, d) => (
+                pg.grouptag,
+                sort(entity_sig.(dimtags(pg))),
+                d == 3 ?
+                sort(
+                    entity_sig.(gmsh.model.getBoundary(dimtags(pg), false, false, false))
+                ) : nothing
+            ) for d = 0:3 for (nm, pg) in dimgroupdict(sm, d)
+        )
+        counts = [length(gmsh.model.getEntities(d)) for d = 0:3]
+        return groups, counts
+    end
+    placed_sig(sm, placed) =
+        (gmsh.model.set_current(SM.name(sm)); [sort(entity_sig.(p)) for p in placed])
+
+    # Two boxes sharing a face, a cylinder, and groups of every dimension.
+    src = SolidModel("scratch_author"; overwrite=true)
+    gmsh.model.set_current("scratch_author")
+    a = gmsh.model.occ.addBox(0, 0, 0, 10, 10, 10)
+    b = gmsh.model.occ.addBox(10, 0, 0, 10, 10, 10)
+    gmsh.model.occ.fragment([(3, a)], [(3, b)])
+    post = gmsh.model.occ.addCylinder(40, 5, 0, 0, 0, 4, 2)
+    gmsh.model.occ.synchronize()
+    src["left"] = [(3, a)]
+    src["right"] = [(3, b)]
+    src["post"] = [(3, post)]
+    src["top"] =
+        [(2, t) for (_, t) in gmsh.model.getEntitiesInBoundingBox(-1, -1, 9, 21, 11, 11, 2)]
+    src["edge"] = [
+        (1, abs(t)) for
+        (_, t) in gmsh.model.getBoundary(dimtags(src["top", 2]), false, false, false)
+    ][1:2]
+    src["corner"] = [(0, 1)]
+    xao = joinpath(tdir, "scratch_part.xao")
+    DeviceLayout.save(xao, src)
+    gmsh.model.remove()
+
+    trs = [
+        ScaledIsometry(Point(100μm, 0μm), 30°, false, 1.0),
+        ScaledIsometry(Point(0μm, 100μm), 90°, true, 1.0),
+        ScaledIsometry(Point(-100μm, -50μm), 0°, false, 2.0)
+    ]
+    maps = [n -> "p$(i)_$n" for i in eachindex(trs)]
+
+    @testset "copies with per-copy groups" begin
+        models_before = gmsh.model.list()
+        sd = destination("scratch_direct")
+        pd = place_directly!(sd, xao, trs; z=[0μm, 5μm, 10μm], group_map=maps)
+        ss = destination("scratch_placed")
+        ps = import_solid!(ss, xao, trs; z=[0μm, 5μm, 10μm], group_map=maps)
+        # The scratch model is gone and the destination is current.
+        @test gmsh.model.getCurrent() == "scratch_placed"
+        @test sort(gmsh.model.list()) ==
+              sort([models_before; "scratch_direct"; "scratch_placed"])
+        @test model_sig(ss) == model_sig(sd)
+        @test placed_sig(ss, ps) == placed_sig(sd, pd)
+    end
+
+    @testset "one placement, scaled, shared group names" begin
+        tr = ScaledIsometry(Point(7μm, -3μm), 45°, false, 1.0)
+        sd = destination("scratch_direct_1")
+        pd = place_directly!(sd, xao, [tr]; z=3μm, scale=1.5, group_map=identity)
+        ss = destination("scratch_placed_1")
+        ps = import_solid!(ss, xao, [tr]; z=3μm, scale=1.5)
+        @test model_sig(ss) == model_sig(sd)
+        @test placed_sig(ss, ps) == placed_sig(sd, pd)
+        # Copies sharing names, groups only from the last copy's map.
+        sd = destination("scratch_direct_2")
+        pd = place_directly!(sd, xao, trs; group_map=[nothing, nothing, identity])
+        ss = destination("scratch_placed_2")
+        ps = import_solid!(ss, xao, trs; group_map=[nothing, nothing, identity])
+        @test model_sig(ss) == model_sig(sd)
+        @test placed_sig(ss, ps) == placed_sig(sd, pd)
+    end
+
+    @testset "a sheet attached to solids, read once per copy" begin
+        src = SolidModel("scratch_port_author"; overwrite=true)
+        gmsh.model.set_current("scratch_port_author")
+        pa = gmsh.model.occ.addBox(0, 0, 0, 10, 10, 1)
+        pb = gmsh.model.occ.addBox(12, 0, 0, 10, 10, 1)
+        gap = gmsh.model.occ.addRectangle(10, 0, 0, 2, 10)
+        gmsh.model.occ.fragment([(3, pa), (3, pb)], [(2, gap)])
+        gmsh.model.occ.synchronize()
+        src["pads"] = gmsh.model.getEntities(3)
+        src["port"] = gmsh.model.getEntitiesInBoundingBox(9, -1, -1, 13, 11, 1e-3, 2)
+        portfile = joinpath(tdir, "scratch_port.xao")
+        DeviceLayout.save(portfile, src)
+        gmsh.model.remove()
+
+        sd = destination("scratch_port_direct")
+        pd =
+            place_directly!(sd, portfile, trs; groupname=["q1", "q2", "q3"], group_map=maps)
+        ss = destination("scratch_port_placed")
+        ps = import_solid!(ss, portfile, trs; groupname=["q1", "q2", "q3"], group_map=maps)
+        @test model_sig(ss) == model_sig(sd)
+        @test placed_sig(ss, ps) == placed_sig(sd, pd)
+    end
+
+    @testset "a failed placement leaves the destination as it was" begin
+        ss = destination("scratch_error")
+        before = model_sig(ss)
+        models_before = gmsh.model.list()
+        # A unitless z fails while placing a copy in the scratch model.
+        @test_throws Exception import_solid!(ss, xao, trs; z=Any[0μm, 1.0, 0μm])
+        @test model_sig(ss) == before
+        @test sort(gmsh.model.list()) == sort(models_before)
+    end
+
+    @testset "a model already named like the scratch model is left alone" begin
+        ss = destination("scratch_taken")
+        # The scratch model would be "scratch_taken_import"; a model with that name exists.
+        gmsh.model.add("scratch_taken_import")
+        gmsh.model.occ.addBox(0, 0, 0, 1, 1, 1)
+        gmsh.model.occ.synchronize()
+        models_before = gmsh.model.list()
+        ps = import_solid!(ss, xao, trs[1:1]; z=5μm)
+        @test gmsh.model.getCurrent() == "scratch_taken"
+        @test sort(gmsh.model.list()) == sort(models_before)
+        @test length(only(ps)) == 3
+        gmsh.model.set_current("scratch_taken_import")
+        @test length(gmsh.model.getEntities(3)) == 1
+        gmsh.model.remove()
+    end
+end
+
 @testitem "SolidModel CAD import conformal fusion" setup = [CommonTestSetup, QuietGmshSetup] begin
     using DeviceLayout.SolidModels
     import DeviceLayout.SolidModels: import_solid!, dimtags, gmsh, _fragment_and_map!
