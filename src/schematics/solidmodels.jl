@@ -461,6 +461,121 @@ function _map_meta_fn(target::SolidModelTarget)
 end
 
 """
+    SolidModels.design_velocities(f, p0::NamedTuple, target::SolidModelTarget; kwargs...)
+    SolidModels.design_velocities(f, p0::NamedTuple, target::Function; kwargs...)
+
+Return the design velocities of the solid model that `render!(sm, f(p), target)` renders,
+with respect to the parameters in `p0`. `f(p::NamedTuple)` returns a planned and checked
+`Schematic`.
+
+The metadata mapping, z coordinates, extrusions and rendering options are those of
+`target`, as in [`render!(::SolidModel, ::Schematic, ::Target)`](@ref), so that the
+velocities are those of the rendered geometry. For parameters of the technology, such as a
+layer's thickness or a chip's, `target(p)` may instead return the target for parameters
+`p`: its z coordinates and extrusions then move with them, and the velocities have a
+vertical part. Keyword arguments are as in [`SolidModels.design_velocities`](@ref).
+"""
+SolidModels.design_velocities(f, p0::NamedTuple, target::SolidModelTarget; kwargs...) =
+    _target_design_velocities(f, p0, _ -> target; kwargs...)
+SolidModels.design_velocities(f, p0::NamedTuple, target::Function; kwargs...) =
+    _target_design_velocities(f, p0, target; kwargs...)
+
+function _target_design_velocities(f, p0, target_at; kwargs...)
+    target0 = target_at(p0)
+    target0 isa SolidModelTarget || throw(
+        ArgumentError(
+            "the target function must return a SolidModelTarget, got $(typeof(target0))"
+        )
+    )
+    map_meta = _map_meta_fn(target0)
+    sch0 = f(p0)
+    sch0 isa Schematic || throw(
+        ArgumentError("the layout function must return a Schematic, got $(typeof(sch0))")
+    )
+    # Postrendering raises geometry from some layers, as the platforms of air bridges.
+    heights = _raised_heights(target0.postrenderer)
+    # The layout, target and extrusions of the parameters of the layout being prepared: each
+    # is asked for one layout at a time, by every entity of it.
+    last = Ref{Any}(p0 => (sch0, target0, layer_extrusions_dz(target0, sch0)))
+    function at(p)
+        first(last[]) == p && return last[].second
+        sch, target = (p == p0 ? sch0 : f(p)), target_at(p)
+        (target === target0 || _raised_heights(target.postrenderer) == heights) || error(
+            "The heights to which the target's postrendering raises geometry, such as air bridges, change with the parameters; design velocities need them fixed"
+        )
+        last[] = p => (sch, target, layer_extrusions_dz(target, sch))
+        return last[].second
+    end
+    function thickness(m, p)
+        name = map_meta(m)
+        isnothing(name) && return 0.0μm
+        t, dim = get(at(p)[3], string(name), (0.0μm, 2))
+        # Wave port layers are extruded line segments, not sheets.
+        return dim == 2 ? t : 0.0μm
+    end
+    zmap(m, p) = layer_z(at(p)[2], m)
+    layout(p) = at(p)[1].coordinate_system
+    function raised(m)
+        name = map_meta(m)
+        return isnothing(name) ? 0.0μm : get(heights, string(name), 0.0μm)
+    end
+    return SolidModels.design_velocities(
+        layout,
+        p0;
+        map_meta=map_meta,
+        zmap=zmap,
+        thickness=thickness,
+        raised=raised,
+        _without_schematic_options(target0.rendering_options)...,
+        kwargs...
+    )
+end
+
+# The height to which the postrendering operations `ops` raise geometry made from each
+# rendered layer, by translating it in z or extruding it. Each group holds, for each layer
+# that its geometry is made from, the lowest and highest offsets in z of that geometry from
+# the layer's plane: an operation's output takes those of its inputs, shifted by a
+# translation or spread by an extrusion, so that a platform translated and then extruded is
+# raised to its top. Groups that no operation makes are the rendered layers, at offset 0.
+# The height of a layer is the offset farthest from its plane.
+function _raised_heights(ops)
+    z0 = 0.0 * SolidModels.STP_UNIT
+    offsets = Dict{String, Dict{String, NTuple{2, Any}}}()
+    of(name) = get(offsets, name, Dict(name => (z0, z0)))
+    heights = Dict{String, Any}()
+    for op in ops
+        out, f, args = op[1], op[2], op[3]
+        names = String[]
+        for a in args
+            a isa AbstractString && push!(names, a)
+            a isa AbstractVector && append!(names, (x for x in a if x isa AbstractString))
+        end
+        made = Dict{String, NTuple{2, Any}}()
+        for a in names, (l, (lo, hi)) in of(a)
+            if f === SolidModels.translate!
+                lo, hi = lo + args[4], hi + args[4]
+            elseif f === SolidModels.extrude_z!
+                lo, hi = min(lo, lo + args[2]), max(hi, hi + args[2])
+            end
+            old = get(made, l, (lo, hi))
+            made[l] = (min(first(old), lo), max(last(old), hi))
+        end
+        # An operation may add to a group that it does not take as input.
+        merged =
+            out in names ? Dict{String, NTuple{2, Any}}() : copy(get(offsets, out, made))
+        for (l, (lo, hi)) in made
+            old = get(merged, l, (lo, hi))
+            merged[l] = (min(first(old), lo), max(last(old), hi))
+        end
+        offsets[out] = merged
+        for (l, (lo, hi)) in made, w in (lo, hi)
+            abs(w) > abs(get(heights, l, z0)) && (heights[l] = w)
+        end
+    end
+    return heights
+end
+
+"""
     render!(sm::SolidModel, sch::Schematic, target::Target; strict=:error, kwargs...)
 
 Render `sch` to `sm`, using rendering settings from `target`.
