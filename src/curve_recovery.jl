@@ -127,7 +127,7 @@ function substitute_curves(clipped::ClippedPolygon{T}, runs; report=nothing) whe
             used[ri] = true
             !isnothing(report) && push!(report, (:recovered, pr.curve, ci))
         end
-        isempty(matched) && return CurvilinearPolygon{T}(pts, Paths.Segment[], Int[])
+        isempty(matched) && return CurvilinearPolygon{T}(pts, Paths.Segment{T}[], Int[])
 
         # A curve replaces its discretized run: keep only the run's two endpoints, drop the
         # m-2 interior vertices, and point curve_start_idx at the (reduced-list) start vertex.
@@ -143,7 +143,7 @@ function substitute_curves(clipped::ClippedPolygon{T}, runs; report=nothing) whe
         # Single ordered pass: build reduced point list and record curve starts at their
         # index in the reduced list. (Starts/ends are never dropped, so they survive.)
         reduced = Point{T}[]
-        curves = Paths.Segment[]
+        curves = Paths.Segment{T}[]
         csis = Int[]
         for i = 1:n
             drop[i] && continue

@@ -17,6 +17,9 @@ The format of this changelog is based on
     - Short routes no longer get the hairpins and detours the fixed speed produced, and long routes no longer bend tightly at their ends
     - Under the default, a `bspline!` whose first or last span has zero length throws; remove the repeated point
     - `BSplineRouting()` now works with unitless coordinates
+  - `CurvilinearPolygon{T}` now stores `curves` as a `Vector{Paths.Segment{T}}` rather than any `Vector{<:Paths.Segment}`, so curve coordinates always match the polygon's coordinate type (#262)
+    - The constructor converts the curves to `Paths.Segment{T}`, throwing if a curve's coordinates can't be converted to `T`
+    - The constructor no longer modifies the point, curve, and start-index vectors passed to it; it normalizes copies instead
 
 ### Changed
 
