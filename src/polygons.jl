@@ -1923,7 +1923,17 @@ to_polygons(p::Polygon, s::StyleDict; kwargs...) =
 function to_polygons(p::ClippedPolygon, s::StyleDict; kwargs...)
     p = deepcopy(p) # deepcopy so as not to modify
     function stylenode!(n::Clipper.PolyNode)
-        styled = points.(to_polygons(Polygon(n.contour), s[n]))
+        polys = to_polygons(Polygon(n.contour), s[n])
+        # A contour's style gives it one polygon, or none, as `NoRender` does
+        polys isa Polygon ||
+            isempty(polys) ||
+            throw(
+                ArgumentError(
+                    "a style in a `StyleDict` on a `ClippedPolygon` must return one " *
+                    "`Polygon` for each contour, but returned a $(typeof(polys))"
+                )
+            )
+        styled = points.(polys)
         # A style can reverse a lone polygon, as `offset` does to a hole. Keep the contour's
         # winding, so that a hole stays a hole.
         if !isempty(styled) &&

@@ -45,12 +45,12 @@ to_primitives(sm::SolidModel, ent::StyledEntity{T, U, S}; kwargs...) where {T, U
     _styled_primitives(sm, ent; kwargs...)
 _styled_primitives(sm::SolidModel, ent::StyledEntity; kwargs...) =
     _apply_style(sm, ent; kwargs...)
-# A path node can lower to regions with holes, such as the ring of a full turn, which
-# `to_polygons` gives as keyhole polygons. Neither kernel takes a keyhole, so the result is
-# split into regions, whose holes are loops.
+# A path node can lower to regions with holes, such as the ring of a full turn, and a
+# clipped polygon can have holes. `to_polygons` gives these as keyhole polygons. Neither
+# kernel takes a keyhole, so the result is split into regions, whose holes are loops.
 _styled_primitives(
     sm::SolidModel,
-    ent::StyledEntity{T, <:Paths.Node};
+    ent::StyledEntity{T, <:Union{Paths.Node, ClippedPolygon}};
     kwargs...
 ) where {T} =
     to_primitives(sm, _regions(union2d(_apply_style(sm, ent; kwargs...))); kwargs...)
@@ -134,7 +134,7 @@ to_primitives(
 # applies to the whole entity, as in a `Cell`, and the result is split into regions so that
 # its holes stay loops, which GmshNative needs.
 function _styled_regions(sm::SolidModel, ent::StyledEntity; kwargs...)
-    _styles_each_loop(_loop_type(ent.ent), ent.sty) &&
+    styles_each_loop(_loop_type(ent.ent), ent.sty) &&
         return to_curvilinear(ent.ent, ent.sty; kwargs...)
     return _regions(union2d(_apply_style(sm, ent; kwargs...)))
 end
@@ -791,7 +791,7 @@ end
 # only encodes parametrisation direction relative to polygon traversal; the 3D
 # sample locations are direction-independent so we ignore it.
 function _sample_meshsize!(cp::CurvilinearPolygon, h::Float64, α::Float64, z::Float64)
-    _bounds_area(cp) || return
+    bounds_area(cp) || return
     pts = cp.p
     n = length(pts)
     seg_at = Dict{Int, Paths.Segment}()

@@ -865,7 +865,9 @@
     # review of the single-region lowering. Class: DL. As in L24, but the contour's points
     # merge to one instead of none, so L24's fix kept it. `to_polygons` then threw cutting
     # the hole into its exterior, and OpenCASCADE couldn't make a wire from it. Fixed by
-    # dropping every loop that bounds no area; kept as a regression.
+    # dropping every loop that bounds no area; kept as a regression. The B-spline bends
+    # tighter than the CPW's extent, which path lowering doesn't support, so discretizing
+    # the CPW's edges warns.
     @testset "> L25 union of pieces has a one-point hole (fixed)" begin
         pa = Path(Point(0.0, 0.0))
         sty = Paths.CPW(3.0, 4.0)
@@ -879,7 +881,9 @@
         )
         straight!(pa, 9.0, sty)
         simplify!(pa)
-        @test lowering_loops_bound_area(pa[1])
-        @test length(to_polygons(pa[1])) == 2
+        @test_logs match_mode = :any (:warn, r"runs backward") begin
+            @test lowering_loops_bound_area(pa[1])
+            @test length(to_polygons(pa[1])) == 2
+        end
     end
 end

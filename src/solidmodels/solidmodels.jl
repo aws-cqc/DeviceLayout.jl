@@ -92,8 +92,8 @@ import DeviceLayout.Curvilinear:
     to_curvilinear,
     styled_loop,
     hole_polygon,
-    _bounds_area,
-    _styles_each_loop
+    bounds_area,
+    styles_each_loop
 import Unitful: μm, mm, ustrip, °, uconvert, Length, unit
 import FileIO: File
 

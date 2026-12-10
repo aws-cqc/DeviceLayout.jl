@@ -2099,7 +2099,7 @@ end
     # The union of overlapping pieces can have slivers whose points merge into a loop that
     # bounds no area; the curve-preserving union drops it rather than passing OpenCASCADE an
     # empty loop. These B-splines bend tighter than their styles, so each path overlaps
-    # itself; these test `union2d_curved` on such pieces directly.
+    # itself and discretizing it warns; these test `union2d_curved` on such pieces directly.
     function union_area(pa, name)
         pieces = reduce(vcat, [vcat(pathtopolys(n)) for n in Paths.nodes(pa)])
         regions = union2d_curved(pieces)
@@ -2122,13 +2122,15 @@ end
     pa = Path(Point(0.0μm, 0.0μm))
     turn!(pa, 75°, 21.5μm, Paths.Trace(4.0μm))
     bspline!(pa, [Paths.p1(pa) + Point(-79.0μm, 35.0μm)], 15°; auto_speed=true)
-    occ, cell = union_area(pa, "sliver")
+    occ, cell =
+        @test_logs match_mode = :any (:warn, r"runs backward") union_area(pa, "sliver")
     @test occ ≈ cell rtol = 1e-2
     pa = Path(Point(0.0μm, 0.0μm))
     straight!(pa, 31.0μm, Paths.CPW(3.0μm, 4.0μm))
     bspline!(pa, [Paths.p1(pa) + Point(4.0μm, 9.0μm)], -15°; endpoints_speed=sqrt(97) * μm)
     straight!(pa, 9.0μm)
-    occ, cell = union_area(pa, "point")
+    occ, cell =
+        @test_logs match_mode = :any (:warn, r"runs backward") union_area(pa, "point")
     @test occ ≈ cell rtol = 1e-6
 
     # Periodic styles lower to one region per side too
@@ -2924,6 +2926,9 @@ end
     DeviceLayout.to_polygons(p::Polygon, s::Bias; kwargs...) = only(offset(p, s.d))
     DeviceLayout.to_polygons(n::Paths.Node, s::Bias; kwargs...) =
         offset(to_polygons(n; kwargs...), s.d)
+    # A style that turns a polygon into several, which `to_polygons` allows
+    struct Copies <: GeometryEntityStyle end
+    DeviceLayout.to_polygons(p::Polygon, ::Copies; kwargs...) = [p, p + Point(30μm, 0μm)]
 
     sm = SolidModel("styles_occ"; overwrite=true)
     smg = SolidModel("styles_native", GmshNative(); overwrite=true)
@@ -3003,8 +3008,8 @@ end
 
             @test length(only(vcat(to_primitives(m, ent))).holes) == 1
         end
-        for ent in (Bias(1μm)(clipped), Bias(1μm)(creg))
-            @test length(only(vcat(to_primitives(smg, ent))).holes) == 1
+        for m in (sm, smg), ent in (Bias(1μm)(clipped), Bias(1μm)(creg))
+            @test length(only(vcat(to_primitives(m, ent))).holes) == 1
         end
         # Styles per hole of a `CurvilinearRegion` apply only through `styled_loop`, as with
         # `Rounded`; other styles throw, pointing to `ClippedPolygon`
@@ -3012,6 +3017,10 @@ end
         per_hole[1, 1] = Bias(1μm)
         @test_throws r"convert the entity to a `ClippedPolygon`" to_polygons(per_hole(creg))
         @test_throws ArgumentError to_primitives(smg, per_hole(creg))
+        # A contour's style in a `StyleDict` on a `ClippedPolygon` must give one polygon
+        @test_throws r"one `Polygon` for each contour" to_polygons(
+            StyleDict(Copies())(clipped)
+        )
     end
 
     @testset "Styled path nodes keep their holes" begin
@@ -3101,12 +3110,21 @@ end
         place!(cs, Rounded(2μm)(r), SemanticMeta(:rounded))
         place!(cs, Bias(2μm)(r + Point(20μm, 0μm)), SemanticMeta(:biased))
         place!(cs, Rounded(1μm)(c + Point(50μm, 0μm)), SemanticMeta(:circle))
+        # A clipped polygon's hole stays a loop on both kernels, not a keyhole cut, which
+        # gmsh can't close
+        holed = difference2d(
+            Rectangle(Point(90.0μm, -10.0μm), Point(110.0μm, 10.0μm)),
+            Rectangle(Point(95.0μm, -5.0μm), Point(105.0μm, 5.0μm))
+        )
+        place!(cs, Bias(1μm)(holed), SemanticMeta(:holed))
         for m in (sm, smg)
             render!(m, cs; zmap=(_) -> 0μm)
             x0, _, _, x1, _, _ = SolidModels.bounds3d(m["biased", 2])
             @test x1 - x0 ≈ 14 atol = 1e-3 # μm, grown by 2μm on each side
             @test length(SolidModels.get_boundary(m["rounded", 2])) > 4
             @test SolidModels.hasgroup(m, "circle", 2)
+            @test length(SolidModels.entitytags(m["holed", 2])) == 1
+            @test length(SolidModels.get_boundary(m["holed", 2])) == 8
         end
     end
 end

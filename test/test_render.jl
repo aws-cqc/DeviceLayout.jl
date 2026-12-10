@@ -1435,6 +1435,15 @@ end
             Paths.PeriodicStyle([Paths.Trace(2μm), Paths.NoRender()], [10μm, 10μm])
         )
         @test length(pathtopolys(pb[1])) == 5
+        # Float rounding can leave a last piece far shorter than the stitching tolerance,
+        # here 5e-11 nm, whose ends must not take each side's corners with them
+        seg = Paths.Straight(100_000.0nm, Point(0.0nm, 0.0nm), 0.0)
+        sliver =
+            Paths.PeriodicStyle([Paths.CPW(10μm, 6μm), Paths.CPW(10μm, 6μm)], [5μm, 5μm])
+        @test pathlength(last(first(Paths.resolve_periodic(seg, sliver)))) < 1e-10nm
+        regions = pathtopolys(Paths.Node(seg, sliver))
+        @test all(r -> length(points(r.exterior)) == 4, regions)
+        @test area(reduce(vcat, to_polygons.(regions))) ≈ 2 * 100μm * 6μm
     end
 
     @testset "Pieces of other entity types" begin

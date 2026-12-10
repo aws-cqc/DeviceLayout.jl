@@ -21,7 +21,7 @@ import DeviceLayout:
     Transformation,
     Translation
 import DeviceLayout:
-    _compound_pinned_nodes,
+    compound_pinned_nodes,
     flat_elements,
     to_polygons,
     points,
@@ -625,7 +625,7 @@ end
 # way checks for it.
 # `nodes` are the node's pieces as nodes, in order along the path.
 function _pieced_lowering(::Type{T}, nodes; kwargs...) where {T}
-    stitched = _stitched_sides(T, filter(n -> !iszero(pathlength(n.seg)), nodes))
+    stitched = _stitched_sides(T, nodes)
     isnothing(stitched) || return stitched
     pieces = reduce(
         vcat,
@@ -648,8 +648,12 @@ end
 # than its style, whose inner edge `pathtopolys` clips at the turn's center, a full turn,
 # and a node that ends where it starts, closing a ring, take the union instead.
 function _stitched_sides(::Type{T}, nodes) where {T}
-    isempty(nodes) && return nothing
     atol = DeviceLayout.onenanometer(T) / 1000
+    # A piece no longer than the tolerance, such as the sliver that `resolve_periodic` can
+    # leave at the end of a node, would put two points within the tolerance at each corner
+    # it ends at, and both would be taken for vertices along a straight edge and dropped.
+    nodes = filter(n -> pathlength(n.seg) > atol, nodes)
+    isempty(nodes) && return nothing
     edges = [_side_edges(n.sty) for n in nodes]
     any(isnothing, edges) && return nothing
     nsides = length(first(edges))
@@ -919,7 +923,7 @@ function pathtopolys(
 end
 
 pathtopolys(f::Paths.CompoundSegment{T}, s::Paths.Style; kwargs...) where {T} =
-    _pieced_lowering(T, _compound_pinned_nodes(f, s); kwargs...)
+    _pieced_lowering(T, compound_pinned_nodes(f, s); kwargs...)
 # Wrapper segments route here; concrete-style methods only accept BaseContinuousSegment.
 pathtopolys(
     f::Paths.CompoundSegment{T},
@@ -2199,12 +2203,11 @@ styled_loop(l::Union{Polygon, CurvilinearPolygon}, sty::StyleDict; kwargs...) =
 # Whether `styled_loop` styles a loop of type `L` with `sty`. A style without a method, such
 # as a user's bias, can depend on which side of a hole the material is on, so a region under
 # it is styled as a whole, through `to_polygons`.
-_styles_each_loop(::Type{L}, sty) where {L} = hasmethod(styled_loop, Tuple{L, typeof(sty)})
-_styles_each_loop(::Type{L}, sty::OptionalStyle) where {L} =
-    _styles_each_loop(L, sty.true_style) && _styles_each_loop(L, sty.false_style)
-_styles_each_loop(::Type{L}, sty::StyleDict) where {L} =
-    _styles_each_loop(L, sty.default) &&
-    all(s -> _styles_each_loop(L, s), values(sty.styles))
+styles_each_loop(::Type{L}, sty) where {L} = hasmethod(styled_loop, Tuple{L, typeof(sty)})
+styles_each_loop(::Type{L}, sty::OptionalStyle) where {L} =
+    styles_each_loop(L, sty.true_style) && styles_each_loop(L, sty.false_style)
+styles_each_loop(::Type{L}, sty::StyleDict) where {L} =
+    styles_each_loop(L, sty.default) && all(s -> styles_each_loop(L, s), values(sty.styles))
 
 # Expand a styled entity into curve-bearing geometry. Entry points accept a bare style
 # (single style applied to the whole entity) and dispatch by entity type below.

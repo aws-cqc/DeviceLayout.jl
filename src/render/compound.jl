@@ -1,5 +1,5 @@
 # The subsegments of a compound segment as nodes, each with `s` pinned to its span.
-function _compound_pinned_nodes(f::Paths.CompoundSegment{T}, s::Paths.Style) where {T}
+function compound_pinned_nodes(f::Paths.CompoundSegment{T}, s::Paths.Style) where {T}
     starts = cumsum([zero(T); pathlength.(f.segments[1:(end - 1)])])
     stops = starts .+ pathlength.(f.segments)
     # Zero-length subsegments (e.g. zero-angle turns) carry no geometry; skip them

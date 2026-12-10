@@ -180,11 +180,11 @@ function substitute_curves(clipped::ClippedPolygon{T}, runs; report=nothing) whe
         # whose points the `CurvilinearPolygon` constructor merges to one or two, or none.
         # They bound no area, and OpenCASCADE can't make a wire from them, so they're
         # dropped.
-        kept_ext = _bounds_area(ext)
+        kept_ext = bounds_area(ext)
         record!(ext_hits, kept_ext)
         holes = CurvilinearPolygon{T}[]
         for (hole, hole_hits) in built_holes
-            kept = kept_ext && _bounds_area(hole)
+            kept = kept_ext && bounds_area(hole)
             record!(hole_hits, kept)
             kept && push!(holes, hole)
         end
@@ -207,7 +207,7 @@ function substitute_curves(clipped::ClippedPolygon{T}, runs; report=nothing) whe
 end
 
 # Two vertices bound an area only when a curve joins them, as in a ring's loops.
-function _bounds_area(p::CurvilinearPolygon)
+function bounds_area(p::CurvilinearPolygon)
     n = length(points(p))
     return n >= 3 || (n == 2 && !isempty(p.curves))
 end
