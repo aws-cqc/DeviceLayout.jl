@@ -285,7 +285,7 @@ function design_displacement(velocities, δp::NamedTuple)
 end
 
 """
-    design_gradient(velocities, X, G)
+    design_gradient(velocities, X, G; unit=STP_UNIT)
 
 The derivatives ``dJ/dp = Σₖ gₖ ⋅ V(xₖ)`` of a quantity ``J`` with respect to the design
 parameters, from its gradient `G` with respect to the positions `X` of the nodes of a mesh:
@@ -294,9 +294,11 @@ such a gradient instead of taking velocities.
 
 `velocities` is the `NamedTuple` of [`SolidModels.DesignVelocity`](@ref) returned by
 [`SolidModels.design_velocities`](@ref), or one `DesignVelocity`. `X` is a `3 × N` matrix of
-positions, in `STP_UNIT` unless they are `Unitful` lengths, and `G` the `3 × N` matrix of
-the gradient, in units of ``J`` per `STP_UNIT`, or a `3 × N × K` array of the gradients of
-`K` quantities. The result has the keys of `velocities`, or is a number for one
+positions in the mesh's length unit `unit`, unless they are `Unitful` lengths, and `G` the
+`3 × N` matrix of the gradient, in units of ``J`` per `unit`, or a `3 × N × K` array of the
+gradients of `K` quantities, as Palace writes them with `"Gradient"`
+([awslabs/palace#1127](https://github.com/awslabs/palace/pull/1127)). The result has the
+keys of `velocities`, or is a number for one
 `DesignVelocity`: the derivatives in units of ``J`` per
 [`SolidModels.parameter_unit`](@ref), or vectors of `K` of them.
 
@@ -307,21 +309,29 @@ is contracted with the curves' velocities directly. The fields are not solved fo
 the cost grows with the number of nodes and of quantities, and hardly with that of
 parameters, rather than with their product as for `sum(G .* dv(X))` for each parameter `dv`.
 """
-function design_gradient(velocities::NamedTuple, X::AbstractMatrix, G::AbstractArray)
-    return NamedTuple{keys(velocities)}(_design_gradient(values(velocities), X, G))
+function design_gradient(
+    velocities::NamedTuple,
+    X::AbstractMatrix,
+    G::AbstractArray;
+    unit=STP_UNIT
+)
+    return NamedTuple{keys(velocities)}(_design_gradient(values(velocities), X, G, unit))
 end
-design_gradient(dv::DesignVelocity, X::AbstractMatrix, G::AbstractArray) =
-    only(_design_gradient((dv,), X, G))
+design_gradient(dv::DesignVelocity, X::AbstractMatrix, G::AbstractArray; unit=STP_UNIT) =
+    only(_design_gradient((dv,), X, G, unit))
 
-function _design_gradient(dvs, X, G)
+function _design_gradient(dvs, X, G, unit)
     size(X, 1) == 3 || throw(ArgumentError("expected a 3 × N matrix of points"))
     (ndims(G) in (2, 3) && size(G, 1) == 3 && size(G, 2) == size(X, 2)) ||
         throw(ArgumentError("expected a 3 × N or 3 × N × K gradient at the 3 × N points"))
+    # Positions in STP_UNIT, and the derivatives, linear in G, per STP_UNIT at the end.
+    scale = Float64(ustrip(STP_UNIT, 1.0 * unit))
+    position(x) = x isa Length ? _stp_float(x) : scale * Float64(x)
     K = size(G, 3)
     n = size(X, 2)
-    x = [_stp_float(X[1, j]) for j = 1:n]
-    y = [_stp_float(X[2, j]) for j = 1:n]
-    z = [_stp_float(X[3, j]) for j = 1:n]
+    x = [position(X[1, j]) for j = 1:n]
+    y = [position(X[2, j]) for j = 1:n]
+    z = [position(X[3, j]) for j = 1:n]
     # The pieces that the nodes lie on, for each curve set: there the gradient is contracted
     # with the curves' velocities directly, and not carried by the adjoint of the fields.
     classified = IdDict{_CurveSet, Tuple{Vector{Int}, Vector{Float64}}}()
@@ -397,6 +407,7 @@ function _design_gradient(dvs, X, G)
                 end
             end
         end
+        d ./= scale
         return ndims(G) == 2 ? d[1] : d
     end
 end
@@ -577,7 +588,6 @@ function _design_velocities(
         )
     end
     win = _velocity_window(base, velocities, window, margin)
-    _check_moving_extrusions(base, moves, win)
     levels = _levels(base, win)
     cs = _curve_set(base, win)
     fields = [_PlaneField[] for _ in names]
@@ -785,28 +795,4 @@ function _level_support(levels, k, zlo, zhi)
         "; pass `zlimits`."
     )
     return below, above
-end
-
-# Moving extrusions may contain no rendered geometry other than that on their own plane: such
-# an extrusion is most often an area centered on the layout's bounding box, which moves with
-# its extent. `moves[i]` is whether entity `i` moves.
-function _check_moving_extrusions(base, moves, win)
-    for (i, e) in enumerate(base)
-        (moves[i] && !iszero(e.thickness)) || continue
-        a, b = minmax(e.z, e.z + e.thickness)
-        for o in base
-            (abs(o.z - e.z) <= VELOCITY_MERGE_ATOL || !_bbox_overlaps(o.loops, win)) &&
-                continue
-            for w in (o.z, o.z + o.thickness)
-                a + VELOCITY_MERGE_ATOL < w < b - VELOCITY_MERGE_ATOL || continue
-                error(
-                    "Rendered geometry on layer $(layer(o.meta)) at z = $w lies within the " *
-                    "extrusion from z = $a to $b of moving geometry on layer $(layer(e.meta)); " *
-                    "only sheets and extrusions that contain no other geometry can move. " *
-                    "Should these layers move with the parameter? An area centered on the " *
-                    "layout's bounding box, for example, moves with its extent."
-                )
-            end
-        end
-    end
 end

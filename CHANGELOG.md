@@ -13,51 +13,40 @@ The format of this changelog is based on
     every placement. Physical groups from a `.xao` file are assigned to each copy, under one
     shared name or per-copy names. `SolidModelComponent` instances that share a file and
     `scale` are imported this way automatically.
-  - `SolidModels.design_velocities` returns, for each of a list of layout parameters, the
-    derivative of the rendered solid model's geometry with respect to the parameter as a
-    `SolidModels.DesignVelocity`: a field over 3D space that can be evaluated at the nodes of
-    any mesh of the model. It is built from the 2D layout by central differences of the
-    rendered vertices, and of the data of the curves of curvilinear entities as the solid
-    model renders them (control points of lines and B-splines, centers, radii and angles of
-    arcs and ellipses), and harmonic interpolations of the edge velocities on each plane of
-    the geometry, on constrained triangulations of a window around the moving geometry,
-    interpolated linearly in z between the planes, which parameters of the technology may
-    move. Mesh nodes on exact curves take the curves' own velocities. It fails rather than
-    return a field that is not the derivative, for example when a parameter changes the
-    layout's topology. A method taking a `SolidModelTarget`, or a function of the parameters
-    returning one, uses the target's layer mapping, z positions and extrusions, as `render!`
-    does, and keeps the field constant up to the air bridges that its postrendering raises.
-    `SolidModels.has_adaptive_curves` says which entities `to_polygons` samples by shape, as
-    their curves then may only move rigidly. Entity types from other packages are taken to,
-    unless they declare otherwise. Adds DelaunayTriangulation.jl and the SparseArrays
-    standard library as dependencies.
-  - `SolidModels.WithVelocities` declares the velocities of an entity's edges' control
-    points for some parameters, which `SolidModels.design_velocities` then needs no
-    layouts for, and checks with one random combination of them.
-  - `SolidModels.parametric_edge_nodes!` moves the inner nodes of high-order mesh edges on
-    B-spline and Bézier curves to evenly spaced parameters, so that the edges, and the nodes
-    of a refined mesh, lie on curves of low degree exactly.
-  - `SolidModels.needs_remesh` says whether morphs have degraded a mesh so far that the
-    design should be re-meshed.
-  - The single-transmon example's `domain_center` fixes the center of its simulation domain,
-    which design velocities need.
-  - `SolidModels.morph_mesh` moves the nodes of a Gmsh mesh file (MSH 2.2 and 4.1, ASCII
-    and binary), which Gmsh reads and writes, by a displacement, such as the
-    `SolidModels.design_displacement` of a set of parameter changes, without re-meshing. It
-    reports the change in element quality as a `SolidModels.MorphQuality`, checked at the
-    corners of every element. `SolidModels.morph_quality` compares a mesh with an earlier
-    one, to decide when a sequence of morphs calls for re-meshing.
-  - `SolidModels.write_velocities` writes the design velocities at the nodes of a Gmsh mesh
-    file as a CSV table, the input of solvers that compute shape sensitivities, such as the
-    `"Velocities"` of Palace's `"Sensitivity"` configuration.
-  - `SolidModels.design_gradient` gives the derivatives with respect to the design
-    parameters from the gradient of a quantity at the nodes of a mesh, the output of solvers
-    such as Palace with `"Gradient"`. It is the transpose of evaluating the design velocities
-    there, by the adjoint of their harmonic interpolation, without solving for the fields of
-    the parameters. Fields are solved for when first evaluated, and a displacement, as
-    `morph_mesh` takes, is one solve.
+  - Experimental design velocities: the derivatives of a rendered solid model's geometry
+    with respect to layout parameters, for shape sensitivities and mesh morphing
+    ([#373](https://github.com/aws-cqc/DeviceLayout.jl/pull/373)).
+    `SolidModels.design_velocities` builds them; `write_velocities` writes them at the nodes
+    of a Gmsh mesh for solvers such as Palace
+    ([awslabs/palace#1127](https://github.com/awslabs/palace/pull/1127)); `design_gradient`
+    turns a solver's gradient at the nodes into derivatives with respect to the parameters;
+    and `morph_mesh` moves a mesh's nodes by a displacement without re-meshing. Adds
+    DelaunayTriangulation.jl and SparseArrays as dependencies.
+  - Design velocities follow DeviceLayout's exact curves (lines, B-splines, arcs and
+    ellipses), which parameters may reshape, and give the mesh's nodes on them the curves'
+    own velocities. `SolidModels.WithVelocities` declares the velocities of an entity's
+    edges, so that their parameters need no layouts. Parameters may move planes in z, and air
+    bridges move with the edges below them. `SolidModels.parametric_edge_nodes!` places
+    high-order mesh nodes on curves at evenly spaced parameters, and
+    `SolidModels.needs_remesh` says when morphs call for re-meshing
+    ([#421](https://github.com/aws-cqc/DeviceLayout.jl/pull/421)).
+  - The single-transmon example takes `domain_center`, which fixes the center of its
+    simulation domain.
+  - `SolidModels.import_solid!` takes `flip=true` to import a part upside down, for parts
+    mounted face down or authored with z reversed
+    ([#393](https://github.com/aws-cqc/DeviceLayout.jl/issues/393)). The flip is a half-turn
+    about the x axis, so analytic surfaces and volumes are kept, and a `.xao` file's physical
+    groups are assigned after it. The multi-placement form takes one value per copy.
+  - `SolidModels.fragment_near!` takes `dim`, the dimension of its object groups (3 by
+    default). With `dim=2` or `dim=1`, it imprints surfaces or curves, such as a port face,
+    into a model that is already conformal, and every group keeps its entities
+    ([#390](https://github.com/aws-cqc/DeviceLayout.jl/issues/390)).
 
 ### Changed
+
+  - In `SolidModelsExperimental`, the error for a metal connected component with no
+    `Terminal` or `Ground` locator gives the number of surfaces and the bounding box of the
+    component, so you can find it in the model.
 
   - The curve-preserving Booleans (`difference2d_curved` and so on) and `recover_curves` also
     recover the pieces of curves that the operation cuts, each trimmed where it was cut,
@@ -86,6 +75,20 @@ The format of this changelog is based on
     through Clipper.jl 0.8, instead of 2.0.1. The DemoQPU17 example renders identically.
     Some rare Clipper2 edge-case bugs (see 1.24.0) are fixed or much rarer, and again
     most clipping operations are faster.
+  - `fragment_near!` no longer submits the whole boundary of every volume it fragments, so
+    its cost no longer grows with the features on a large enclosing volume far from the
+    parts ([#392](https://github.com/aws-cqc/DeviceLayout.jl/issues/392)). A part that
+    touches a face carrying those features costs as much as before. Physical groups on the
+    volume's boundary outside the region follow the new tags that the fragment gives them.
+
+  - Component construction and `parameters` resolve parameter names at compile time instead
+    of looking each one up dynamically, and a `@variant` component creates its base variant
+    once instead of on every call to `hooks`, `_geometry!`, or the rotation checks. Planning
+    and rendering schematics with many-parameter components or variants is several times
+    faster. Because the base variant is no longer recreated, fewer `uniquename` counters are
+    consumed, so automatically numbered coordinate system and cell names can differ from
+    earlier versions; geometry is unchanged.
+  - Saving a GDS file checks for duplicate cell names in linear rather than quadratic time.
 
 ### Fixed
 

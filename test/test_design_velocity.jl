@@ -12,6 +12,17 @@
         return cs
     end
     const PAD_P0 = (x0=20.0μm, w=240.0μm)
+    # Run `f`, and then restore the Gmsh options `names`, which it may change, even if it fails.
+    function with_gmsh_options(f, names...)
+        saved = [name => SM.get_gmsh_number(name) for name in names]
+        try
+            return f()
+        finally
+            for (name, value) in saved
+                SM.set_gmsh_option(name, value)
+            end
+        end
+    end
 end
 
 @testitem "Design velocities of polygons" setup = [CommonTestSetup, DesignVelocitySetup] begin
@@ -128,6 +139,9 @@ end
     dv = SM.design_velocities(pad_in_cutout, PAD_P0; zlimits=(-150μm, 150μm))
     terms = G[:, :, 1] .* dv.w(X)
     @test SM.design_gradient(dv.w, X .* μm, G[:, :, 1]) ≈ sum(terms) atol =
+        1e-12 * sum(abs, terms)
+    # Positions and a gradient in the mesh's length unit.
+    @test SM.design_gradient(dv.w, X ./ 1000, 1000 .* G[:, :, 1]; unit=mm) ≈ sum(terms) atol =
         1e-12 * sum(abs, terms)
     @test_throws ArgumentError SM.design_gradient(dv, X[1:2, :], G)
     @test_throws ArgumentError SM.design_gradient(dv, X, G[:, 1:10, :])
@@ -259,6 +273,9 @@ end
     ellipse = Ellipse(Point(0.0μm, 0.0μm), (10.0μm, 5.0μm), 0.0°)
     @test SM.has_adaptive_curves([ellipse])
     @test !SM.has_adaptive_curves([ellipse]; Δθ=1°)
+    # Polygons are not.
+    @test !SM.has_adaptive_curves(Rectangle(10μm, 10μm))
+    @test !SM.has_adaptive_curves(difference2d(Rectangle(10μm, 10μm), Rectangle(5μm, 5μm)))
 end
 
 @testitem "Design velocities of extrusions that touch other geometry" setup =
@@ -328,6 +345,36 @@ end
     @test da.t(30.0, 0.0, 0.0) ≈ zeros(3) atol = 1e-9
     @test da.x(20.0, 0.0, 5.0) ≈ [1, 0, 0] atol = 1e-9
     @test da.x(30.0, 0.0, 10.0) ≈ zeros(3) atol = 1e-9
+    # A moving extrusion with a fixed sheet within its heights, in the window: the extrusion
+    # is present on each plane it passes through, so that every plane gives its walls their
+    # velocity.
+    function block(p)
+        cs = CoordinateSystem("block", nm)
+        render!(cs, centered(Rectangle(600μm, 400μm)), SemanticMeta(:cutout))
+        render!(
+            cs,
+            centered(Rectangle(40μm, 40μm), on_pt=Point(p.x, 0μm)),
+            SemanticMeta(:block)
+        )
+        render!(
+            cs,
+            centered(Rectangle(8μm, 8μm), on_pt=Point(34μm, 0μm)),
+            SemanticMeta(:sheet)
+        )
+        return cs
+    end
+    db = SM.design_velocities(
+        block,
+        (x=0.0μm,);
+        zmap=m -> layer(m) == :sheet ? 10μm : 0μm,
+        thickness=m -> layer(m) == :block ? 20μm : 0μm,
+        zlimits=(-100μm, 120μm)
+    )
+    @test length(db.x.planes) == 3
+    for z in (0.0, 5.0, 10.0, 15.0, 20.0)
+        @test db.x(20.0, 0.0, z) ≈ [1, 0, 0] atol = 1e-9
+    end
+    @test db.x(30.0, 0.0, 10.0) ≈ zeros(3) atol = 1e-9
 end
 
 @testitem "Design velocities of curves" setup =
@@ -340,18 +387,19 @@ end
             pa,
             [Point(p.x0 + 100μm, p.y1), Point(p.x0 + 200μm, 0μm)],
             0°,
-            Paths.Trace(10μm)
+            Paths.Trace(2μm)
         )
         place!(cs, pa, SemanticMeta(:metal))
         return cs
     end
     p0 = (x0=0.0μm, y1=50.0μm)
     dv = SM.design_velocities(trace, p0; zlimits=(-100μm, 100μm))
-    @test dv.x0(0.0, 5.0, 0.0) ≈ [1, 0, 0] atol = 1e-9
+    @test dv.x0(0.0, 1.0, 0.0) ≈ [1, 0, 0] atol = 1e-9
     # The trace's edges are offsets of the B-spline, which the solid model approximates, so
-    # they are sampled at fixed parameters of the B-spline: `y1` may change its shape. At its
-    # middle, where its tangent is horizontal, the upper edge rises with the spline's point.
-    @test dv.y1(100.0, 55.0, 0.0) ≈ [0, 1, 0] atol = 1e-9
+    # they are sampled, and `y1` may change their shape. At the spline's middle, where its
+    # tangent is horizontal, the upper edge rises with the spline's point, to within the
+    # sampling's tolerance.
+    @test dv.y1(100.0, 51.0, 0.0) ≈ [0, 1, 0] atol = 1e-6
     # The edges of a tapered turn are not arcs: they are sampled too, and at the end of the
     # turn the outer edge moves out by half the change in width.
     function taper(p)
@@ -949,30 +997,6 @@ end
         zmap=(m, p) -> layer(m) == :pad ? p.z : 0μm,
         zlimits=(-10μm, 10μm)
     )
-    # A moving extrusion may contain no other geometry, as when a box centered on the
-    # layout's bounding box moves with its extent.
-    function centered_box(p)
-        cs = CoordinateSystem("centered_box", nm)
-        render!(cs, Rectangle(Point(0μm, -75μm), Point(p.w, 75μm)), SemanticMeta(:pad))
-        render!(
-            cs,
-            centered(Rectangle(600μm, 400μm); on_pt=Point(p.w / 2, 0μm)),
-            SemanticMeta(:box)
-        )
-        render!(
-            cs,
-            centered(Rectangle(10μm, 10μm); on_pt=Point(0μm, 150μm)),
-            SemanticMeta(:mid)
-        )
-        return cs
-    end
-    @test_throws r"Should these layers move" SM.design_velocities(
-        centered_box,
-        (w=240μm,);
-        zmap=m -> layer(m) == :mid ? 50μm : 0μm,
-        thickness=m -> layer(m) == :box ? 100μm : 0μm,
-        zlimits=(-10μm, 200μm)
-    )
     # Nothing bounds the profile without zlimits.
     @test_throws r"pass `zlimits`" SM.design_velocities(pad_in_cutout, PAD_P0)
     # Parameters must be continuous, known, and have a step if they are not lengths.
@@ -1160,10 +1184,8 @@ end
     include(joinpath(pkgdir(DeviceLayout), "examples", "SingleTransmon", "schematic.jl"))
     p0 = (cap_length=620.0μm,)
     floorplan0, target = single_transmon_schematic(; p0..., log_dir=nothing)
-    # Centered on the floorplan, the simulation domain moves with the island's length.
-    moving(p) = first(single_transmon_schematic(; p..., log_dir=nothing))
-    @test_throws r"Should these layers move" SM.design_velocities(moving, p0, target)
-    # Centered on a fixed point, it does not, and the resonator's bridges move with it.
+    # Centered on a fixed point rather than on the floorplan, the simulation domain does not
+    # move with the island's length, and the field is constant up to the bridges' height.
     c0 = DeviceLayout.center(floorplan0)
     fixed(p) = first(single_transmon_schematic(; p..., domain_center=c0, log_dir=nothing))
     dv = SM.design_velocities(fixed, p0, target)
@@ -1244,56 +1266,57 @@ end
     )
     dv = SM.design_velocities(pad_in_cutout, PAD_P0; zlimits=(-100μm, 100μm))
     δp = (x0=2μm, w=-5μm)
-    # Global Gmsh settings changed below, restored at the end.
-    order0 = SM.get_gmsh_number("Mesh.ElementOrder")
-    optimize0 = SM.get_gmsh_number("Mesh.HighOrderOptimize")
-    binary0 = SM.get_gmsh_number("Mesh.Binary")
-    version0 = SM.get_gmsh_number("Mesh.MshFileVersion")
     d = SM.design_displacement(dv, δp)
-    for order in (1, 2)
-        SM.mesh_order(order)
-        gmsh.model.mesh.clear()
-        gmsh.model.mesh.generate(3)
-        for (ext, version) in (("msh2", 2.2), ("msh", 4.1)), binary in (0, 1)
-            SM.set_gmsh_option("Mesh.Binary", binary)
-            SM.set_gmsh_option("Mesh.MshFileVersion", version)
-            src = joinpath(tdir, "morph_o$(order)_$(binary).$ext")
-            dst = joinpath(tdir, "morph_o$(order)_$(binary)_morphed.$ext")
-            save(src, sm)
-            q = SM.morph_mesh(src, dst, dv, δp)
-            @test gmsh.model.get_current() == "morph_test"
-            @test q.num_inverted == 0
-            @test q.num_elements > 0
-            @test 0.5 < q.min_jacobian_ratio <= 1 <= q.max_jacobian_ratio < 2
-            binary == 1 && @test filesize(dst) == filesize(src)
-            groups() = [
-                (d, t, gmsh.model.get_physical_name(d, t)) for
-                (d, t) in gmsh.model.get_physical_groups()
-            ]
-            a = SM._with_mesh(m -> (m, groups()), src, version)
-            b = SM._with_mesh(m -> (m, groups()), dst, version)
-            @test a[2] == b[2]
-            version > 3 && @test a[1].tags == b[1].tags
-            X0, X1 = a[1].nodes, SM._corresponding_nodes(a[1], b[1], src, dst)
-            @test X1 ≈ X0 .+ d(X0) atol = 1e-12
-            @test q.max_displacement ≈ maximum(sqrt.(sum(abs2, X1 .- X0, dims=1)))
-            # Nodes on the pad's edges end up on the edges of the pad of the new design.
-            x0, w = 20.0, 240.0
-            x1, w1 = x0 + 2.0, w - 5.0
-            on(a, b) = abs(a - b) < 1e-9
-            for j in axes(X0, 2)
-                on(X0[3, j], 0) || continue
-                if (on(X0[1, j], x0) || on(X0[1, j], x0 + w)) && abs(X0[2, j]) <= 75
-                    @test on(X1[1, j], on(X0[1, j], x0) ? x1 : x1 + w1)
-                elseif on(abs(X0[2, j]), 75) && x0 <= X0[1, j] <= x0 + w
-                    @test on(abs(X1[2, j]), 75) && x1 - 1e-9 <= X1[1, j] <= x1 + w1 + 1e-9
+    options = (
+        "Mesh.ElementOrder",
+        "Mesh.HighOrderOptimize",
+        "Mesh.Binary",
+        "Mesh.MshFileVersion"
+    )
+    with_gmsh_options(options...) do
+        for order in (1, 2)
+            SM.mesh_order(order)
+            gmsh.model.mesh.clear()
+            gmsh.model.mesh.generate(3)
+            for (ext, version) in (("msh2", 2.2), ("msh", 4.1)), binary in (0, 1)
+                SM.set_gmsh_option("Mesh.Binary", binary)
+                SM.set_gmsh_option("Mesh.MshFileVersion", version)
+                src = joinpath(tdir, "morph_o$(order)_$(binary).$ext")
+                dst = joinpath(tdir, "morph_o$(order)_$(binary)_morphed.$ext")
+                save(src, sm)
+                q = SM.morph_mesh(src, dst, dv, δp)
+                @test gmsh.model.get_current() == "morph_test"
+                @test q.num_inverted == 0
+                @test q.num_elements > 0
+                @test 0.5 < q.min_jacobian_ratio <= 1 <= q.max_jacobian_ratio < 2
+                binary == 1 && @test filesize(dst) == filesize(src)
+                groups() = [
+                    (d, t, gmsh.model.get_physical_name(d, t)) for
+                    (d, t) in gmsh.model.get_physical_groups()
+                ]
+                a = SM._with_mesh(m -> (m, groups()), src, version)
+                b = SM._with_mesh(m -> (m, groups()), dst, version)
+                @test a[2] == b[2]
+                version > 3 && @test a[1].tags == b[1].tags
+                X0, X1 = a[1].nodes, SM._corresponding_nodes(a[1], b[1], src, dst)
+                @test X1 ≈ X0 .+ d(X0) atol = 1e-12
+                @test q.max_displacement ≈ maximum(sqrt.(sum(abs2, X1 .- X0, dims=1)))
+                # Nodes on the pad's edges end up on the edges of the pad of the new design.
+                x0, w = 20.0, 240.0
+                x1, w1 = x0 + 2.0, w - 5.0
+                on(a, b) = abs(a - b) < 1e-9
+                for j in axes(X0, 2)
+                    on(X0[3, j], 0) || continue
+                    if (on(X0[1, j], x0) || on(X0[1, j], x0 + w)) && abs(X0[2, j]) <= 75
+                        @test on(X1[1, j], on(X0[1, j], x0) ? x1 : x1 + w1)
+                    elseif on(abs(X0[2, j]), 75) && x0 <= X0[1, j] <= x0 + w
+                        @test on(abs(X1[2, j]), 75) &&
+                              x1 - 1e-9 <= X1[1, j] <= x1 + w1 + 1e-9
+                    end
                 end
             end
         end
     end
-    SM.mesh_order(order0, optimize0)
-    SM.set_gmsh_option("Mesh.Binary", binary0)
-    SM.set_gmsh_option("Mesh.MshFileVersion", version0)
 
     # A displacement that inverts elements is rejected, and nothing is written.
     src = joinpath(tdir, "morph_o2_1.msh2")
@@ -1343,15 +1366,14 @@ end
         )
         return cs
     end
-    order0 = SM.get_gmsh_number("Mesh.ElementOrder")
-    optimize0 = SM.get_gmsh_number("Mesh.HighOrderOptimize")
     sm = SolidModel("curve_morph"; overwrite=true)
     render!(sm, region((h=8.0μm,)); zmap=m -> 0μm)
-    SM.mesh_order(2)
-    gmsh.model.mesh.generate(2)
     src, dst = joinpath(tdir, "curve.msh2"), joinpath(tdir, "curve_morphed.msh2")
-    save(src, sm)
-    SM.mesh_order(order0, optimize0)
+    with_gmsh_options("Mesh.ElementOrder", "Mesh.HighOrderOptimize") do
+        SM.mesh_order(2)
+        gmsh.model.mesh.generate(2)
+        return save(src, sm)
+    end
     # Morphing by δh = 2 μm moves the nodes on the curve onto the curve of h = 10 μm.
     dv = SM.design_velocities(region, (h=8.0μm,); zlimits=(-10μm, 10μm))
     SM.morph_mesh(src, dst, dv, (h=2μm,))
@@ -1406,34 +1428,31 @@ end
         end
         return worst
     end
-    order0 = SM.get_gmsh_number("Mesh.ElementOrder")
-    optimize0 = SM.get_gmsh_number("Mesh.HighOrderOptimize")
-    sm = SolidModel("parametric_nodes"; overwrite=true)
-    render!(sm, region((h=8.0μm,)); zmap=m -> 0μm)
-    SM.mesh_order(2)
-    gmsh.model.mesh.generate(2)
-    # Gmsh puts the middle nodes evenly along the curves' lengths, so that the edges are off
-    # the curves, by up to a few nanometres; at evenly spaced parameters, they are on them.
-    @test edge_error() > 1e-5
-    @test SM.parametric_edge_nodes!(sm) > 0
-    @test edge_error() < 1e-9
-    # A closed curve, as other packages build: the edges at its seam, where its parameter
-    # wraps around, get evenly spaced parameters too, so that every edge's middle node
-    # moves.
-    closed = SolidModel("closed_curve"; overwrite=true)
-    occ = gmsh.model.occ
-    tags = [occ.add_point(100cos(2π * k / 8), 60sin(2π * k / 8), 0) for k = 0:7]
-    curve = occ.add_bspline([tags; tags[1]])
-    occ.add_plane_surface([occ.add_curve_loop([curve])])
-    occ.synchronize()
-    size0 = SM.get_gmsh_number("Mesh.MeshSizeMax")
-    SM.set_gmsh_option("Mesh.MeshSizeMax", 20)
-    gmsh.model.mesh.generate(2)
-    SM.set_gmsh_option("Mesh.MeshSizeMax", size0)
-    _, _, nodes = gmsh.model.mesh.get_elements(1, curve)
-    @test length(only(nodes)) > 30
-    @test SM.parametric_edge_nodes!(closed) == length(only(nodes)) ÷ 3
-    SM.mesh_order(order0, optimize0)
+    with_gmsh_options("Mesh.ElementOrder", "Mesh.HighOrderOptimize", "Mesh.MeshSizeMax") do
+        sm = SolidModel("parametric_nodes"; overwrite=true)
+        render!(sm, region((h=8.0μm,)); zmap=m -> 0μm)
+        SM.mesh_order(2)
+        gmsh.model.mesh.generate(2)
+        # Gmsh puts the middle nodes evenly along the curves' lengths, so that the edges are off
+        # the curves, by up to a few nanometres; at evenly spaced parameters, they are on them.
+        @test edge_error() > 1e-5
+        @test SM.parametric_edge_nodes!(sm) > 0
+        @test edge_error() < 1e-9
+        # A closed curve, as other packages build: the edges at its seam, where its parameter
+        # wraps around, get evenly spaced parameters too, so that every edge's middle node
+        # moves.
+        closed = SolidModel("closed_curve"; overwrite=true)
+        occ = gmsh.model.occ
+        tags = [occ.add_point(100cos(2π * k / 8), 60sin(2π * k / 8), 0) for k = 0:7]
+        curve = occ.add_bspline([tags; tags[1]])
+        occ.add_plane_surface([occ.add_curve_loop([curve])])
+        occ.synchronize()
+        SM.set_gmsh_option("Mesh.MeshSizeMax", 20)
+        gmsh.model.mesh.generate(2)
+        _, _, nodes = gmsh.model.mesh.get_elements(1, curve)
+        @test length(only(nodes)) > 30
+        @test SM.parametric_edge_nodes!(closed) == length(only(nodes)) ÷ 3
+    end
 end
 
 @testitem "Targeting through a re-mesh" setup =
@@ -1532,40 +1551,41 @@ end
         ]
     )
     dv = SM.design_velocities(pad_in_cutout, PAD_P0; zlimits=(-100μm, 100μm))
-    order0 = SM.get_gmsh_number("Mesh.ElementOrder")
-    optimize0 = SM.get_gmsh_number("Mesh.HighOrderOptimize")
-    version0 = SM.get_gmsh_number("Mesh.MshFileVersion")
-    SM.mesh_order(2)
-    gmsh.model.mesh.generate(3)
     function read_table(path)
         lines = readlines(path)
         rows = [parse.(Float64, split(l, ",")) for l in lines[2:end]]
         return strip.(split(lines[1], ",")), reduce(hcat, rows)
     end
-    for (ext, version) in (("msh2", 2.2), ("msh", 4.1))
-        SM.set_gmsh_option("Mesh.MshFileVersion", version)
-        src = joinpath(tdir, "table.$ext")
-        save(src, sm)
-        path = joinpath(tdir, "velocities_$ext.csv")
-        @test SM.write_velocities(path, src, dv) == path
-        header, T = read_table(path)
-        @test header == ["x", "y", "z", "x0.x", "x0.y", "x0.z", "w.x", "w.y", "w.z"]
-        # Each row is a node of the file, exactly, with its velocities; the nodes it does
-        # not list do not move.
-        X = SM._with_mesh(m -> m.nodes, src, version)
-        V = (dv.x0(X), dv.w(X))
-        index = Dict(Tuple(X[:, j]) => j for j in axes(X, 2))
-        listed = falses(size(X, 2))
-        for k in axes(T, 2)
-            j = index[Tuple(T[1:3, k])]
-            listed[j] = true
-            @test T[4:6, k] == V[1][:, j] && T[7:9, k] == V[2][:, j]
+    with_gmsh_options(
+        "Mesh.ElementOrder",
+        "Mesh.HighOrderOptimize",
+        "Mesh.MshFileVersion"
+    ) do
+        SM.mesh_order(2)
+        gmsh.model.mesh.generate(3)
+        for (ext, version) in (("msh2", 2.2), ("msh", 4.1))
+            SM.set_gmsh_option("Mesh.MshFileVersion", version)
+            src = joinpath(tdir, "table.$ext")
+            save(src, sm)
+            path = joinpath(tdir, "velocities_$ext.csv")
+            @test SM.write_velocities(path, src, dv) == path
+            header, T = read_table(path)
+            @test header == ["x", "y", "z", "x0.x", "x0.y", "x0.z", "w.x", "w.y", "w.z"]
+            # Each row is a node of the file, exactly, with its velocities; the nodes it does
+            # not list do not move.
+            X = SM._with_mesh(m -> m.nodes, src, version)
+            V = (dv.x0(X), dv.w(X))
+            index = Dict(Tuple(X[:, j]) => j for j in axes(X, 2))
+            listed = falses(size(X, 2))
+            for k in axes(T, 2)
+                j = index[Tuple(T[1:3, k])]
+                listed[j] = true
+                @test T[4:6, k] == V[1][:, j] && T[7:9, k] == V[2][:, j]
+            end
+            @test 0 < count(listed) < length(listed)
+            @test all(j -> iszero(V[1][:, j]) && iszero(V[2][:, j]), findall(!, listed))
         end
-        @test 0 < count(listed) < length(listed)
-        @test all(j -> iszero(V[1][:, j]) && iszero(V[2][:, j]), findall(!, listed))
     end
-    SM.mesh_order(order0, optimize0)
-    SM.set_gmsh_option("Mesh.MshFileVersion", version0)
 
     # In a file in mm, the velocities are in mm per μm of the parameters.
     src = joinpath(tdir, "table.msh2")

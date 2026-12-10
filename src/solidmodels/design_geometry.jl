@@ -51,7 +51,7 @@ function _layout_entities(cs, map_meta, zmap, thickness, raised=(_) -> 0.0; kwar
                 _stp_float(thickness(m)),
                 loops,
                 isnothing(pieces) && has_adaptive_curves(e; kwargs...),
-                _entity_type(e),
+                DeviceLayout.unstyled_type(e),
                 pieces,
                 _declared_pieces(e; kwargs...),
                 _stp_float(raised(m))
@@ -181,23 +181,26 @@ which is linear between vertices, could miss how the curve bends between them.
 
 It matters only for entities that are differenced at the vertices of `to_polygons`:
 DeviceLayout's curvilinear entities, as the solid model renders them, are differenced at
-the data of their curves instead. For its others, DeviceLayout answers: `true` for
-B-splines, tapered offsets, and ellipses that are not circles unless `Δθ` is given, and
-`false` for polygons, lines and arcs. Entity types from other packages are taken to place
-their vertices by shape. One that has no
-curves, or whose `to_polygons` samples them at values of their parameters that do not depend
-on the design, such as a fixed number of steps per segment, declares it with a method that
-returns `false`. The method may depend on the keyword arguments that `design_velocities`
-passes on to `to_polygons`:
+the data of their curves instead. For the others, it is `false` for polygons and for
+curves of lines and arcs, and `true` for B-splines, tapered offsets, ellipses that are not
+circles unless `Δθ` is given, and any other entity type. An entity type that has no curves,
+or whose `to_polygons` samples them at values of their parameters that do not depend on the
+design, such as a fixed number of steps per segment, declares it with a method that returns
+`false`. The method may depend on the keyword arguments that `design_velocities` passes on
+to `to_polygons`, such as a number of `pieces` per curve that its `to_polygons` takes:
 
 ```julia
-SolidModels.has_adaptive_curves(::MyEntity; steps=nothing, kwargs...) = isnothing(steps)
+SolidModels.has_adaptive_curves(::MyEntity; pieces=nothing, kwargs...) = isnothing(pieces)
 ```
 
 Between vertices the field is linear, so the error of such a fixed sampling falls as the square
 of the number of steps.
 """
-has_adaptive_curves(e; kwargs...) = !_devicelayout_type(typeof(e))
+has_adaptive_curves(e; kwargs...) = true
+has_adaptive_curves(
+    ::Union{DeviceLayout.Polygon, DeviceLayout.Rectangle, ClippedPolygon};
+    kwargs...
+) = false
 has_adaptive_curves(e::StyledEntity; kwargs...) = has_adaptive_curves(e.ent; kwargs...)
 has_adaptive_curves(e::AbstractVector; kwargs...) =
     any(x -> has_adaptive_curves(x; kwargs...), e)
@@ -214,10 +217,6 @@ has_adaptive_curves(e::Ellipse; Δθ=nothing, kwargs...) =
 
 # Whether an entity type is DeviceLayout's own, whose discretization DeviceLayout knows.
 _devicelayout_type(T::Type) = Base.moduleroot(parentmodule(T)) === DeviceLayout
-
-# The type of an entity, inside its styles.
-_entity_type(e) = typeof(e)
-_entity_type(e::StyledEntity) = _entity_type(e.ent)
 
 _is_adaptive(::Paths.Segment) = true
 _is_adaptive(::Paths.Straight) = false

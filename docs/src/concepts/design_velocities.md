@@ -1,5 +1,11 @@
 # [Design Velocities and Mesh Morphing](@id concept-design-velocities)
 
+!!! warning "Experimental API"
+    
+    This API may change in minor versions. Palace's support for it, the velocity tables it
+    reads and the gradients it writes, is in
+    [awslabs/palace#1127](https://github.com/awslabs/palace/pull/1127), not yet merged.
+
 Simulation-driven design adjusts a component's parameters until the simulated device meets
 its targets, for example a qubit's frequency or a coupler's capacitance. Each change to the
 parameters normally means rendering, meshing and simulating again. Two tools in
@@ -82,11 +88,13 @@ The construction has three steps:
       + Other entities, such as polygons and entity types from other packages, are
         differenced at the vertices of `to_polygons`, which must be the same points of the
         geometry at `p0 ± h`. [`SolidModels.has_adaptive_curves`](@ref) says which entities
-        sample their curves by shape, which may then only move rigidly. Entity types from
-        other packages are taken to, unless they declare a sampling that does not depend on
-        the design, such as a fixed number of steps per segment. Between vertices the field
-        is linear, so a curve that a parameter bends needs more vertices than its shape
-        does; with a fixed number of steps, the error falls as its square.
+        sample their curves by shape, which may then only move rigidly. Entity types it does
+        not know, such as those of other packages, are taken to, unless they declare a
+        sampling that does not depend on the design, such as a fixed number of steps per
+        segment. Between vertices the field is linear, so a curve that a parameter bends may
+        need more vertices than its shape: a straight part is one edge, whose velocity is
+        linear even where the curve's is not. With a fixed number of steps, that error falls
+        as the square of their number.
       + Parameters whose velocities an entity declares are not differenced (see
         [Declared velocities](#Declared-velocities)).
  2. **In-plane fields.** The rendered geometry lies on planes: those of its sheets and of
@@ -170,12 +178,11 @@ Rather than return a field that is not the derivative of the rendered geometry,
   - a moving edge crosses the window boundary;
   - a parameter moves some of the geometry on a plane in z but not the rest, or geometry
     lies within the heights to which postrendering raises geometry from a plane;
-  - other rendered geometry lies strictly inside a moving extrusion, for example because a
-    simulation area centered on the layout's bounding box moves with its extent: center it
-    on a fixed point instead;
   - nothing bounds the profile in z, in which case `zlimits` must be given.
 
-A parameter that moves nothing gives a warning and a zero velocity.
+A parameter that moves nothing gives a warning and a zero velocity. A simulation area
+centered on the layout's bounding box moves with its extent: center it on a fixed point to
+keep the domain fixed.
 
 Other geometry created by postrendering operations, such as imported parts, is not part
 of the 2D layout, so design velocities do not account for it. Keep such geometry away from
@@ -244,8 +251,8 @@ as the transpose of evaluating the velocities at the nodes:
 
 ```julia
 # X: the 3 × N positions of the nodes, and G: the 3 × N gradient of a quantity there (or
-# 3 × N × K for K quantities), as the solver writes them
-dJ = SolidModels.design_gradient(dv, X, G) # (gap = ..., width = ...)
+# 3 × N × K for K quantities), in the mesh's length unit, as the solver writes them
+dJ = SolidModels.design_gradient(dv, X, G; unit=μm) # (gap = ..., width = ...)
 ```
 
 Each node is located once on the triangulation of each plane, and the adjoint of the
