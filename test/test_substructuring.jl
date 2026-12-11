@@ -674,7 +674,7 @@ end
     [CommonTestSetup, QuietGmshSetup, SubstructuringSetup] begin
     import DeviceLayout.SolidModels: interface_group, mesh_against_interface!
 
-    # The interface file Palace (awslabs/palace#1275) wrote for the strip chip with its
+    # The interface file Palace (awslabs/palace#995) wrote for the strip chip with its
     # region split off and meshed at geometric order 1: an electrostatic offline run, the
     # substrate (11.45) and the vacuum around the metal strip (a terminal), grounded on the
     # exterior boundary. A redesign of the region meshes against it as Palace writes it.
