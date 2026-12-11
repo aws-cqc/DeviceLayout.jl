@@ -86,10 +86,11 @@ its part outside the region, which keeps the group's name, and its part inside, 
 [`SolidModels.region_group`](@ref)`(region, name)`, and removes the box's group (`render!`'s
 `post_fragment_ops`). A group with no part outside the region is removed.
 
-With `redesign=true`, for a redesign of the region, `post_fragment` first restricts the model
-to the box ([`SolidModels.restrict_to_volume!`](@ref)), so that every group is the region's.
-OpenCASCADE's intersection keeps the interfaces conformal: a surface embedded in a volume
-(such as a bridge's deck) stays embedded in the restricted volume.
+With `redesign=true`, for a redesign of the region, `post_fragment` first removes the
+entities outside the box, so that every group is the region's. The global fragmentation has
+made the model conformal with the box, so its volumes, the entities on their boundaries and
+those they embed (such as a bridge's deck) are the region's, and keep their tags and their
+groups.
 
 A volume is inside the region if it is a fragment of the box. A surface is inside if all the
 volumes it bounds are, or, if it bounds none (a surface embedded in a volume, such as a
@@ -105,8 +106,42 @@ outside, are outside, and a surface in two groups goes to the same side in both.
 function substructuring_ops(region::SubstructuringRegion; redesign=false)
     box = _region_box_group(region)
     split = (box, _split_by_region!, (region,))
-    post_fragment = redesign ? [(box, restrict_to_volume!, (box,)), split] : [split]
+    post_fragment = redesign ? [(box, _remove_outside_region!, (region,)), split] : [split]
     return (; postrender=[(box, _add_region_box!, (region,))], post_fragment)
+end
+
+# Remove the entities outside the region's box, after the global fragmentation: those not in
+# the closure of the box's volumes and of the entities they embed. No Boolean operation: the
+# entities kept keep their tags, and so their groups, and groups left without entities are
+# removed. Returns the box's volumes.
+function _remove_outside_region!(sm::SolidModel, region::SubstructuringRegion)
+    box = _region_box_group(region)
+    hasgroup(sm, box, 3) || error(
+        "the box of the substructuring region \"$(region.name)\" is not in the model: " *
+        "add its postrender operation (see `SolidModels.substructuring_ops`)"
+    )
+    keep = Set{Tuple{Int32, Int32}}()
+    stack = Tuple{Int32, Int32}[dimtags(sm[box, 3])...]
+    while !isempty(stack)
+        dt = pop!(stack)
+        (dt in keep) && continue
+        push!(keep, dt)
+        dt[1] == 0 && continue
+        append!(stack, _below(dt))
+        append!(
+            stack,
+            Tuple{Int32, Int32}[(d, t) for (d, t) in gmsh.model.mesh.getEmbedded(dt...)]
+        )
+    end
+    for dim = 3:-1:0
+        outside = [dt for dt in kernel(sm).getEntities(dim) if !(dt in keep)]
+        isempty(outside) || kernel(sm).remove(outside, false)
+    end
+    _synchronize!(sm)
+    for dim = 0:3, pg in collect(values(dimgroupdict(sm, dim)))
+        isempty(entitytags(pg)) && remove_group!(pg; remove_entities=false)
+    end
+    return dimtags(sm[box, 3])
 end
 
 function _add_region_box!(sm::SolidModel, region::SubstructuringRegion)
@@ -349,9 +384,10 @@ function substructuring_attributes(
     )
 end
 
-# Palace's interface file: a Gmsh 2.2 ASCII mesh of Γ's faces, all of one physical tag, with a
-# `$PalaceInterface` section of `key value` lines (version, model, geometric_order, order,
-# length_unit).
+# Palace's interface file: a Gmsh 2.2 ASCII mesh of Γ's faces, all of one physical tag, with
+# a `$PalaceInterface` section of `key value` lines (version, geometric_order, order,
+# length_unit), in Palace's order: its nodes numbered by their coordinates, each face from
+# its least corner and the faces by their corners, which the mesh against it follows.
 function _read_interface(path::AbstractString)
     header = Dict{String, String}()
     nodes = Dict{Int, NTuple{3, Float64}}()
@@ -389,42 +425,16 @@ function _read_interface(path::AbstractString)
         error("the interface file $path has no \$PalaceInterface section, as Palace writes")
     length(attributes) == 1 ||
         error("the faces of the interface file $path are not of one physical tag")
-    # Γ in an order of its own, so that the mesh against it is Γ's whatever the file's
-    # numbering of nodes, order of faces and their first corners (a file may follow how the
-    # offline run was partitioned): the nodes numbered by their coordinates, each face from
-    # its least corner, the faces by their corners. `mesh_against_interface!` orients them.
-    numbers = sort!(collect(keys(nodes)); by=t -> nodes[t])
-    renumbered = Dict(t => i for (i, t) in enumerate(numbers))
-    canonical = map(elements) do (type, conn)
-        n = get(_FACE_CORNERS, type, length(conn))
-        return (type, _from_least_corner([renumbered[t] for t in conn], n))
-    end
-    sort!(
-        canonical;
-        by=((type, conn),) -> (sort(conn[1:get(_FACE_CORNERS, type, 1)]), type)
-    )
+    numbers = sort!(collect(keys(nodes)))
+    index = Dict(t => i for (i, t) in enumerate(numbers))
     return (;
         version=parse(Int, header["version"]),
-        model=get(header, "model", ""),
         geometric_order=parse(Int, header["geometric_order"]),
-        order=parse(Int, header["order"]),
         length_unit=parse(Float64, header["length_unit"]),
         attribute=only(attributes),
         nodes=[nodes[t] for t in numbers],
-        elements=canonical
+        elements=[(type, [index[t] for t in conn]) for (type, conn) in elements]
     )
-end
-
-# The corners of Gmsh's triangles and quadrilaterals, of geometric order 1 and 2
-const _FACE_CORNERS = Dict(2 => 3, 3 => 4, 9 => 3, 10 => 4)
-
-# The nodes of a face of `n` corners (Gmsh's order: corners, then the second-order nodes of
-# the edges from each corner, then a quadrilateral's center) from its least corner on.
-function _from_least_corner(nodes, n)
-    k = argmin(nodes[1:n])
-    at(j) = mod1(k + j - 1, n)
-    length(nodes) == n && return [nodes[at(j)] for j = 1:n]
-    return [[nodes[at(j)] for j = 1:n]; [nodes[n + at(j)] for j = 1:n]; nodes[(2n + 1):end]]
 end
 
 # The nodes of a face of `n` corners, oriented the other way from the same first corner.
@@ -473,9 +483,9 @@ end
 
 Mesh `sm`, a redesign of `region` rendered with
 `SchematicDrivenLayout.with_region(target, record)`, against Γ as Palace discretized it, from
-its interface file `path` (`environment_interface.msh` among the offline run's outputs), and
-add the group of Γ's faces, [`SolidModels.interface_group`](@ref)`(region)`, with the file's
-tag.
+its interface file `path` (`environment_interface.msh` among the offline run's outputs, in
+μm, as the model is), and add the group of Γ's faces,
+[`SolidModels.interface_group`](@ref)`(region)`, with the file's tag.
 
 The groups of `group_tags` (with a record, the offline model's) keep their tags, and the
 others, groups the offline model lacks, are numbered above Γ's tag: Palace gives the boundary
@@ -486,23 +496,23 @@ against Γ, from [`SolidModels.substructuring_attributes`](@ref)`(sm, record)`, 
 gives the tags of the groups outside the region.
 
 Γ's CAD faces are the faces of the model's boundary that the file's faces lie on. Γ's
-points, curves and faces get the file's nodes, each curve the edges of the file's faces
-along it, and the model is meshed against them, at the geometric order of the file, so that
-Γ comes out as in the file, its second-order nodes included. The mesh is Γ's: the file's
-numbering of nodes, order of faces and their orientations, which may follow how the offline
-run was partitioned, do not change it, and Γ's faces are oriented as their CAD faces. The
-order is the file's whatever `SolidModels.mesh_order()`, which is left unchanged, with a
-message if it differs: the online run needs the file's. Γ's mesh comes first, so a model
-that has a mesh already is rejected. Γ's faces are triangles or quadrilaterals (the sides of
-a structured extrusion, along which Γ may run), against which the volume mesh has pyramids.
+points, curves and faces get the file's nodes, and each curve the edges of the file's faces
+along it: the curves bounding Γ's faces, and those a face embeds, where a feature crosses Γ
+away from its faces' edges (such as a bridge's deck). The model is meshed against them, at
+the geometric order of the file, so that Γ comes out as in the file, its second-order nodes
+included, in the file's order, and each face oriented as its CAD face. The order is the
+file's whatever `SolidModels.mesh_order()`, which is left unchanged, with a message if it
+differs: the online run needs the file's. Γ's mesh comes first, so a model that has a mesh
+already is rejected. Γ's faces are triangles or quadrilaterals (the sides of a structured
+extrusion, along which Γ may run), against which the volume mesh has pyramids.
 
-Returns `(; model, faces, triangles, quadrilaterals)`: the ID of the condensed model the file
-names, Γ's CAD faces, and its numbers of triangles and quadrilaterals.
+Returns `(; faces, triangles, quadrilaterals)`: Γ's CAD faces, and its numbers of triangles
+and quadrilaterals.
 
-Errors name the position of a mismatch: a face of the file on no face of the model's boundary,
-an edge of the file's faces on no curve of Γ (so a face of Γ the file's faces do not cover),
-a curve of Γ that the file's faces do not meet along, or a curve or point embedded in a face
-of Γ (Γ's geometry, or a feature crossing or touching Γ, differs from the offline run's).
+Errors name the position of a mismatch: a face of the file on no face of the model's
+boundary, an edge of the file's faces on no curve of Γ (so a face of Γ the file's faces do
+not cover), or a curve of Γ that the file's faces do not meet along (Γ's geometry, or a
+feature crossing or touching Γ, differs from the offline run's).
 
 !!! warning "Experimental API"
 
@@ -522,6 +532,59 @@ function mesh_against_interface!(
         "none, imposing Γ's mesh first (render the redesign again)"
     )
     iface = _read_interface(path)
+    gamma = interface_group(region)
+    order, ncorners = _check_interface(iface, path, group_tags, gamma)
+    coords(t) = iface.nodes[t]
+    elements = [nodes for (_, nodes) in iface.elements]
+    face_of = _interface_cad_faces(sm, elements, ncorners, coords, path)
+    _orient_as_cad_faces!(elements, ncorners, face_of, coords)
+    faces = unique(face_of)
+    curves, points = _interface_entities(faces)
+    box = Dict(e => gmsh.model.getBoundingBox(e...) for e in [curves; points])
+    owner = _interface_owners(elements, ncorners, face_of, [points; curves], box, coords)
+    lines = _interface_lines(
+        faces,
+        curves,
+        elements,
+        ncorners,
+        face_of,
+        owner,
+        order,
+        box,
+        coords,
+        path
+    )
+    _mesh_against!(
+        faces,
+        curves,
+        points,
+        lines,
+        owner,
+        elements,
+        ncorners,
+        face_of,
+        order,
+        coords
+    )
+    sm[gamma] = faces
+    pinned = Dict{Tuple{String, Int}, Int}(
+        (String(n), Int(d)) => t for ((n, d), t) in group_tags
+    )
+    pinned[(gamma, 2)] = iface.attribute
+    reindex_physical_groups!(sm; group_tags=pinned)
+    return (;
+        faces,
+        triangles=count(==(3), ncorners),
+        quadrilaterals=count(==(4), ncorners)
+    )
+end
+
+_position(x) = round.(x, digits=3)
+
+# Check the interface file for the model: its version, length unit, geometric order and
+# faces, and Γ's tag against the groups. Returns the geometric order and the corners of each
+# face.
+function _check_interface(iface, path, group_tags, gamma)
     iface.version == 1 ||
         error("the interface file $path is of version $(iface.version), not 1")
     isapprox(iface.length_unit, 1e-6; rtol=1e-9) || error(
@@ -539,7 +602,6 @@ function mesh_against_interface!(
         "the faces of the interface file $path are not all triangles or quadrilaterals of " *
         "geometric order $order"
     )
-    gamma = interface_group(region)
     for ((groupname, dim), tag) in group_tags
         dim == 2 &&
             groupname != gamma &&
@@ -549,29 +611,32 @@ function mesh_against_interface!(
                 "$groupname: the interface file is not of the offline model of these groups"
             )
     end
-    coords(t) = iface.nodes[t]
-    # The file's faces, by their nodes (corners first, as Gmsh orders them)
-    elements = [nodes for (_, nodes) in iface.elements]
-    ncorners = [types[type] for (type, _) in iface.elements]
-    corners_of(i) = elements[i][1:ncorners[i]]
-    position(x) = round.(x, digits=3)
+    return order, [types[type] for (type, _) in iface.elements]
+end
 
-    # Γ's CAD faces: the faces of the model's boundary that the file's faces lie on.
+# Γ's CAD face of each of the file's faces: the face of the model's boundary its center lies
+# on.
+function _interface_cad_faces(sm, elements, ncorners, coords, path)
     boundary = [
         (Int32(2), s) for (_, s) in kernel(sm).getEntities(2) if
         length(gmsh.model.getAdjacencies(2, s)[1]) == 1
     ]
     box = Dict(e => gmsh.model.getBoundingBox(e...) for e in boundary)
-    face_of = map(eachindex(elements)) do i
-        c = Tuple(sum(collect(coords(t)) for t in corners_of(i)) ./ ncorners[i])
+    return map(eachindex(elements)) do i
+        c = Tuple(
+            sum(collect(coords(t)) for t in elements[i][1:ncorners[i]]) ./ ncorners[i]
+        )
         k = findfirst(f -> _on_entity(f, box[f], c), boundary)
         isnothing(k) && error(
-            "Γ's face at $(position(c)) μm in $path is on no face of the region's boundary: " *
-            "the region's geometry at Γ differs from that of the offline run"
+            "Γ's face at $(_position(c)) μm in $path is on no face of the region's " *
+            "boundary: the region's geometry at Γ differs from that of the offline run"
         )
         return boundary[k]
     end
-    # Each face oriented as its CAD face, along its normal.
+end
+
+# Orient each of the file's faces as its CAD face, along its normal.
+function _orient_as_cad_faces!(elements, ncorners, face_of, coords)
     for i in eachindex(elements)
         a, b, c = (collect(coords(t)) for t in elements[i][1:3])
         uv = gmsh.model.getParametrization(face_of[i]..., (a .+ b .+ c) ./ 3)
@@ -579,37 +644,64 @@ function mesh_against_interface!(
         dot(cross(b .- a, c .- a), normal) < 0 &&
             (elements[i] = _reversed(elements[i], ncorners[i]))
     end
-    faces = unique(face_of)
-    # The file's faces mesh Γ's faces against their boundary curves only.
-    for f in faces
-        isempty(gmsh.model.mesh.getEmbedded(f...)) || error(
-            "Γ's face around $(position(kernel(sm).getCenterOfMass(f...))) μm embeds a " *
-            "curve or a point, of a feature that touches Γ: the region's geometry at Γ " *
-            "differs from that of the offline run"
-        )
-    end
-    curves = unique(c for f in faces for c in _below(f))
-    points = unique(p for c in curves for p in _below(c))
-    for e in [curves; points]
-        box[e] = gmsh.model.getBoundingBox(e...)
-    end
+end
 
-    # The entity of each of the file's nodes, the lowest dimension first.
+# The curves embedded in a face (where a feature crosses it away from its edges).
+_embedded_curves(f) =
+    Tuple{Int32, Int32}[(d, t) for (d, t) in gmsh.model.mesh.getEmbedded(f...) if d == 1]
+
+# The curves and points of Γ's faces: those bounding them and those they embed, with the
+# points of these curves, and the points they embed.
+function _interface_entities(faces)
+    curves = unique(
+        [
+            [c for f in faces for c in _below(f)]
+            [c for f in faces for c in _embedded_curves(f)]
+        ]
+    )
+    embedded_points = Tuple{Int32, Int32}[
+        (d, t) for f in faces for (d, t) in gmsh.model.mesh.getEmbedded(f...) if d == 0
+    ]
+    points = unique([[p for c in curves for p in _below(c)]; embedded_points])
+    return curves, points
+end
+
+# The entity of each of the file's corners: the first of `entities` (points, then curves)
+# that holds it, or else its CAD face.
+function _interface_owners(elements, ncorners, face_of, entities, box, coords)
     owner = Dict{Int, Tuple{Int32, Int32}}()
-    corners = unique(t for i in eachindex(elements) for t in corners_of(i))
-    for e in [points; curves], t in corners
+    corners = unique(t for i in eachindex(elements) for t in elements[i][1:ncorners[i]])
+    for e in entities, t in corners
         haskey(owner, t) || (_on_entity(e, box[e], coords(t)) && (owner[t] = e))
     end
-    for i in eachindex(elements), t in corners_of(i)
+    for i in eachindex(elements), t in elements[i][1:ncorners[i]]
         haskey(owner, t) || (owner[t] = face_of[i])
     end
-    # Each curve's mesh: the edges of the file's faces along it, which are the edges of only
-    # one face of the file on a CAD face (the boundary of its patch of faces). Of the curves of
-    # the CAD face that hold an edge's ends, the nearest to its middle holds the edge. An edge
-    # on none, or a curve with none, is a face of Γ the file's faces do not cover exactly.
+    return owner
+end
+
+# Each curve's mesh: the edges of the file's faces along it. A curve bounding a CAD face
+# holds edges of only one face of the file on it (the boundary of its patch of faces): of
+# the curves of the CAD face that hold an edge's ends, the nearest to its middle. A curve
+# the CAD face embeds holds edges of two of its faces, whose ends and middle are on it. An
+# edge of one face on no curve, or a curve with none, is a face of Γ the file's faces do not
+# cover exactly.
+function _interface_lines(
+    faces,
+    curves,
+    elements,
+    ncorners,
+    face_of,
+    owner,
+    order,
+    box,
+    coords,
+    path
+)
     lines = Dict{Tuple{Int32, Int32}, Set{Tuple{Int, Int}}}()
-    closure = Dict(c => Set([c; _below(c)]) for c in curves)
     for f in faces
+        bounding, embedded = _below(f), _embedded_curves(f)
+        closure = Dict(c => Set([c; _below(c)]) for c in [bounding; embedded])
         count = Dict{Tuple{Int, Int}, Int}()
         middle = Dict{Tuple{Int, Int}, NTuple{3, Float64}}()
         for i in eachindex(elements)
@@ -623,11 +715,21 @@ function mesh_against_interface!(
             end
         end
         for (edge, n) in count
-            n == 1 || continue
-            holding = [c for c in _below(f) if all(t -> owner[t] in closure[c], edge)]
+            if n > 1
+                k = findfirst(
+                    c ->
+                        all(t -> owner[t] in closure[c], edge) &&
+                            _on_entity(c, box[c], middle[edge]),
+                    embedded
+                )
+                isnothing(k) ||
+                    push!(get!(lines, embedded[k], Set{Tuple{Int, Int}}()), edge)
+                continue
+            end
+            holding = [c for c in bounding if all(t -> owner[t] in closure[c], edge)]
             isempty(holding) && error(
-                "Γ's edge at $(position(middle[edge])) μm in $path is on no curve of Γ's " *
-                "face: the region's geometry at Γ differs from that of the offline run"
+                "Γ's edge at $(_position(middle[edge])) μm in $path is on no curve of " *
+                "Γ's face: the region's geometry at Γ differs from that of the offline run"
             )
             distance(c) = sum(
                 abs2,
@@ -640,11 +742,28 @@ function mesh_against_interface!(
         haskey(lines, c) && continue
         x = gmsh.model.getValue(c..., [sum(gmsh.model.getParametrizationBounds(c...)) / 2])
         error(
-            "Γ's curve at $(position(x)) μm meets no face of the interface file $path along " *
-            "it: a feature crossing Γ, or touching it, differs from the offline run's"
+            "Γ's curve at $(_position(x)) μm meets no face of the interface file $path " *
+            "along it: a feature crossing Γ, or touching it, differs from the offline run's"
         )
     end
+    return lines
+end
 
+# Mesh the model against Γ: its points and curves get the file's nodes and edges, its faces
+# the file's faces, and the rest is meshed against them, at the file's geometric order.
+function _mesh_against!(
+    faces,
+    curves,
+    points,
+    lines,
+    owner,
+    elements,
+    ncorners,
+    face_of,
+    order,
+    coords
+)
+    corners_of(i) = elements[i][1:ncorners[i]]
     options = Dict(
         k => get_gmsh_number(k) for
         k in ("Mesh.ElementOrder", "Mesh.MeshOnlyEmpty", "Mesh.SecondOrderIncomplete")
@@ -692,18 +811,7 @@ function mesh_against_interface!(
             set_gmsh_option(k, v)
         end
     end
-    sm[gamma] = faces
-    pinned = Dict{Tuple{String, Int}, Int}(
-        (String(n), Int(d)) => t for ((n, d), t) in group_tags
-    )
-    pinned[(gamma, 2)] = iface.attribute
-    reindex_physical_groups!(sm; group_tags=pinned)
-    return (;
-        model=iface.model,
-        faces,
-        triangles=count(==(3), ncorners),
-        quadrilaterals=count(==(4), ncorners)
-    )
+    return nothing
 end
 
 # The edges of a face of `n` corners, as (corner, corner, second-order node) in Gmsh's order

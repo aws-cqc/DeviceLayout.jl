@@ -17,10 +17,9 @@ Fields:
   - `region`: the [`SolidModels.SubstructuringRegion`](@ref);
   - `group_tags`: the tags of the offline model's physical groups, as
     [`SolidModels.physical_group_tags`](@ref) gives them;
-  - `mesh_order`, `mesh_scale`, `mesh_grading`: the mesh settings of the offline render, for
-    the record (the redesign's are its script's, and
-    [`SolidModels.mesh_against_interface!`](@ref) meshes Γ at the interface file's geometric
-    order);
+  - `mesh_order`, `mesh_scale`, `mesh_grading`: the mesh settings of the offline render (the
+    redesign's are its script's: [`SolidModels.mesh_against_interface!`](@ref) meshes it at
+    the interface file's geometric order, and with the record warns of other mesh sizes);
   - `technology`: the parameters of the target's technology, as strings;
   - `operations`: the target's operations and layer roles, which shape the 3D model beyond
     its layout and technology, as strings (see [`SchematicDrivenLayout.check_design!`](@ref));
@@ -144,16 +143,26 @@ function with_region(target::SolidModelTarget, record::DesignRecord)
     )
 end
 
-SolidModels.mesh_against_interface!(
+function SolidModels.mesh_against_interface!(
     sm::SolidModel,
     record::DesignRecord,
     path::AbstractString
-) = SolidModels.mesh_against_interface!(
-    sm,
-    record.region,
-    path;
-    group_tags=record.group_tags
 )
+    # Other mesh sizes than the offline render's change the mesh of the region beyond the
+    # redesign, and its result with it.
+    scale, grading = SolidModels.mesh_scale(), SolidModels.mesh_grading_default()
+    (isapprox(scale, record.mesh_scale) && isapprox(grading, record.mesh_grading)) ||
+        @warn "mesh_against_interface!: the redesign is meshed at mesh scale $scale and " *
+              "grading $grading, the offline model at $(record.mesh_scale) and " *
+              "$(record.mesh_grading): the mesh of the region differs from the offline " *
+              "run's beyond the redesign"
+    return SolidModels.mesh_against_interface!(
+        sm,
+        record.region,
+        path;
+        group_tags=record.group_tags
+    )
+end
 
 SolidModels.substructuring_attributes(sm::SolidModel, record::DesignRecord) =
     SolidModels.substructuring_attributes(sm, record.region; environment=record.group_tags)

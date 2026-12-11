@@ -56,10 +56,8 @@
 
     # Γ as Palace writes it: the offline mesh's faces of Γ (triangles or quadrilaterals, of the
     # mesh's order), with `attribute`, the one Palace gives Γ, above those it generates at
-    # material interfaces. With `scramble`, as another partition of the offline run could:
-    # the nodes numbered otherwise, the faces in another order, from another corner, and
-    # every other face reversed.
-    function write_interface(path, sm, region; attribute=42, scramble=false)
+    # material interfaces. With `reverse`, every other face is oriented the other way.
+    function write_interface(path, sm, region; attribute=42, reverse=false)
         nodes = Dict{Int, Vector{Float64}}()
         elements = Tuple{Int, Vector{Int}}[]
         for f in interface_faces(sm, region)
@@ -74,28 +72,21 @@
                 end
             end
         end
-        if scramble
-            number = Dict(n => 10^6 - n for n in keys(nodes))
-            nodes = Dict(number[n] => x for (n, x) in nodes)
-            elements = map(enumerate(reverse(elements))) do (i, (type, e))
-                e, nc = [number[n] for n in e], type in (2, 9) ? 3 : 4
-                mids, rest = e[(nc + 1):min(end, 2nc)], e[(2nc + 1):end]
-                corners = [e[2:nc]; e[1]]  # from the second corner
-                isempty(mids) || (mids = [mids[2:nc]; mids[1]])
-                if iseven(i)  # reversed
-                    corners = [corners[1]; reverse(corners[2:nc])]
-                    isempty(mids) || (mids = [mids[nc]; reverse(mids[1:(nc - 1)])])
-                end
+        if reverse
+            elements = map(enumerate(elements)) do (i, (type, e))
+                iseven(i) || return (type, e)
+                nc = type in (2, 9) ? 3 : 4
+                corners, mids, rest =
+                    e[1:nc], e[(nc + 1):min(end, 2nc)], e[(2nc + 1):end]
+                corners = [corners[1]; Base.reverse(corners[2:nc])]
+                isempty(mids) || (mids = [mids[nc]; Base.reverse(mids[1:(nc - 1)])])
                 return (type, [corners; mids; rest])
             end
         end
         order = first(elements)[1] in (2, 3) ? 1 : 2
         open(path, "w") do io
             println(io, "\$MeshFormat\n2.2 0 8\n\$EndMeshFormat")
-            println(
-                io,
-                "\$PalaceInterface\nversion 1\nmodel 0123abcd\ngeometric_order $order"
-            )
+            println(io, "\$PalaceInterface\nversion 1\ngeometric_order $order")
             println(io, "order 1\nlength_unit 1e-06\n\$EndPalaceInterface")
             println(io, "\$Nodes\n$(length(nodes))")
             for (n, x) in sort!(collect(nodes))
@@ -387,8 +378,8 @@ end
             @test conforming(dimtags(offline["region/deck", 2]))
             interface_path = joinpath(tdir, "environment_interface_$order.msh")
             elements, _ = write_interface(interface_path, offline, region)
-            scrambled_path = joinpath(tdir, "environment_interface_scrambled_$order.msh")
-            write_interface(scrambled_path, offline, region; scramble=true)
+            reversed_path = joinpath(tdir, "environment_interface_reversed_$order.msh")
+            write_interface(reversed_path, offline, region; reverse=true)
             frozen = elements_of(interface_faces(offline, region))
 
             redesign(neighborhood) = begin
@@ -412,11 +403,23 @@ end
                     @test measure(near, groupname, dim) ≈ measure(whole, groupname, dim)
                 end
             end
-            sm = redesign(true)
+            # Restricted to the region by removing the entities outside it, without Boolean
+            # operations: Gmsh warns of no entity removed twice, as the pieces of a cut by
+            # the box were.
+            verbosity = SolidModels.get_gmsh_number("General.Verbosity")
+            gmsh.logger.start()
+            SolidModels.set_gmsh_option("General.Verbosity", 2)
+            sm = try
+                redesign(true)
+            finally
+                SolidModels.set_gmsh_option("General.Verbosity", verbosity)
+            end
+            messages = gmsh.logger.get()
+            gmsh.logger.stop()
+            @test !any(contains("Unknown OpenCASCADE entity"), messages)
             # Restricted to the region, the deck stays embedded in its vacuum.
             @test embedded_in_region(sm, "region/deck")
             result = mesh_against_interface!(sm, record, interface_path)
-            @test result.model == "0123abcd"
             @test length(result.faces) == 10
             @test result.triangles == length(elements)
             @test elements_of(dimtags(sm[interface_group(region), 2])) == frozen
@@ -451,7 +454,8 @@ end
             @test !haskey(offline_attrs.groups, "pad")
             @test !haskey(attrs.groups, "interface")
 
-            # The mesh is Γ's whatever the file's numbering, order and orientations.
+            # Each of Γ's faces is oriented as its CAD face, whatever the file's
+            # orientations.
             meshed(path) = begin
                 sm = redesign(true)
                 mesh_against_interface!(sm, record, path)
@@ -463,7 +467,7 @@ end
                     SolidModels.physical_group_tags(sm)
                 )
             end
-            @test meshed(scrambled_path) == meshed(interface_path)
+            @test meshed(reversed_path) == meshed(interface_path)
         end
     end
 
@@ -524,6 +528,25 @@ end
         @test SolidModels.mesh_order() == 1
         types = Set(t for f in result.faces for t in gmsh.model.mesh.getElements(f...)[1])
         @test types == Set([9])  # 6-node triangles
+        # Meshed at another mesh scale than the offline model, with a warning.
+        scale = SolidModels.mesh_scale()
+        rescaled = SolidModel("rescaled"; overwrite=true)
+        SolidModels.mesh_order(2)
+        render!(
+            rescaled,
+            chip(redesign=true),
+            with_region(deck_target, record);
+            neighborhood=true
+        )
+        SolidModels.mesh_scale(2 * scale)
+        try
+            @test_logs (:warn, r"meshed at mesh scale") match_mode = :any begin
+                mesh_against_interface!(rescaled, record, interface_path)
+            end
+        finally
+            SolidModels.mesh_scale(scale)
+        end
+        gmsh.model.set_current(SolidModels.name(sm))
         # A model with a mesh already, against which Γ's could not be imposed
         @test_throws "has a mesh already" mesh_against_interface!(
             sm,
@@ -555,6 +578,139 @@ end
         )
     end
     SolidModels.mesh_order(1)
+end
+
+@testitem "A feature crossing Γ away from its faces' edges" setup =
+    [CommonTestSetup, QuietGmshSetup, SubstructuringSetup] begin
+    import DeviceLayout.SolidModels: interface_group, mesh_against_interface!
+
+    # A deck floating in the vacuum (as a bridge's) across the region's face at x = 100 μm,
+    # away from the face's edges: its edge there is a curve embedded in Γ's face, offline as
+    # in a redesign, which gets the interface file's edges along it.
+    deck_tech = ProcessTechnology(
+        (; sim=GDSMeta(1), chip=GDSMeta(2), metal=GDSMeta(3), deck=GDSMeta(4)),
+        (; height=(; sim=-200μm, deck=50μm), thickness=(; sim=500μm, chip=200μm))
+    )
+    deck_target = SolidModelTarget(
+        deck_tech;
+        bounding_layers=[:sim],
+        substrate_layers=[:chip],
+        postrender_ops=[
+            ("substrate", SolidModels.union_geom!, ("chip_extrusion", 3)),
+            ("vacuum", SolidModels.difference_geom!, ("sim_extrusion", "substrate", 3, 3))
+        ],
+        retained_physical_groups=[
+            ("substrate", 3),
+            ("vacuum", 3),
+            ("metal", 2),
+            ("deck", 2)
+        ]
+    )
+    function chip()
+        sch = strip_schematic(TestLogger())
+        render!(
+            sch.coordinate_system,
+            Rectangle(40μm, 20μm) + Point(80μm, -70μm),
+            SemanticMeta(:deck)
+        )
+        return sch
+    end
+    # Whether the triangles of the given faces are faces of the mesh's tetrahedra.
+    function conforming(faces)
+        tetfaces = Set{Any}()
+        for (_, t) in gmsh.model.getEntities(3)
+            types, _, conn = gmsh.model.mesh.getElements(3, t)
+            for (type, c) in zip(types, conn)
+                npe = gmsh.model.mesh.getElementProperties(type)[4]
+                for i = 1:npe:length(c), f in ((1, 2, 3), (1, 2, 4), (1, 3, 4), (2, 3, 4))
+                    push!(tetfaces, Tuple(sort(c[i - 1 .+ collect(f)])))
+                end
+            end
+        end
+        return all(faces) do f
+            types, _, conn = gmsh.model.mesh.getElements(f...)
+            return all(zip(types, conn)) do (type, c)
+                npe = gmsh.model.mesh.getElementProperties(type)[4]
+                return all(i -> Tuple(sort(c[i:(i + 2)])) in tetfaces, 1:npe:length(c))
+            end
+        end
+    end
+    region = SubstructuringRegion(centered(Rectangle(200μm, 200μm)), (-100μm, 100μm))
+
+    for order in (2, 1)
+        @testset "geometric order $order" begin
+            offline = SolidModel("crossing"; overwrite=true)
+            SolidModels.mesh_order(order)
+            sch = chip()
+            render!(offline, sch, with_region(deck_target, region); strict=:warn)
+            record_path = joinpath(tdir, "crossing_design_$order.json")
+            write_design_record(record_path, sch, offline, deck_target, region)
+            record = DesignRecord(record_path)
+            faces = interface_faces(offline, region)
+            @test count(f -> !isempty(gmsh.model.mesh.getEmbedded(f...)), faces) == 1
+            gmsh.model.mesh.generate(3)
+            interface_path = joinpath(tdir, "crossing_interface_$order.msh")
+            write_interface(interface_path, offline, region)
+            frozen = elements_of(faces)
+
+            sm = SolidModel("crossing_redesign"; overwrite=true)
+            SolidModels.mesh_order(order)
+            render!(
+                sm,
+                chip(),
+                with_region(deck_target, record);
+                neighborhood=true,
+                strict=:warn
+            )
+            mesh_against_interface!(sm, record, interface_path)
+            @test elements_of(dimtags(sm[interface_group(region), 2])) == frozen
+            @test conforming(dimtags(sm["region/deck", 2]))
+        end
+    end
+    SolidModels.mesh_order(1)
+end
+
+@testitem "Palace's interface file" setup =
+    [CommonTestSetup, QuietGmshSetup, SubstructuringSetup] begin
+    import DeviceLayout.SolidModels: interface_group, mesh_against_interface!
+
+    # The interface file Palace (awslabs/palace#1275) wrote for the strip chip with its
+    # region split off and meshed at geometric order 1: an electrostatic offline run, the
+    # substrate (11.45) and the vacuum around the metal strip (a terminal), grounded on the
+    # exterior boundary. A redesign of the region meshes against it as Palace writes it.
+    region = SubstructuringRegion(centered(Rectangle(200μm, 200μm)), (-100μm, 100μm))
+    offline, sch = render_with_region(region)
+    record_path = joinpath(tdir, "strip_design.json")
+    write_design_record(record_path, sch, offline, target, region)
+    record = DesignRecord(record_path)
+    path = joinpath(@__DIR__, "substructuring_strip_interface.msh")
+    sm = SolidModel("strip_redesign"; overwrite=true)
+    SolidModels.mesh_order(1)
+    render!(
+        sm,
+        strip_schematic(TestLogger()),
+        with_region(target, record);
+        neighborhood=true
+    )
+    result = mesh_against_interface!(sm, record, path)
+    lines = readlines(path)
+    i = findfirst(==("\$Nodes"), lines)
+    nodes = [
+        parse.(Float64, split(l)[2:4]) for
+        l in lines[(i + 2):(i + 1 + parse(Int, lines[i + 1]))]
+    ]
+    @test result.triangles == parse(Int, lines[findfirst(==("\$Elements"), lines) + 1])
+    @test SolidModels.physical_group_tags(sm)[(interface_group(region), 2)] == 40
+    # Γ's nodes are the file's.
+    key(x) = Tuple(round.(Int, x .* 1e6))
+    gamma = Set{Any}()
+    for f in dimtags(sm[interface_group(region), 2])
+        _, _, conn = gmsh.model.mesh.getElements(f...)
+        for c in conn, n in c
+            push!(gamma, key(gmsh.model.mesh.getNode(n)[1]))
+        end
+    end
+    @test gamma == Set(key(x) for x in nodes)
 end
 
 @testitem "Quadrilateral faces of Γ" setup =
