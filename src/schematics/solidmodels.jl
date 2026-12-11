@@ -316,7 +316,8 @@ end
 const _COMPONENT_FRAGMENT_MODES = (:global, :near)
 
 """
-    component_solidmodel_ops(sch::Schematic, target::Target; fragment=:global)
+    component_solidmodel_ops(sch::Schematic, target::Target; fragment=:global,
+        include_node=Returns(true))
         -> (; postrender, post_fragment)
 
 Collect the import operations of the `SolidModelComponent`s in `sch` at their solved global
@@ -325,9 +326,14 @@ operation, which reads the file once and places a copy per instance. With `fragm
 they all go in `postrender`.
 With `fragment=:near` they go in `post_fragment`, followed by one
 [`SolidModels.fragment_near!`](@ref) over all of them, so every part is in place before any
-is fragmented.
+is fragmented. A component is left out if `include_node` is false for its top-level node.
 """
-function component_solidmodel_ops(sch::Schematic, target::Target; fragment=:global)
+function component_solidmodel_ops(
+    sch::Schematic,
+    target::Target;
+    fragment=:global,
+    include_node=Returns(true)
+)
     fragment in _COMPONENT_FRAGMENT_MODES || throw(
         ArgumentError(
             "component_fragment must be one of $(_COMPONENT_FRAGMENT_MODES), got $(repr(fragment))"
@@ -338,6 +344,7 @@ function component_solidmodel_ops(sch::Schematic, target::Target; fragment=:glob
         # the node ids along that path joined by "." as in `add_graph!`.
         path = idx isa Tuple ? idx : (idx,)
         nodes = getpath(sch.graph, path...)
+        include_node(first(nodes)) || return nothing
         c = component(nodes[end])
         _isignored(target, c.meta) && return nothing
         id = join((n.id for n in nodes), ".")
@@ -371,7 +378,8 @@ end
 # Keyword arguments that `render!(sm, sch, target)` consumes itself rather than passing on.
 _without_schematic_options(kw) = (;
     (
-        k => v for (k, v) in pairs(kw) if !(k in (:post_fragment_ops, :component_fragment))
+        k => v for (k, v) in pairs(kw) if
+        !(k in (:post_fragment_ops, :component_fragment, NODE_SELECTION_KEYWORDS...))
     )...
 )
 
@@ -461,9 +469,25 @@ function _map_meta_fn(target::SolidModelTarget)
 end
 
 """
-    render!(sm::SolidModel, sch::Schematic, target::Target; strict=:error, kwargs...)
+    render!(sm::SolidModel, sch::Schematic, target::Target; strict=:error,
+        only_nodes=get(target.rendering_options, :only_nodes, []),
+        ignore_nodes=get(target.rendering_options, :ignore_nodes, []), kwargs...)
 
 Render `sch` to `sm`, using rendering settings from `target`.
+
+`only_nodes` and `ignore_nodes` select which nodes of `sch.graph` are rendered, as in
+[`render!(cs, sch, target::LayoutTarget)`](@ref render!(::SchematicDrivenLayout.AbstractCoordinateSystem, ::SchematicDrivenLayout.Schematic, ::SchematicDrivenLayout.LayoutTarget)).
+In addition:
+
+  - The `SolidModelComponent`s of nodes that aren't selected are not imported.
+  - Indexed layers are numbered over the whole schematic, so a selected node's entities
+    have the same indices as in a full render.
+  - The first render that indexes a layer builds the geometry of every node, selected or
+    not, so an error in an unselected node's geometry fails that render unless `strict=:no`.
+  - The target's operations, retained groups and bounding layers are applied as in a full
+    render. An operation on a group that the selection leaves out logs as it would for a
+    schematic without that geometry, and an error it logs fails the render unless
+    `strict=:no`.
 
 The `strict` keyword should be `:error`, `:warn`, or `:no`.
 
@@ -512,10 +536,19 @@ conformal with the rest of the model:
 A large part that is already conformal inside can be imported faster by hand: an [`SolidModels.import_solid!`](@ref) in `post_fragment_ops`, followed by a
 `fragment_near!` of the parts that touch it rather than of the large part itself.
 """
-function render!(sm::SolidModel, sch::Schematic, target::Target; strict=:error, kwargs...)
+function render!(
+    sm::SolidModel,
+    sch::Schematic,
+    target::Target;
+    strict=:error,
+    only_nodes=get(target.rendering_options, :only_nodes, []),
+    ignore_nodes=get(target.rendering_options, :ignore_nodes, []),
+    kwargs...
+)
     sch.checked[] || error(
         "cannot render an unchecked Schematic. Run check!(sch::Schematic), or override by setting sch.checked[] = true (not recommended!)"
     )
+    include_node = node_inclusion(sch, only_nodes, ignore_nodes)
     DeviceLayout.reset_render_kwarg_warnings!()
     # The target's rendering options carry their own `retained_physical_groups`, which win
     # over the field, so the overlap check reads the list from the options the render gets.
@@ -525,6 +558,8 @@ function render!(sm::SolidModel, sch::Schematic, target::Target; strict=:error, 
         _without_schematic_options(target.rendering_options)
     )
     reopen_logfile(sch, :render_solidmodel)
+    # Reset so that `strict` judges only this render, not an earlier one of `sch`
+    delete!(sch.logger.max_level_logged, :render_solidmodel)
     try
         with_logger(sch.logger) do
             with_geometry_resolution_context() do
@@ -541,7 +576,8 @@ function render!(sm::SolidModel, sch::Schematic, target::Target; strict=:error, 
                         kwargs,
                         :component_fragment,
                         get(target.rendering_options, :component_fragment, :global)
-                    )
+                    ),
+                    include_node
                 )
                 # Finish assembling postrender operations: extrusions, imported component
                 # solids, target-specific actions, and intersections with the rendered volume.
@@ -560,7 +596,7 @@ function render!(sm::SolidModel, sch::Schematic, target::Target; strict=:error, 
                 )
                 return render!(
                     sm,
-                    sch.coordinate_system;
+                    selected_coordinate_system(sch, include_node);
                     zmap=Base.Fix1(layer_z, target),
                     postrender_ops=postrender_ops,
                     post_fragment_ops=post_fragment_ops,
@@ -718,7 +754,9 @@ _push_z!(zs, z) = any(==(z), zs) ? zs : push!(zs, z)
 
 """
     render_conformal!(sm::SolidModel, sch::Schematic, target::SolidModelTarget;
-        strict=:error, context=SolidModels.ConformalRenderContext(), kwargs...)
+        strict=:error, context=SolidModels.ConformalRenderContext(),
+        only_nodes=get(target.rendering_options, :only_nodes, []),
+        ignore_nodes=get(target.rendering_options, :ignore_nodes, []), kwargs...)
 
 Render `sch` to `sm` using `target`, as [`render!`](@ref)`(sm, sch, target)` does, but through
 the conformal render: shared boundaries resolve to a single OpenCASCADE curve through an
@@ -748,11 +786,12 @@ edge cache rather than a fragment pass.
       - The emitted groups must not overlap, as
         [`SolidModels.render_conformal!`](@ref)`(sm, cs)` requires.
 
-The target's layers, levels, indices, `rendering_options` and physical-group names are used
-as in `render!`. Each element is converted with `to_primitives` and the rendering options, as
-in `render!`, so optional styles resolve the same way: with `simulation=true`,
-fabrication-only elements (`not_simulated`) are dropped. The 2D geometry is formed from these
-primitives by the target's `prerender_ops` instead of its `postrender_ops`:
+The target's layers, levels, indices, `rendering_options` and physical-group names, and the
+keywords `only_nodes` and `ignore_nodes`, are used as in `render!`. Each element is converted
+with `to_primitives` and the rendering options, as in `render!`, so optional styles resolve
+the same way: with `simulation=true`, fabrication-only elements (`not_simulated`) are
+dropped. The 2D geometry is formed from these primitives by the target's `prerender_ops`
+instead of its `postrender_ops`:
 [`union_geom2d!`](@ref) and [`difference_geom2d!`](@ref) operations on 2D groups, authored
 like `postrender_ops` but run before emission. Shared boundaries between groups are then
 noded with [`split_t_junctions!`](@ref), self-touching contours are split with
@@ -776,20 +815,25 @@ function SolidModels.render_conformal!(
     target::SolidModelTarget;
     strict=:error,
     context::SolidModels.ConformalRenderContext=SolidModels.ConformalRenderContext(),
+    only_nodes=get(target.rendering_options, :only_nodes, []),
+    ignore_nodes=get(target.rendering_options, :ignore_nodes, []),
     kwargs...
 )
     sch.checked[] || error(
         "cannot render an unchecked Schematic. Run check!(sch::Schematic), or override by setting sch.checked[] = true (not recommended!)"
     )
+    include_node = node_inclusion(sch, only_nodes, ignore_nodes)
     DeviceLayout.reset_render_kwarg_warnings!()
     reopen_logfile(sch, :render_solidmodel)
+    # Reset so that `strict` judges only this render, not an earlier one of `sch`
+    delete!(sch.logger.max_level_logged, :render_solidmodel)
     try
         with_logger(sch.logger) do
             with_geometry_resolution_context() do
                 for ly in indexed_layers(target)
                     !haskey(sch.index_dict, ly) && index_layer!(sch::Schematic, ly)
                 end
-                return _render_conformal!(sm, sch, target; context, kwargs...)
+                return _render_conformal!(sm, sch, target; context, include_node, kwargs...)
             end
         end
     finally
@@ -798,7 +842,7 @@ function SolidModels.render_conformal!(
     return check_render_strict(sch, strict, :render_solidmodel)
 end
 
-function _render_conformal!(sm, sch, target; context, kwargs...)
+function _render_conformal!(sm, sch, target; context, include_node, kwargs...)
     ropts = merge(
         _without_schematic_options(kwargs),
         _without_schematic_options(target.rendering_options)
@@ -807,14 +851,14 @@ function _render_conformal!(sm, sch, target; context, kwargs...)
         @warn "render_conformal!: the target has `postrender_ops` but no `prerender_ops`, " *
               "so the groups its `postrender_ops` form (such as the metal) are not rendered."
     end
-    component_ops = component_solidmodel_ops(sch, target)
+    component_ops = component_solidmodel_ops(sch, target; include_node)
     if !isempty(component_ops.postrender) || !isempty(component_ops.post_fragment)
         @warn "render_conformal!: the schematic has `SolidModelComponent` parts, which the " *
               "2D conformal render doesn't import."
     end
     mapf = _map_meta_fn(target)
     zmap = Base.Fix1(layer_z, target)
-    flat = flatten(sch.coordinate_system)
+    flat = flatten(selected_coordinate_system(sch, include_node))
     T = coordinatetype(flat)
     # Elements that render to a group, for sampling mesh sizes as `render!` does
     mapped = CoordinateSystem{T}(uniquename("render_conformal"))

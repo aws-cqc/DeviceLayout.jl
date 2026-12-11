@@ -22,6 +22,10 @@ The format of this changelog is based on
     default). With `dim=2` or `dim=1`, it imprints surfaces or curves, such as a port face,
     into a model that is already conformal, and every group keeps its entities
     ([#390](https://github.com/aws-cqc/DeviceLayout.jl/issues/390)).
+  - `render!` and `render_conformal!` of a `Schematic` take `only_nodes` and `ignore_nodes`
+    keywords that render part of a schematic, for example to simulate one qubit and its
+    readout, with each node where it is in the full layout. A target's `rendering_options`
+    can also give them ([#9](https://github.com/aws-cqc/DeviceLayout.jl/issues/9)).
 
 ### Changed
 
@@ -104,6 +108,8 @@ The format of this changelog is based on
     BSpline on the same end vertices, however far apart they were, so a face bounded by both
     could have zero area. They now merge only if their midpoints are within
     `vertex_merge_atol`.
+  - A schematic `render!` or `render_conformal!` no longer throws under `strict` because an
+    earlier render of the same schematic logged an error.
 
 ### Deprecated
 

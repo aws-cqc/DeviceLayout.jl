@@ -9,7 +9,12 @@ using Unitful
 using DeviceLayout
 using DeviceLayout: Coordinate, GDSMeta, nm, μm, ustrip, element_metadata, elements
 using DeviceLayout.SchematicDrivenLayout:
-    Schematic, check_render_strict, close_logfile, reopen_logfile
+    Schematic,
+    check_render_strict,
+    close_logfile,
+    node_inclusion,
+    reopen_logfile,
+    selected_coordinate_system
 using ..SolidModels
 using ..SolidModels: SolidModel, STP_UNIT, _stp_float, _stp_length
 
@@ -58,9 +63,11 @@ _qualified(m::DeviceLayout.Meta, ::String) = m
 # Qualify locator names on placement-specific metadata copies under each graph node. The
 # node id applies recursively within its component geometry, while child graph nodes
 # receive their own. This implements the v1 top-level prefix contract.
-function _qualify_locator_names!(sch::Schematic)
+# Nodes for which `include_node` is false are skipped, so that their geometry isn't resolved.
+function _qualify_locator_names!(sch::Schematic, include_node=Returns(true))
     ref_to_node_id = IdDict{Any, String}(ref => node.id for (node, ref) in sch.ref_dict)
     for (node, node_ref) in sch.ref_dict
+        include_node(node) || continue
         node_cs = structure(node_ref)
         metadata = element_metadata(node_cs)
         for i in eachindex(metadata)
@@ -96,6 +103,10 @@ metadata (physical groups, layers, and selections).
     Default is `true`.
   - `select_ports`: If `false`, skip selecting surfaces marked by `LumpedPort` or `WavePort`
     locators. Default is `true`.
+  - `only_nodes`, `ignore_nodes`: Select which nodes of `sch.graph` are rendered, as in
+    [`render!(cs, sch, target::LayoutTarget)`](@ref render!(::SchematicDrivenLayout.AbstractCoordinateSystem, ::SchematicDrivenLayout.Schematic, ::SchematicDrivenLayout.LayoutTarget)),
+    except that this target has no `rendering_options` to give them. Default is `[]` for
+    both, which renders every node.
   - `strict`: `:error`, `:warn`, or `:no`. With `:error`, throw an error if any errors were
     logged while building component geometries, rendering geometries to `sm`, or selecting
     locators. With `:warn`, also throw if any warnings were logged. With `:no`, any component
@@ -111,9 +122,12 @@ function render!(
     select_terminals::Bool=true,
     select_tagged_surfaces::Bool=true,
     select_ports::Bool=true,
+    only_nodes=[],
+    ignore_nodes=[],
     kwargs...
 )
     sch.checked[] || error("cannot render an unchecked Schematic. Run check!(sch) first.")
+    include_node = node_inclusion(sch, only_nodes, ignore_nodes)
 
     # Prefixing mutates only a disposable schematic copy; the caller's schematic and
     # component geometry caches remain unchanged.
@@ -133,9 +147,12 @@ function render!(
         metadata = with_logger(sch.logger) do
             # Prefix placement names and flatten once under the same recovery scope so
             # geometry failures are logged once and strict=:no can continue.
-            flat = DeviceLayout.SchematicDrivenLayout.with_geometry_resolution_context() do
-                    _qualify_locator_names!(sch_copy)
-                    return DeviceLayout.flatten(sch_copy.coordinate_system)
+            flat =
+                DeviceLayout.SchematicDrivenLayout.with_geometry_resolution_context() do
+                    _qualify_locator_names!(sch_copy, include_node)
+                    return DeviceLayout.flatten(
+                        selected_coordinate_system(sch_copy, include_node)
+                    )
                 end
             # The flat geometry is the canonical stream of placed annotations.
             locators = resolve_locators(flat, target.stack)
