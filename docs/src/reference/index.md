@@ -29,6 +29,7 @@ Docstrings are split up over a few pages:
 - [Path API](path_api.md)
 - [Schematic-Driven Design API](schematic_api.md)
 - [Experimental Solid Model API](solidmodels_experimental_api.md)
+- [Experimental Substructuring API](substructuring_api.md)
 - [ParameterSet API Reference](parameter_set_api.md)
 - [Shape Library](shapes.md)
 
@@ -69,3 +70,5 @@ Or jump straight to a particular topic:
 ### Solid Models
 
 - [SolidModels](@ref api-solidmodels) — 3D geometry, physical groups, postrendering, and meshing
+- [Substructuring](@ref substructuring-api) — a region split off a model, design records, and
+  redesigns meshed against the interface (experimental)

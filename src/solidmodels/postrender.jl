@@ -1,4 +1,20 @@
 ######## Postrendering
+# An operation reports a group it needs but the model lacks as an error, except in a render of
+# part of a model (`render!` with `neighborhood`), which leaves some of a target's operations
+# without their groups, as expected there: it then adds the message to the render's list,
+# which the render summarizes. The list is task-local rather than passed down, so that the
+# operations, among them users' own, keep their signatures.
+function _absent_group_error(message)
+    skipped = get(task_local_storage(), :_partial_render, nothing)
+    if skipped isa Vector{String}
+        push!(skipped, message)
+        @debug message
+    else
+        @error message
+    end
+    return nothing
+end
+
 function _postrender!(
     sm::SolidModel,
     operations;
@@ -325,7 +341,9 @@ function translate!(group, dx, dy, dz; copy=true)
 end
 function translate!(sm::SolidModel, groupname, dx, dy, dz, groupdim=2; copy=true)
     if !hasgroup(sm, groupname, groupdim)
-        @error "translate!(sm, $groupname, $dx, $dy, $dz, $groupdim; copy=$copy): ($groupname, $groupdim) is not a physical group."
+        _absent_group_error(
+            "translate!(sm, $groupname, $dx, $dy, $dz, $groupdim; copy=$copy): ($groupname, $groupdim) is not a physical group."
+        )
         return Tuple{Int32, Int32}[]
     end
     return translate!(sm[groupname, groupdim], dx, dy, dz; copy=copy)
@@ -384,7 +402,9 @@ function revolve!(g::AbstractPhysicalGroup, x, y, z, ax, ay, az, θ)
 end
 function revolve!(sm::SolidModel, groupname, groupdim, args...)
     if !hasgroup(sm, groupname, groupdim)
-        @error "revolve!(sm, $groupname, $groupdim, $args): ($groupname, $groupdim) is not a physical group."
+        _absent_group_error(
+            "revolve!(sm, $groupname, $groupdim, $args): ($groupname, $groupdim) is not a physical group."
+        )
         return Tuple{Int32, Int32}[]
     end
     return revolve!(sm[groupname, groupdim], args...)
@@ -504,7 +524,9 @@ function union_geom!(
         @info "union_geom!(sm, $object, $tool, $d1, $d2): ($tool, $d2) is not a physical group, using only ($object, $d1)."
         return union_geom!(sm[object, d1], sm[object, d1]; kwargs..., remove_tool=false)
     elseif !hasgroup(sm, object, d1) && !hasgroup(sm, tool, d2)
-        @error "union_geom!(sm, $object, $tool, $d1, $d2): ($object, $d1) and ($tool, $d2) are not physical groups."
+        _absent_group_error(
+            "union_geom!(sm, $object, $tool, $d1, $d2): ($object, $d1) and ($tool, $d2) are not physical groups."
+        )
         return Tuple{Int32, Int32}[]
     else
         return union_geom!(sm[object, d1], get(sm, tool, d2, sm[object, d1]); kwargs...)
@@ -523,7 +545,9 @@ function union_geom!(
 )
     # Check if there's only one dimtag in this group -- if so can skip!
     if !hasgroup(sm, object, d)
-        @error "union_geom!(sm, $object, $d): ($object, $d) is not a physical group."
+        _absent_group_error(
+            "union_geom!(sm, $object, $d): ($object, $d) is not a physical group."
+        )
     else
         dt = dimtags(sm[object, d])
         if length(dt) <= 1
@@ -658,10 +682,14 @@ function intersect_geom!(
     kwargs...
 )
     if !hasgroup(sm, object, d1)
-        @error "intersect_geom!(sm, $object, $tool, $d1, $d2): ($object, $d1) is not a physical group."
+        _absent_group_error(
+            "intersect_geom!(sm, $object, $tool, $d1, $d2): ($object, $d1) is not a physical group."
+        )
         return Tuple{Int32, Int32}[]
     elseif !hasgroup(sm, tool, d2)
-        @error "intersect_geom!(sm, $object, $tool, $d1, $d2): ($tool, $d2) is not a physical group."
+        _absent_group_error(
+            "intersect_geom!(sm, $object, $tool, $d1, $d2): ($tool, $d2) is not a physical group."
+        )
         return Tuple{Int32, Int32}[]
     end
     return intersect_geom!(sm[object, d1], sm[tool, d2]; kwargs...)
@@ -729,15 +757,22 @@ an intersection operation replacing all entities and groups with their intersect
 
 Preserves the meaning of existing groups by assigning to them the (possibly new) entities
 corresponding to that group's intersection with the volume.
+
+Only the entities that OpenCASCADE has are restricted. Entities that the model keeps but
+OpenCASCADE no longer has, which the global fragmentation of `render!` can leave behind, are
+dropped from their groups. An entity that OpenCASCADE's history reports as deleted while the
+result has a geometrically identical one, as for surfaces embedded in the volume (a bridge's
+deck and legs), keeps its groups, recovered by its bounding box.
 """
 function restrict_to_volume!(sm::SolidModel, volume)
 
     # Check if the subtraction of the bounding volume from all surfaces and volumes is the
-    # empty set.
+    # empty set. The entities are the kernel's, not the model's: the kernel's operations
+    # reject the entities it no longer has.
     dims = SVector(3, 2, 1)
     groups =
         [(name, dimtags(pg)) for dim in dims for (name, pg) in pairs(dimgroupdict(sm, dim))]
-    allents = vcat([gmsh.model.get_entities(dim) for dim in dims]...)
+    allents = vcat([kernel(sm).getEntities(dim) for dim in dims]...)
 
     out_dim_tags, _ = kernel(sm).cut(allents, dimtags(sm[volume, 3]), -1, false, false)
     isempty(out_dim_tags) && return dimtags(sm[volume, 3])
@@ -748,15 +783,25 @@ function restrict_to_volume!(sm::SolidModel, volume)
     _synchronize!(sm)
 
     dims = SVector(3, 2, 1, 0)
-    groups =
-        [(name, dimtags(pg)) for dim in dims for (name, pg) in pairs(dimgroupdict(sm, dim))]
-    allents = vcat([gmsh.model.get_entities(dim) for dim in dims]...)
+    allents = vcat([kernel(sm).getEntities(dim) for dim in dims]...)
+    live = Set(allents)
+    groups = [
+        (name, filter(in(live), dimtags(pg))) for dim in dims for
+        (name, pg) in pairs(dimgroupdict(sm, dim))
+    ]
+    # Bounding boxes for `_remap_orphans!`, while the entities exist, and the entities of the
+    # model (also those OpenCASCADE no longer has), so that none is taken for a new one.
+    boxes_before = Dict(dt => gmsh.model.getBoundingBox(dt...) for dt in allents)
+    ents_before =
+        Set{Tuple{Int32, Int32}}(vcat([gmsh.model.get_entities(d) for d in dims]...))
     out_dim_tags, out_dim_tags_map =
         kernel(sm).intersect(allents, dimtags(sm[volume, 3]), -1, true, true)
     _synchronize!(sm)
+    entmap = out_dim_tags_map[eachindex(allents)]  # the objects' entries, not the tool's
+    _remap_orphans!(entmap, allents, boxes_before, ents_before, dims; operation="restrict")
     for (name, dim_tags) in groups
         isempty(dim_tags) && continue
-        sm[name] = vcat((out_dim_tags_map[indexin(dim_tags, allents)])...)
+        sm[name] = vcat((entmap[indexin(dim_tags, allents)])...)
     end
     return dimtags(sm[volume, 3])
 end
@@ -829,7 +874,9 @@ function difference_geom!(
     kwargs...
 )
     if !hasgroup(sm, object, d1)
-        @error "difference_geom!(sm, $object, $tool, $d1, $d2): ($object, $d1) is not a physical group."
+        _absent_group_error(
+            "difference_geom!(sm, $object, $tool, $d1, $d2): ($object, $d1) is not a physical group."
+        )
         return Tuple{Int32, Int32}[]
     elseif !hasgroup(sm, tool, d2)
         @info "difference_geom!(sm, $object, $tool, $d1, $d2): ($tool, $d2) is not a physical group, using only ($object, $d1)."
@@ -981,7 +1028,9 @@ function fragment_geom!(
         @info "fragment_geom!(sm, $object, $tool, $d1, $d2): ($tool, $d2) is not a physical group, using only ($object, $d1)."
         return fragment_geom!(sm[object, d1], sm[object, d1]; kwargs..., remove_tool=false)
     elseif !hasgroup(sm, object, d1) && !hasgroup(sm, tool, d2)
-        @error "fragment_geom!(sm, $object, $tool, $d1, $d2): ($object, $d1) and ($tool, $d2) are not physical groups."
+        _absent_group_error(
+            "fragment_geom!(sm, $object, $tool, $d1, $d2): ($object, $d1) and ($tool, $d2) are not physical groups."
+        )
         return Tuple{Int32, Int32}[]
     else
         return fragment_geom!(sm[object, d1], get(sm, tool, d2, sm[object, d1]); kwargs...)
@@ -1257,7 +1306,9 @@ this does nothing. See also [`apply_precedence`](@ref).
 """
 function exclude_groups(sm::SolidModel, group::Union{String, Symbol}, excluded, d=2)
     if !hasgroup(sm, group, d)
-        @error "exclude_groups(sm, $group, $excluded, $d): ($group, $d) is not a physical group."
+        _absent_group_error(
+            "exclude_groups(sm, $group, $excluded, $d): ($group, $d) is not a physical group."
+        )
         return Tuple{Int32, Int32}[]
     end
     claimed = Set{Tuple{Int32, Int32}}()

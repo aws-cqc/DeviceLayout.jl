@@ -8,6 +8,7 @@ export gmsh, populate_size_fields!
 import StaticArrays: SVector
 import NearestNeighbors: KDTree
 import Distances: Euclidean
+import LinearAlgebra: cross, dot
 const MESHSIZE_PARAMS = Dict{
     Symbol,
     Union{
@@ -471,12 +472,40 @@ function bounds3d(dims_tags; delta=0)
 end
 
 """
-    reindex_physical_groups!(sm::SolidModel)
+    reindex_physical_groups!(sm::SolidModel; group_tags=Dict{Tuple{String, Int}, Int}())
 
 Reassign all physical group tags so that the numbering is 1-based and contiguous. This is
 not necessary for the mesh to be valid, but helps with human readability in generated config files.
+
+`group_tags` pins the tags of given groups, as `(name, dimension) => tag` pairs such as the
+[`physical_group_tags`](@ref SolidModels.physical_group_tags) of an earlier model, so that a
+configuration written for that model keeps its meaning. Pinned groups keep their tags, and the
+others are numbered from above the largest pinned tag, so that no group takes a tag that
+another group had. A pinned group that `sm` does not have reserves its tag all the same.
+Pinned tags must be positive and, within a dimension, distinct.
 """
-function reindex_physical_groups!(sm::SolidModel)
+function reindex_physical_groups!(
+    sm::SolidModel;
+    group_tags=Dict{Tuple{String, Int}, Int}()
+)
+    pinned = Dict{Tuple{String, Int}, Int}(
+        (String(groupname), Int(dim)) => Int(tag) for ((groupname, dim), tag) in group_tags
+    )
+    holder = Dict{Tuple{Int, Int}, String}()  # the group pinned to each (dimension, tag)
+    for ((groupname, dim), tag) in pinned
+        tag > 0 || throw(
+            ArgumentError(
+                "the pinned tag of group ($groupname, $dim) is $tag, not positive"
+            )
+        )
+        other = get!(holder, (dim, tag), groupname)
+        other == groupname || throw(
+            ArgumentError(
+                "groups ($other, $dim) and ($groupname, $dim) are pinned to the same tag $tag"
+            )
+        )
+    end
+
     # Create a copy of all entity tags in each physical group, then delete them.
     dim_name_to_tag = Vector{Tuple{Int, String, Vector{Int}}}()
     for dim = 3:-1:0
@@ -498,14 +527,33 @@ function reindex_physical_groups!(sm::SolidModel)
     end
     sort!(dim_name_to_tag, lt=comparator)
 
-    # Re-add physical groups
-    grouptag = 1
+    # Re-add physical groups, the pinned ones with their tags
+    grouptag = maximum(values(pinned); init=0) + 1
     for (dim, n, tags) ∈ dim_name_to_tag
-        newtag = gmsh.model.add_physical_group(dim, tags, grouptag, n)
-        @assert newtag == grouptag
-        dimgroupdict(sm, dim)[n] = PhysicalGroup(n, sm, dim, grouptag)
-        grouptag = grouptag + 1
+        tag = get(pinned, (n, dim), 0)
+        if iszero(tag)
+            tag = grouptag
+            grouptag = grouptag + 1
+        end
+        newtag = gmsh.model.add_physical_group(dim, tags, tag, n)
+        @assert newtag == tag
+        dimgroupdict(sm, dim)[n] = PhysicalGroup(n, sm, dim, tag)
     end
+end
+
+"""
+    physical_group_tags(sm::SolidModel)
+
+The tag of each physical group of `sm`, as a `Dict` from `(name, dimension)` to tag.
+
+Passed to a later `render!` as `group_tags`, it keeps the tags of the groups both models
+have, so that a configuration file written for `sm` applies to the later model too.
+"""
+function physical_group_tags(sm::SolidModel)
+    return Dict{Tuple{String, Int}, Int}(
+        (groupname, dim) => Int(pg.grouptag) for dim = 0:3 for
+        (groupname, pg) in dimgroupdict(sm, dim)
+    )
 end
 
 """
@@ -527,6 +575,7 @@ end
 include("render.jl")
 include("postrender.jl")
 include("import.jl")
+include("substructuring.jl")
 include("conformal/conformal.jl")
 
 using .ConformalRender: render_conformal!, ConformalRenderContext, add_conformal_loop!

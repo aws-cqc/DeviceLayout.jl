@@ -22,6 +22,18 @@ The format of this changelog is based on
     default). With `dim=2` or `dim=1`, it imprints surfaces or curves, such as a port face,
     into a model that is already conformal, and every group keeps its entities
     ([#390](https://github.com/aws-cqc/DeviceLayout.jl/issues/390)).
+  - `render!(sm::SolidModel, ...)` accepts `group_tags`, the tag each physical group keeps
+    (as `SolidModels.physical_group_tags` gives them for an earlier render; the others are
+    numbered above), so that a configuration written for an earlier render still applies
+    after groups are added, and `neighborhood`, a `Rectangle`: only the elements meeting it
+    are rendered, with the mesh sizes of a render of the whole, and the operations whose
+    groups such a render lacks are summarized in one message rather than logged as errors.
+  - Experimental substructuring (unexported; see the *Experimental Substructuring API
+    Reference*): split a region off a solid model for a solver that condenses the rest onto
+    their interface Γ (`SolidModels.SubstructuringRegion`,
+    `SchematicDrivenLayout.with_region`), record the offline render (`write_design_record`),
+    and render redesigns of the region and mesh them against the solver's interface file
+    (`SolidModels.mesh_against_interface!`).
 
 ### Changed
 
@@ -104,6 +116,10 @@ The format of this changelog is based on
     BSpline on the same end vertices, however far apart they were, so a face bounded by both
     could have zero area. They now merge only if their midpoints are within
     `vertex_merge_atol`.
+  - `SolidModels.restrict_to_volume!` restricts the entities OpenCASCADE has (it failed with
+    `Unknown OpenCASCADE entity` on those the global fragmentation leaves behind), and keeps
+    in their groups the surfaces embedded in the volume, such as a bridge's deck, which
+    dropped out of them.
 
 ### Deprecated
 

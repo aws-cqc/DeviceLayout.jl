@@ -2419,6 +2419,161 @@ end
     end
 end
 
+@testitem "restrict_to_volume! skips entities OpenCASCADE no longer has" setup =
+    [CommonTestSetup] begin
+    using DeviceLayout.SolidModels
+    import DeviceLayout.SolidModels: gmsh, dimtags
+
+    # The model can keep entities that OpenCASCADE no longer has, as the global fragmentation
+    # of `render!` can leave them. A discrete entity, which OpenCASCADE never had, stands in.
+    sm = SolidModel("restrict_stale"; overwrite=true)
+    big = gmsh.model.occ.addBox(0, 0, 0, 10, 10, 10)
+    plane = gmsh.model.occ.addRectangle(0, 0, 4, 10, 10)
+    small = gmsh.model.occ.addBox(2, 2, 2, 4, 4, 4)
+    gmsh.model.occ.synchronize()
+    stale = gmsh.model.addDiscreteEntity(2)
+    sm["big"] = [(3, big)]
+    sm["plane"] = [(2, plane), (2, stale)]
+    sm["small"] = [(3, small)]
+
+    SolidModels.restrict_to_volume!(sm, "small")
+    measure(groupname, dim) =
+        sum(gmsh.model.occ.getMass(dim, tag) for (_, tag) in dimtags(sm[groupname, dim]))
+    @test measure("big", 3) ≈ 64
+    @test measure("plane", 2) ≈ 16
+    @test !((2, stale) in dimtags(sm["plane", 2]))
+end
+
+@testitem "restrict_to_volume! keeps surfaces embedded in the volume" setup =
+    [CommonTestSetup] begin
+    using DeviceLayout.SolidModels
+    import DeviceLayout.SolidModels: gmsh, dimtags
+
+    # A sheet upright in a vacuum, touching its bottom as a bridge's leg does or floating,
+    # which fragmentation embeds in the vacuum: OpenCASCADE's history of the restriction to a
+    # box holding it reports it deleted, and its group keeps the identical successor.
+    for z0 in (0.0, 2.0)
+        sm = SolidModel("embedded_sheet"; overwrite=true)
+        occ = gmsh.model.occ
+        vacuum = occ.addBox(-50, -50, 0, 100, 100, 50)
+        sheet = occ.addRectangle(-5, 0, 0, 10, 10)
+        occ.rotate([(2, sheet)], -5, 0, 0, 1, 0, 0, pi / 2)  # in the plane y = 0
+        occ.translate([(2, sheet)], 0, 0, z0)
+        occ.synchronize()
+        sm["vacuum"] = [(3, vacuum)]
+        sm["sheet"] = [(2, sheet)]
+        SolidModels._fragment_three_pass!(sm)
+        sm["small"] = [(3, occ.addBox(-20, -20, -1, 40, 40, 30))]
+        @test_logs (:info, r"restrict: recovered") SolidModels.restrict_to_volume!(
+            sm,
+            "small"
+        )
+        @test length(dimtags(sm["sheet", 2])) == 1
+        @test gmsh.model.occ.getMass(only(dimtags(sm["sheet", 2]))...) ≈ 100
+        @test only(dimtags(sm["sheet", 2])) in
+              gmsh.model.mesh.getEmbedded(only(dimtags(sm["vacuum", 3]))...)
+    end
+end
+
+@testitem "Pinned physical group tags" setup = [CommonTestSetup, QuietGmshSetup] begin
+    using DeviceLayout.SolidModels
+    import DeviceLayout.SolidModels: gmsh, physical_group_tags, reindex_physical_groups!
+
+    function render_rectangles(modelname, layers; kwargs...)
+        cs = CoordinateSystem(modelname, nm)
+        for (i, ly) in enumerate(layers)
+            place!(cs, Rectangle(Point(10i, 0)μm, Point(10i + 5, 5)μm), ly)
+        end
+        sm = SolidModel(modelname; overwrite=true)
+        render!(sm, cs; kwargs...)
+        return sm
+    end
+    retain(layers) = [(string(ly), 2) for ly in layers]
+
+    first_tags = physical_group_tags(
+        render_rectangles("pins_a", [:b, :c]; retained_physical_groups=retain([:b, :c]))
+    )
+    @test first_tags == Dict(("b", 2) => 1, ("c", 2) => 2)
+
+    @testset "a new group renumbers the others, unless their tags are pinned" begin
+        layers = [:a, :b, :c]
+        sm = render_rectangles("pins_b", layers; retained_physical_groups=retain(layers))
+        @test physical_group_tags(sm) == Dict(("a", 2) => 1, ("b", 2) => 2, ("c", 2) => 3)
+        sm = render_rectangles(
+            "pins_c",
+            layers;
+            retained_physical_groups=retain(layers),
+            group_tags=first_tags
+        )
+        @test physical_group_tags(sm) == Dict(("b", 2) => 1, ("c", 2) => 2, ("a", 2) => 3)
+        @test SolidModels.attributes(sm) == Dict("b" => 1, "c" => 2, "a" => 3)
+        # Gmsh's groups, which a saved mesh holds, have the same tags and names.
+        @test Set(gmsh.model.getPhysicalGroups(2)) == Set([(2, 1), (2, 2), (2, 3)])
+        @test gmsh.model.getPhysicalName(2, 3) == "a"
+    end
+
+    @testset "pins apply without a retained list, and absent pinned groups reserve tags" begin
+        sm = render_rectangles(
+            "pins_d",
+            [:a, :c];
+            group_tags=Dict(("c", 2) => 2, ("gone", 3) => 5)
+        )
+        @test physical_group_tags(sm) == Dict(("c", 2) => 2, ("a", 2) => 6)
+    end
+
+    @testset "pinned tags are positive and distinct within a dimension" begin
+        sm = render_rectangles("pins_e", [:a, :b])
+        @test_throws "not positive" reindex_physical_groups!(
+            sm;
+            group_tags=Dict(("a", 2) => 0)
+        )
+        @test_throws "pinned to the same tag 4" reindex_physical_groups!(
+            sm;
+            group_tags=Dict(("a", 2) => 4, ("b", 2) => 4)
+        )
+        # Gmsh's tags are per dimension, so one tag may be pinned in two dimensions.
+        reindex_physical_groups!(sm; group_tags=Dict(("a", 2) => 4, ("b", 3) => 4))
+        @test physical_group_tags(sm) == Dict(("a", 2) => 4, ("b", 2) => 5)
+    end
+end
+
+@testitem "render! of a neighborhood" setup = [CommonTestSetup, QuietGmshSetup] begin
+    import DeviceLayout.SolidModels: dimtags
+    cs = CoordinateSystem("near", nm)
+    square = centered(Rectangle(10μm, 10μm))
+    place!(cs, MeshSized(2μm)(square), :a)
+    place!(cs, MeshSized(2μm)(square + Point(100μm, 0μm)), :a)
+    # An operation whose group the neighborhood lacks reports it as a debug message.
+    ops = [("b", SolidModels.intersect_geom!, ("missing", "a", 2, 2))]
+    near = centered(Rectangle(20μm, 20μm))
+    # The operations it skips are summarized in one message.
+    @test_logs (
+        :info,
+        r"1 operation\(s\) of the render of a neighborhood did nothing(.|\n)*\(missing, 2\)"
+    ) match_mode = :any render!(
+        SolidModel("near_summary"; overwrite=true),
+        cs;
+        neighborhood=near,
+        postrender_ops=ops
+    )
+    sm = SolidModel("near"; overwrite=true)
+    @test_logs min_level = Logging.Error render!(
+        sm,
+        cs;
+        neighborhood=near,
+        postrender_ops=ops
+    )
+    # Only the square meeting the neighborhood is in the model, with the size field of both.
+    @test length(dimtags(sm["a", 2])) == 1
+    controls = reduce(vcat, collect(values(SolidModels.mesh_control_points())))
+    @test any(p -> p[1] > 90, controls)
+    @test_logs (:error, r"\(missing, 2\) is not a physical group") min_level = Logging.Error render!(
+        SolidModel("whole"; overwrite=true),
+        cs;
+        postrender_ops=ops
+    )
+end
+
 @testitem "SolidModel verbose rendering (#266)" setup = [CommonTestSetup, QuietGmshSetup] begin
     using Logging
     cs = CoordinateSystem("verbose", nm)
