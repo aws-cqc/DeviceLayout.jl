@@ -2828,11 +2828,97 @@ end
 
         st = slab_and_top("tf_slab_targeted")
         fragment_near!(st, "top")
-        # Fails if the slab's faces outside the region are not submitted with the slab.
+        # The slab is rebuilt, and gmsh rebinds its faces and edges outside the region under
+        # new tags. Fails if the groups do not follow them.
         @test Set(dimtags(st["slab_faces", 2])) == Set((2, t) for t in faceset(st, "slab"))
-        # Fails if the operands are not in the order the global pass uses.
         @test length(dimtags(st["slab_edges", 1])) == n_edges_global
         @test shared(st, "slab", "top") == 1
+    end
+
+    @testset "a large enclosing volume's far boundary is not submitted (#392)" begin
+        # A container around a slab carrying `n` pads, fragmented globally once. Its boundary
+        # holds the faces of every pad, but a part far from all of them should be fragmented
+        # with the container alone, at a cost that does not grow with `n`.
+        function container(nm, n)
+            sm = SolidModel(nm; overwrite=true)
+            gmsh.model.set_current(nm)
+            occ = gmsh.model.occ
+            vac = occ.addBox(-100, -100, -100, 1000, 1000, 300)
+            slab = occ.addBox(0, 0, 0, 800, 800, 50)
+            pads = [occ.addBox(60 * i, 0, 50, 20, 20, 5) for i = 0:(n - 1)]
+            occ.synchronize()
+            faces = gmsh.model.getBoundary([(3, vac)], false, false, false)
+            curves = gmsh.model.getBoundary(faces, false, false, false)
+            sm["vacuum"] = [(Int32(3), Int32(vac))]
+            sm["slab"] = [(Int32(3), Int32(slab))]
+            sm["pads"] = [(Int32(3), Int32(p)) for p in pads]
+            sm["outer"] = [(d, abs(t)) for (d, t) in faces]
+            sm["outer_edges"] = unique([(d, abs(t)) for (d, t) in curves])
+            _fragment_three_pass!(sm)
+            sm["vacuum"] = setdiff(
+                dimtags(sm["vacuum", 3]),
+                dimtags(sm["slab", 3]),
+                dimtags(sm["pads", 3])
+            )
+            part = occ.addBox(700, 700, 150, 10, 10, 10)   # floating, far from every pad
+            occ.synchronize()
+            sm["part"] = [(Int32(3), Int32(part))]
+            return sm
+        end
+        boxes(sm, g, d) = Set(
+            round.(gmsh.model.getBoundingBox(dt...); digits=6) for dt in dimtags(sm[g, d])
+        )
+        n_operands = map((2, 12)) do n
+            sm = container("tf_container_$n", n)
+            region = [SolidModels.bounds3d(dimtags(sm["part", 3]); delta=1e-3)]
+            ops = SolidModels._entities_in_region(sm, [2, 3], region)
+            outer, edges = boxes(sm, "outer", 2), boxes(sm, "outer_edges", 1)
+            @test (@test_logs min_level = Logging.Warn fragment_near!(sm, "part")) ==
+                  dimtags(sm["part", 3])
+            # The container's outer faces and edges are rebuilt under new tags; their groups
+            # follow them.
+            @test length(dimtags(sm["outer", 2])) == 6
+            @test boxes(sm, "outer", 2) == outer
+            @test length(dimtags(sm["outer_edges", 1])) == 12
+            @test boxes(sm, "outer_edges", 1) == edges
+            @test length(dimtags(sm["pads", 3])) == n
+            vac = setdiff(dimtags(sm["vacuum", 3]), dimtags(sm["part", 3]))
+            @test length(vac) == 1
+            @test length(intersect(faceset(sm, "part"), boundary_tags(vac))) == 6
+            @test isempty(orphan_faces(sm))
+            return length(ops)
+        end
+        # The part, its faces and the container: the pads' faces are not operands.
+        @test n_operands[1] == n_operands[2] == 8
+    end
+
+    @testset "a retagged bystander without a unique match is dropped with a warning" begin
+        sm = SolidModel("tf_bystander_lost"; overwrite=true)
+        gmsh.model.set_current("tf_bystander_lost")
+        # Two coincident sheets, so two entities have the same bounding box.
+        a = gmsh.model.occ.addRectangle(0, 0, 0, 1, 1)
+        gmsh.model.occ.addRectangle(0, 0, 0, 1, 1)
+        gmsh.model.occ.synchronize()
+        box = Tuple(gmsh.model.getBoundingBox(2, a))
+        gone = (Int32(2), Int32(999))   # a bystander whose tag no longer exists
+        none_before = Set{Tuple{Int32, Int32}}()
+        entmap = [[(Int32(3), Int32(1))]]
+        # Both sheets count as new and match the box, so neither can be chosen.
+        moved =
+            @test_logs (:warn, r"2 new entities share its bounding box") SolidModels._retagged_bystanders(
+                Dict(gone => box),
+                none_before,
+                entmap
+            )
+        @test isempty(moved[gone])
+        # No new entity has the box.
+        moved =
+            @test_logs (:warn, r"0 new entities share its bounding box") SolidModels._retagged_bystanders(
+                Dict(gone => box .+ 100.0),
+                none_before,
+                entmap
+            )
+        @test isempty(moved[gone])
     end
 
     @testset "several parts in one call, one box per volume" begin
@@ -2915,6 +3001,108 @@ end
         @test (@test_logs (:warn,) fragment_near!(sm, "chip")) == before
         @test (@test_logs fragment_near!(sm, "chip"; warn=false)) == before
         @test dimtags(sm["chip", 3]) == before
+    end
+
+    # Two boxes stacked at z = 0, already conformal, with a group on every dimension that a
+    # later imprint could disturb: both volumes, their shared face, and the edges of that face.
+    function conformal_stack(nm)
+        sm = SolidModel(nm; overwrite=true)
+        gmsh.model.set_current(nm)
+        lower = gmsh.model.occ.addBox(0, 0, -10, 10, 10, 10)
+        upper = gmsh.model.occ.addBox(0, 0, 0, 10, 10, 10)
+        gmsh.model.occ.synchronize()
+        sm["diel"] = [(Int32(3), Int32(lower))]
+        sm["vac"] = [(Int32(3), Int32(upper))]
+        _fragment_three_pass!(sm)
+        iface = only(intersect(faceset(sm, "diel"), faceset(sm, "vac")))
+        sm["interface"] = [(Int32(2), Int32(iface))]
+        edges = gmsh.model.getBoundary([(2, iface)], false, false, false)
+        sm["interface_edges"] = unique([(d, abs(t)) for (d, t) in edges])
+        return sm
+    end
+    area(sm, grp) = sum(gmsh.model.occ.getMass(d, t) for (d, t) in dimtags(sm[grp, 2]))
+    volume(sm, grp) = sum(gmsh.model.occ.getMass(d, t) for (d, t) in dimtags(sm[grp, 3]))
+
+    @testset "dim=2: a port face is imprinted and every group is kept" begin
+        sm = conformal_stack("tf_port")
+        gmsh.model.set_current("tf_port")
+        port = gmsh.model.occ.addRectangle(2, 2, 0, 4, 4)   # on the shared face
+        gmsh.model.occ.synchronize()
+        sm["port"] = [(Int32(2), Int32(port))]
+        n_volumes = nentities(sm, 3)
+        n_edges = length(dimtags(sm["interface_edges", 1]))
+
+        res = @test_logs fragment_near!(sm, "port"; dim=2)  # no "nothing to fragment" warning
+        @test Set(res) == Set(dimtags(sm["port", 2]))
+        # No duplicate volumes beside the fragments (cf. `fragment_geom!` with defaults).
+        @test nentities(sm, 3) == n_volumes
+        @test length(vtags(sm, "diel")) == 1 && length(vtags(sm, "vac")) == 1
+        @test volume(sm, "diel") ≈ 1000 && volume(sm, "vac") ≈ 1000
+        # The port is now a face of both volumes, and the shared face holds the port and the
+        # rest of the old face.
+        port_faces = Set(t for (_, t) in dimtags(sm["port", 2]))
+        @test port_faces ⊆ intersect(faceset(sm, "diel"), faceset(sm, "vac"))
+        @test area(sm, "port") ≈ 16
+        @test length(dimtags(sm["interface", 2])) == 2
+        @test area(sm, "interface") ≈ 100
+        # The interface's outer edges lie outside the port and survive as they were.
+        @test length(dimtags(sm["interface_edges", 1])) == n_edges
+        @test isempty(orphan_faces(sm))
+    end
+
+    @testset "dim=2: a port at a corner of the shared face" begin
+        # The global pass merges the coincident corner points of the two boxes, and gmsh
+        # keeps listing the merged points' tags. The port's region holds one of them.
+        sm = conformal_stack("tf_port_corner")
+        gmsh.model.set_current("tf_port_corner")
+        @test !isempty(setdiff(gmsh.model.getEntities(0), gmsh.model.occ.getEntities(0)))
+        port = gmsh.model.occ.addRectangle(0, 0, 0, 4, 4)
+        gmsh.model.occ.synchronize()
+        sm["port"] = [(Int32(2), Int32(port))]
+        fragment_near!(sm, "port"; dim=2)
+        port_faces = Set(t for (_, t) in dimtags(sm["port", 2]))
+        @test port_faces ⊆ intersect(faceset(sm, "diel"), faceset(sm, "vac"))
+        @test area(sm, "port") ≈ 16
+        @test area(sm, "interface") ≈ 100
+        @test nentities(sm, 3) == 2
+        @test isempty(orphan_faces(sm))
+    end
+
+    @testset "dim=1: a curve is imprinted into a face" begin
+        sm = conformal_stack("tf_curve")
+        gmsh.model.set_current("tf_curve")
+        a = gmsh.model.occ.addPoint(0, 5, 10)
+        b = gmsh.model.occ.addPoint(10, 5, 10)
+        line = gmsh.model.occ.addLine(a, b)     # across the top face of `vac`
+        gmsh.model.occ.synchronize()
+        sm["cut"] = [(Int32(1), Int32(line))]
+        top_faces() =
+            filter(faceset(sm, "vac")) do t
+                bb = gmsh.model.getBoundingBox(2, t)
+                return bb[3] ≈ 10 && bb[6] ≈ 10
+            end
+        @test length(top_faces()) == 1
+        fragment_near!(sm, "cut"; dim=1)
+        @test length(top_faces()) == 2          # the top face is split along the curve
+        curves(ts) = Set(
+            abs(t) for
+            (_, t) in gmsh.model.getBoundary([(2, f) for f in ts], false, false, false)
+        )
+        @test Set(t for (_, t) in dimtags(sm["cut", 1])) ⊆ curves(top_faces())
+        @test volume(sm, "vac") ≈ 1000
+        @test isempty(orphan_faces(sm))
+    end
+
+    @testset "dim: validation" begin
+        sm = conformal_stack("tf_dim_valid")
+        gmsh.model.set_current("tf_dim_valid")
+        port = gmsh.model.occ.addRectangle(2, 2, 0, 4, 4)
+        gmsh.model.occ.synchronize()
+        sm["port"] = [(Int32(2), Int32(port))]
+        @test_throws ArgumentError fragment_near!(sm, "port")           # no dim-3 "port"
+        @test_throws ArgumentError fragment_near!(sm, "vac"; dim=2)     # no dim-2 "vac"
+        @test_throws ArgumentError fragment_near!(sm, "port"; dim=0)
+        @test_throws ArgumentError fragment_near!(sm, "port"; dim=4)
     end
 
     @testset "objects touching only each other are fragmented" begin

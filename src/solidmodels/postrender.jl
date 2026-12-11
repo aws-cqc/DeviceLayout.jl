@@ -183,34 +183,46 @@ box_selection(::SolidModel, x1, y1, z1, x2, y2, z2; dim=-1, delta=zero(x1)) =
     box_selection(x1, y1, z1, x2, y2, z2; dim=dim, delta=delta) # For use as postrender op
 
 """
-    fragment_near!(sm::SolidModel, object_groups; delta=1e-3 * STP_UNIT, warn=true)
+    fragment_near!(sm::SolidModel, object_groups; dim=3, delta=1e-3 * STP_UNIT, warn=true)
 
-Make the dim-3 physical groups `object_groups` (a name or a collection of names) conformal
-with the geometry near them. Requires an `OpenCascade` kernel.
+Make the dim-`dim` physical groups `object_groups` (a name or a collection of names)
+conformal with the geometry near them. Requires an `OpenCascade` kernel.
 
-The region is the union of the bounding boxes of the groups' volumes, each padded
+With the default `dim=3`, the groups are volumes, such as an imported part to be joined to
+the model around it. With `dim=2` or `dim=1`, they are surfaces or curves to imprint into a
+model that is already conformal, such as a port face on the boundary between two volumes:
+the faces and curves they cross are split along them, and every group keeps its entities,
+including the object groups themselves.
+
+The region is the union of the bounding boxes of the groups' entities, each padded
 by `delta`. Every entity of every dimension whose bounding box intersects the region
 (volumes, but also free-standing surfaces and curves such as ports) is submitted to the
-same three-pass fragmentation used by `render!`, together with the full boundary of each
-selected volume. A volume can only overlap entities whose bounding boxes intersect its own,
-so this selects everything the fragmentation can change. Entities outside the region are
-assumed to be conformal already and are not fragmented; those on the boundary of a
-fragmented volume can still be retagged, and as in the global pass, dim-0/1 groups on
-modified boundaries can be dropped.
+same three-pass fragmentation used by `render!`. An entity can only overlap entities whose
+bounding boxes intersect its own, so this selects everything the fragmentation can change.
+Entities outside the region are assumed to be conformal already and are not fragmented.
+
+Fragmenting a volume can retag entities on its boundary outside the region; physical groups
+that hold them follow the new tags. As in the global pass, dim-0/1 groups on modified
+boundaries inside the region can be dropped.
 
 To fragment around several new parts, list all of their groups in one call. Using one box
-per volume keeps the region close to each part instead of spanning the space between them.
+per entity keeps the region close to each part instead of spanning the space between them.
+All the groups in one call have dimension `dim`; imprint parts of different dimensions with
+one call each.
 
-If nothing but the object volumes and their own boundaries lies in the region, and no two
-object volumes have touching boxes, there is nothing to fragment and the call returns early,
-with a warning if `warn=true`.
+If nothing but the object entities and their own boundaries lies in the region, and no two
+object entities have touching boxes, there is nothing to fragment and the call returns
+early, with a warning if `warn=true`.
 
 Returns the updated dimtags of all object groups. As a postrender operation, the result is
 assigned to the destination group, so with several object groups that group receives the
 entities of all of them. Give it a name of its own to keep the object groups separate:
 
 ```julia
-post_fragment_ops = [("conformal_parts", fragment_near!, (["die", "wirebond"],))]
+post_fragment_ops = [
+    ("conformal_parts", fragment_near!, (["die", "wirebond"],)),
+    ("ports_imprinted", fragment_near!, ("port",), :dim => 2)
+]
 ```
 
 !!! note
@@ -223,10 +235,15 @@ post_fragment_ops = [("conformal_parts", fragment_near!, (["die", "wirebond"],))
 function fragment_near!(
     sm::SolidModel{OpenCascade},
     object_groups;
+    dim=3,
     delta=1e-3 * STP_UNIT,
     warn=true
 )
     gmsh.model.set_current(name(sm))
+    # The three-pass fragment pairs dimensions (0, 1), (1, 2) and (2, 3), so it can imprint
+    # a curve into a surface or a surface into a volume. No pass embeds a point in a surface
+    # or a volume, so dim 0 is not offered.
+    dim in 1:3 || throw(ArgumentError("fragment_near!: dim must be 1, 2 or 3, got $dim"))
     # `d` is in STP_UNIT.
     d = _stp_float(delta)
     isfinite(d) && d >= 0 ||
@@ -234,26 +251,28 @@ function fragment_near!(
     groups = _group_names(object_groups)
     isempty(groups) && throw(ArgumentError("fragment_near!: no object groups given"))
     for g in groups
-        hasgroup(sm, g, 3) ||
-            throw(ArgumentError("fragment_near!: no dim-3 physical group named \"$g\""))
+        hasgroup(sm, g, dim) ||
+            throw(ArgumentError("fragment_near!: no dim-$dim physical group named \"$g\""))
         # The group dict can outlive its entities (e.g. consumed by a boolean op).
-        isempty(dimtags(sm[g, 3])) && throw(
-            ArgumentError("fragment_near!: dim-3 physical group \"$g\" has no entities")
+        isempty(dimtags(sm[g, dim])) && throw(
+            ArgumentError("fragment_near!: dim-$dim physical group \"$g\" has no entities")
         )
     end
-    obj = _object_dimtags(sm, groups)
+    obj = _object_dimtags(sm, groups, dim)
 
-    # One box per volume rather than one around all of them, so that parts far apart do not
-    # pull in everything between them.
+    # One box per entity rather than one around all of them, so that parts far apart do not
+    # pull in everything between them. The box of a flat sheet has no extent along its
+    # normal, but OCC pads every box (see `bounds3d`), so it still meets the boxes of the
+    # volumes on either side.
     region = [bounds3d([dt]; delta=d) for dt in obj]
     # Anything in the region that is not an object or one of its own sub-entities. Any
     # dimension counts: a free-standing sheet is a valid fragment partner. The fragment
     # selects its own entities; this only decides whether there is work to do.
     others = setdiff(
-        filter(dt -> _in_region(region, bounds3d([dt])), gmsh.model.getEntities()),
+        filter(dt -> _in_region(region, bounds3d([dt])), kernel(sm).get_entities()),
         _boundary_closure(obj)
     )
-    # Object volumes whose boxes touch may need fragmenting with each other even when
+    # Object entities whose boxes touch may need fragmenting with each other even when
     # nothing else is nearby.
     if isempty(others) && !_any_boxes_touch(region)
         warn && @warn(
@@ -264,7 +283,7 @@ function fragment_near!(
     end
 
     _fragment_three_pass!(sm; region=region)
-    return _object_dimtags(sm, groups)
+    return _object_dimtags(sm, groups, dim)
 end
 
 _any_boxes_touch(boxes) = any(
@@ -272,7 +291,8 @@ _any_boxes_touch(boxes) = any(
     j = (i + 1):lastindex(boxes)
 )
 
-_object_dimtags(sm, groups) = unique(reduce(vcat, (dimtags(sm[g, 3]) for g in groups)))
+_object_dimtags(sm, groups, dim) =
+    unique(reduce(vcat, (dimtags(sm[g, dim]) for g in groups)))
 
 # `dimtags` plus every entity on their boundaries, down to points, each once. `getBoundary`
 # with `recursive=true` returns points only, so the boundaries are walked one level at a time.

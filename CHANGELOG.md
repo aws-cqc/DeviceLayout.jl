@@ -13,10 +13,21 @@ The format of this changelog is based on
     every placement. Physical groups from a `.xao` file are assigned to each copy, under one
     shared name or per-copy names. `SolidModelComponent` instances that share a file and
     `scale` are imported this way automatically.
+  - `SolidModels.import_solid!` takes `flip=true` to import a part upside down, for parts
+    mounted face down or authored with z reversed
+    ([#393](https://github.com/aws-cqc/DeviceLayout.jl/issues/393)). The flip is a half-turn
+    about the x axis, so analytic surfaces and volumes are kept, and a `.xao` file's physical
+    groups are assigned after it. The multi-placement form takes one value per copy.
+  - `SolidModels.fragment_near!` takes `dim`, the dimension of its object groups (3 by
+    default). With `dim=2` or `dim=1`, it imprints surfaces or curves, such as a port face,
+    into a model that is already conformal, and every group keeps its entities
+    ([#390](https://github.com/aws-cqc/DeviceLayout.jl/issues/390)).
   - `render!(sm::SolidModel, ...)` accepts `group_tags`, the tag each physical group keeps
     (as `SolidModels.physical_group_tags` gives them for an earlier render; the others are
-    numbered above), and `neighborhood`, a `Rectangle`: only the elements meeting it are
-    rendered, with the mesh sizes of a render of the whole.
+    numbered above), so that a configuration written for an earlier render still applies
+    after groups are added, and `neighborhood`, a `Rectangle`: only the elements meeting it
+    are rendered, with the mesh sizes of a render of the whole, and the operations whose
+    groups such a render lacks are summarized in one message rather than logged as errors.
   - Experimental substructuring (unexported; see the *Experimental Substructuring API
     Reference*): split a region off a solid model for a solver that condenses the rest onto
     their interface Γ (`SolidModels.SubstructuringRegion`,
@@ -25,6 +36,10 @@ The format of this changelog is based on
     (`SolidModels.mesh_against_interface!`).
 
 ### Changed
+
+  - In `SolidModelsExperimental`, the error for a metal connected component with no
+    `Terminal` or `Ground` locator gives the number of surfaces and the bounding box of the
+    component, so you can find it in the model.
 
   - The curve-preserving Booleans (`difference2d_curved` and so on) and `recover_curves` also
     recover the pieces of curves that the operation cuts, each trimmed where it was cut,
@@ -53,6 +68,20 @@ The format of this changelog is based on
     through Clipper.jl 0.8, instead of 2.0.1. The DemoQPU17 example renders identically.
     Some rare Clipper2 edge-case bugs (see 1.24.0) are fixed or much rarer, and again
     most clipping operations are faster.
+  - `fragment_near!` no longer submits the whole boundary of every volume it fragments, so
+    its cost no longer grows with the features on a large enclosing volume far from the
+    parts ([#392](https://github.com/aws-cqc/DeviceLayout.jl/issues/392)). A part that
+    touches a face carrying those features costs as much as before. Physical groups on the
+    volume's boundary outside the region follow the new tags that the fragment gives them.
+
+  - Component construction and `parameters` resolve parameter names at compile time instead
+    of looking each one up dynamically, and a `@variant` component creates its base variant
+    once instead of on every call to `hooks`, `_geometry!`, or the rotation checks. Planning
+    and rendering schematics with many-parameter components or variants is several times
+    faster. Because the base variant is no longer recreated, fewer `uniquename` counters are
+    consumed, so automatically numbered coordinate system and cell names can differ from
+    earlier versions; geometry is unchanged.
+  - Saving a GDS file checks for duplicate cell names in linear rather than quadratic time.
 
 ### Fixed
 

@@ -26,6 +26,20 @@ parameter_names(::Type{T}) where {T <: AbstractComponent} =
 parameter_names(::T) where {T <: AbstractComponent} = parameter_names(T)
 
 ##### Creation
+# Same result as `NamedTupleTools.merge_recursive(a, b)`, with the key union and the field
+# lookups resolved at compile time. The NamedTupleTools method looks every key up
+# dynamically, which dominated component construction for components with many parameters.
+_merge_recursive(a, b) = b
+@generated function _merge_recursive(a::NamedTuple{A}, b::NamedTuple{B}) where {A, B}
+    names = (A..., (k for k in B if !(k in A))...)
+    vals = map(names) do k
+        q = QuoteNode(k)
+        k in A && k in B && return :(_merge_recursive(getfield(a, $q), getfield(b, $q)))
+        return k in A ? :(getfield(a, $q)) : :(getfield(b, $q))
+    end
+    return :(NamedTuple{$names}(($(vals...),)))
+end
+
 """
     create_component(
         ::Type{T},
@@ -72,7 +86,7 @@ function create_component(
             )
         )
     end
-    p = merge_recursive(base_parameters, (; name=name, pairs(kwargs)...))
+    p = _merge_recursive(base_parameters, (; name=name, pairs(kwargs)...))
     return (T)(; p...)
 end
 
@@ -515,7 +529,20 @@ name(comp::AbstractComponent) = comp.name
 
 The component's `NamedTuple` of parameters.
 """
-parameters(comp::AbstractComponent) = select(ntfromstruct(comp), parameter_names(comp))
+function parameters(comp::AbstractComponent)
+    nt = _field_parameters(comp)
+    names = parameter_names(comp)
+    # Fast path unless `parameter_names` is overridden for this component type
+    length(names) == length(nt) && all(splat(===), zip(names, keys(nt))) && return nt
+    return select(ntfromstruct(comp), names)
+end
+
+# The fields of `comp` other than the internal caches, with names resolved at compile time
+@generated function _field_parameters(comp::T) where {T <: AbstractComponent}
+    names = Tuple(setdiff(fieldnames(T), (:_geometry, :_graph, :_schematic, :_hooks)))
+    vals = [:(getfield(comp, $(QuoteNode(n)))) for n in names]
+    return :(NamedTuple{$names}(($(vals...),)))
+end
 
 """
     hooks(comp::AbstractComponent)
