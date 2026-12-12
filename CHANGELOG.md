@@ -85,6 +85,10 @@ The format of this changelog is based on
 
 ### Fixed
 
+  - `SolidModels.restrict_to_volume!` run after the global fragmentation (in
+    `post_fragment_ops`, for example) dropped the surfaces embedded in the volume, such as
+    bridge decks, out of their groups, though they stayed in the model. They now keep their
+    groups.
   - A curve-preserving Boolean of two regions that share a curve, such as a region and the
     hole it fills, could return the curve as a polyline in one of them. One region holds the
     curve and the other its `reverse`, and the two were discretized at different points: a
@@ -116,10 +120,6 @@ The format of this changelog is based on
     BSpline on the same end vertices, however far apart they were, so a face bounded by both
     could have zero area. They now merge only if their midpoints are within
     `vertex_merge_atol`.
-  - `SolidModels.restrict_to_volume!` restricts the entities OpenCASCADE has (it failed with
-    `Unknown OpenCASCADE entity` on those the global fragmentation leaves behind), and keeps
-    in their groups the surfaces embedded in the volume, such as a bridge's deck, which
-    dropped out of them.
 
 ### Deprecated
 

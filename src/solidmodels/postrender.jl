@@ -758,21 +758,18 @@ an intersection operation replacing all entities and groups with their intersect
 Preserves the meaning of existing groups by assigning to them the (possibly new) entities
 corresponding to that group's intersection with the volume.
 
-Only the entities that OpenCASCADE has are restricted. Entities that the model keeps but
-OpenCASCADE no longer has, which the global fragmentation of `render!` can leave behind, are
-dropped from their groups. An entity that OpenCASCADE's history reports as deleted while the
-result has a geometrically identical one, as for surfaces embedded in the volume (a bridge's
-deck and legs), keeps its groups, recovered by its bounding box.
+An entity that OpenCASCADE's history reports as deleted while the result has a geometrically
+identical one, as for surfaces embedded in the volume (a bridge's deck and legs) after the
+global fragmentation, keeps its groups, recovered by its bounding box.
 """
 function restrict_to_volume!(sm::SolidModel, volume)
 
     # Check if the subtraction of the bounding volume from all surfaces and volumes is the
-    # empty set. The entities are the kernel's, not the model's: the kernel's operations
-    # reject the entities it no longer has.
+    # empty set.
     dims = SVector(3, 2, 1)
     groups =
         [(name, dimtags(pg)) for dim in dims for (name, pg) in pairs(dimgroupdict(sm, dim))]
-    allents = vcat([kernel(sm).getEntities(dim) for dim in dims]...)
+    allents = vcat([gmsh.model.get_entities(dim) for dim in dims]...)
 
     out_dim_tags, _ = kernel(sm).cut(allents, dimtags(sm[volume, 3]), -1, false, false)
     isempty(out_dim_tags) && return dimtags(sm[volume, 3])
@@ -783,17 +780,13 @@ function restrict_to_volume!(sm::SolidModel, volume)
     _synchronize!(sm)
 
     dims = SVector(3, 2, 1, 0)
-    allents = vcat([kernel(sm).getEntities(dim) for dim in dims]...)
-    live = Set(allents)
-    groups = [
-        (name, filter(in(live), dimtags(pg))) for dim in dims for
-        (name, pg) in pairs(dimgroupdict(sm, dim))
-    ]
-    # Bounding boxes for `_remap_orphans!`, while the entities exist, and the entities of the
-    # model (also those OpenCASCADE no longer has), so that none is taken for a new one.
+    groups =
+        [(name, dimtags(pg)) for dim in dims for (name, pg) in pairs(dimgroupdict(sm, dim))]
+    allents = vcat([gmsh.model.get_entities(dim) for dim in dims]...)
+    # Bounding boxes for `_remap_orphans!`, while the entities exist, and the entities before
+    # the intersection, so that none is taken for a new one.
     boxes_before = Dict(dt => gmsh.model.getBoundingBox(dt...) for dt in allents)
-    ents_before =
-        Set{Tuple{Int32, Int32}}(vcat([gmsh.model.get_entities(d) for d in dims]...))
+    ents_before = Set{Tuple{Int32, Int32}}(allents)
     out_dim_tags, out_dim_tags_map =
         kernel(sm).intersect(allents, dimtags(sm[volume, 3]), -1, true, true)
     _synchronize!(sm)
