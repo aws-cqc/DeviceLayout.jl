@@ -161,9 +161,10 @@ function import_solid!(
     gmsh.model.set_current(name(sm))
     is_xao = lowercase(splitext(filename)[2]) == ".xao"
     if is_xao && any(i -> _moves(transforms[i], zs[i], scale, flips[i]), 1:n)
-        # A transform in gmsh rescans the whole model's tag table for each moved entity, so
-        # the part is placed in an empty scratch model and merged in already placed. `sm` is
-        # untouched until that merge.
+        # A `.xao` merge synchronizes its entities, and moving synchronized entities makes
+        # the next synchronize take time in proportion to the whole model. So the part is
+        # placed in an empty scratch model and merged in already placed. `sm` is untouched
+        # until that merge.
         placed, placement_groups, own_groups = _place_in_scratch!(
             sm,
             filename,
