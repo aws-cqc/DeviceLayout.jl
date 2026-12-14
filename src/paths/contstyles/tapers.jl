@@ -172,9 +172,12 @@ reverse(s::Taper, l) = s
 
 summary(::Taper) = string("Generic linear taper between neighboring segments in a path")
 
+# Adjust the path so generic tapers render correctly. Returns each changed node's index and
+# original style, for `restore_generic_tapers!`.
 function handle_generic_tapers!(p, inds::UnitRange=firstindex(p):lastindex(p))
-    # Adjust the path so generic tapers render correctly
-    generic_taper_inds = inds ∩ findall(x -> isa(style(x), Paths.Taper), nodes(p))
+    generic_taper_inds =
+        inds ∩ findall(x -> isa(without_attachments(style(x)), Paths.Taper), nodes(p))
+    original_styles = [i => style(p[i]) for i in generic_taper_inds]
     for i in generic_taper_inds
         tapernode = p[i]
         prevnode = previous(tapernode)
@@ -183,11 +186,15 @@ function handle_generic_tapers!(p, inds::UnitRange=firstindex(p):lastindex(p))
             error("A generic taper cannot start or finish a path")
         end
         taper_style = get_taper_style(prevnode, nextnode)
-        setstyle!(tapernode, taper_style)
+        setstyle!(tapernode, _with_taper(style(tapernode), taper_style))
     end
 
-    return generic_taper_inds
+    return original_styles
 end
+
+_with_taper(::Taper, taper_style) = taper_style
+_with_taper(sty::DecoratedStyle{T}, taper_style) where {T} =
+    DecoratedStyle{T}(taper_style, sty.ts, sty.dirs, sty.refs)
 
 function get_taper_style(prevnode, nextnode)
     prevstyle = undecorated(style(prevnode))
@@ -201,7 +208,11 @@ function get_taper_style(prevnode, nextnode)
     if nextstyle isa Paths.AbstractCompoundStyle
         nextstyle, beginof_next = nextstyle(beginof_next)
     end
+    return _taper_between(prevstyle, endof_prev, nextstyle, beginof_next)
+end
 
+# The concrete taper from `prevstyle` at `endof_prev` to `nextstyle` at `beginof_next`
+function _taper_between(prevstyle, endof_prev, nextstyle, beginof_next)
     if (
         (prevstyle isa Paths.CPW || prevstyle isa Paths.Trace) &&
         (nextstyle isa Paths.CPW || nextstyle isa Paths.Trace)
@@ -235,8 +246,8 @@ function get_taper_style(prevnode, nextnode)
     return thisstyle
 end
 
-function restore_generic_tapers!(p, taper_inds)
-    for i in taper_inds
-        setstyle!(p[i], Paths.Taper())
+function restore_generic_tapers!(p, original_styles)
+    for (i, sty) in original_styles
+        setstyle!(p[i], sty)
     end
 end
