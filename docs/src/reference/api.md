@@ -324,6 +324,7 @@ See [Shapes](./shapes.md).
     SolidModels.dimtags
     SolidModels.entitytags
     SolidModels.bounds3d
+    SolidModels.physical_group_tags
 ```
 
 ### Postrendering

@@ -35,6 +35,18 @@ The format of this changelog is based on
     keywords that render part of a schematic, for example to simulate one qubit and its
     readout, with each node where it is in the full layout. A target's `rendering_options`
     can also give them ([#9](https://github.com/aws-cqc/DeviceLayout.jl/issues/9)).
+  - `render!(sm::SolidModel, ...)` accepts `group_tags`, the tag each physical group keeps
+    (as `SolidModels.physical_group_tags` gives them for an earlier render; the others are
+    numbered above), so that a configuration written for an earlier render still applies
+    after groups are added, and `neighborhood`, a `Rectangle`: only the elements meeting it
+    are rendered, with the mesh sizes of a render of the whole, and the operations whose
+    groups such a render lacks are summarized in one message rather than logged as errors.
+  - Experimental substructuring (unexported; see the *Experimental Substructuring API
+    Reference*): split a region off a solid model for a solver that condenses the rest onto
+    their interface Γ (`SolidModels.SubstructuringRegion`,
+    `SchematicDrivenLayout.with_region`), record the offline render (`write_design_record`),
+    and render redesigns of the region and mesh them against the solver's interface file
+    (`SolidModels.mesh_against_interface!`).
 
 ### Changed
 
@@ -86,6 +98,10 @@ The format of this changelog is based on
 
 ### Fixed
 
+  - `SolidModels.restrict_to_volume!` run after the global fragmentation (in
+    `post_fragment_ops`, for example) dropped the surfaces embedded in the volume, such as
+    bridge decks, out of their groups, though they stayed in the model. They now keep their
+    groups.
   - A curve-preserving Boolean of two regions that share a curve, such as a region and the
     hole it fills, could return the curve as a polyline in one of them. One region holds the
     curve and the other its `reverse`, and the two were discretized at different points: a

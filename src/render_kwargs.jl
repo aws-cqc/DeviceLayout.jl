@@ -43,6 +43,9 @@ function register_render_kwarg!(s::Symbol)
     return nothing
 end
 
+# Whether `s` is a keyword argument `render!` recognizes.
+is_render_kwarg(s::Symbol) = @lock _RENDER_KWARGS_LOCK s in _RENDER_KWARG_NAMES.known
+
 function warn_unknown_render_kwargs(kwargs, caller=:render!)
     unknown = @lock _RENDER_KWARGS_LOCK begin
         known = _RENDER_KWARG_NAMES.known

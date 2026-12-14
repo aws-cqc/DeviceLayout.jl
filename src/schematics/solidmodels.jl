@@ -378,10 +378,43 @@ end
 # Keyword arguments that `render!(sm, sch, target)` consumes itself rather than passing on.
 _without_schematic_options(kw) = (;
     (
-        k => v for (k, v) in pairs(kw) if
-        !(k in (:post_fragment_ops, :component_fragment, NODE_SELECTION_KEYWORDS...))
+        k => v for (k, v) in pairs(kw) if !(
+            k in (
+                :post_fragment_ops,
+                :component_fragment,
+                :neighborhood,
+                :substructuring_region,
+                :substructuring_record,
+                :check_design,
+                NODE_SELECTION_KEYWORDS...
+            )
+        )
     )...
 )
+
+# The rectangle of a redesigned substructuring region rendered with `neighborhood=true`, or
+# `nothing`.
+function _neighborhood(target::Target, kwargs)
+    neighborhood =
+        get(kwargs, :neighborhood, get(target.rendering_options, :neighborhood, false))
+    neighborhood isa Bool || throw(
+        ArgumentError(
+            "`neighborhood` of `render!(sm, sch, target)` is `true` or `false`, not " *
+            "$neighborhood: the region of a target from `with_region(target, record)` " *
+            "bounds the neighborhood (`render!(sm, cs; neighborhood)` takes a rectangle)"
+        )
+    )
+    neighborhood || return nothing
+    region = get(target.rendering_options, :substructuring_region, nothing)
+    isnothing(region) && throw(
+        ArgumentError(
+            "`neighborhood=true` renders the neighborhood of a redesigned substructuring " *
+            "region: render with a target from `with_region(target, record)`"
+        )
+    )
+    x1, y1, _, x2, y2, _ = region.box
+    return Rectangle(Point(x1, y1), Point(x2, y2))
+end
 
 bounding_layers(t::SolidModelTarget) = t.bounding_layers
 
@@ -576,6 +609,13 @@ conformal with the rest of the model:
 `post_fragment_ops` run after the components' operations, so that for example
 [`SolidModels.apply_precedence`](@ref) sees the imported parts already conformal.
 
+With `neighborhood=true` (a keyword or a rendering option), a target from
+[`SchematicDrivenLayout.with_region`](@ref)`(target, record)` renders only the elements whose
+bounds meet the redesigned region, with the mesh sizes of a render of the whole (see the
+`neighborhood` keyword of `render!(::SolidModel, ::CoordinateSystem)`). With such a target,
+`render!` first checks `sch` against the design record
+([`SchematicDrivenLayout.check_design!`](@ref)), unless `check_design=false`.
+
 A large part that is already conformal inside can be imported faster by hand: an [`SolidModels.import_solid!`](@ref) in `post_fragment_ops`, followed by a
 `fragment_near!` of the parts that touch it rather than of the large part itself.
 """
@@ -605,6 +645,13 @@ function render!(
     delete!(sch.logger.max_level_logged, :render_solidmodel)
     try
         with_logger(sch.logger) do
+            # A redesign of a substructuring region is checked against its design record
+            # before rendering: on a mesh of the region alone, the solver cannot check the
+            # environment.
+            record = get(target.rendering_options, :substructuring_record, nothing)
+            if !isnothing(record) && get(kwargs, :check_design, true)
+                check_design!(sch, record, target)
+            end
             with_geometry_resolution_context() do
                 # Index layers
                 for ly in indexed_layers(target)
@@ -644,6 +691,7 @@ function render!(
                     postrender_ops=postrender_ops,
                     post_fragment_ops=post_fragment_ops,
                     map_meta=_map_meta_fn(target),
+                    neighborhood=_neighborhood(target, kwargs),
                     options...
                 )
             end
@@ -864,6 +912,14 @@ function SolidModels.render_conformal!(
 )
     sch.checked[] || error(
         "cannot render an unchecked Schematic. Run check!(sch::Schematic), or override by setting sch.checked[] = true (not recommended!)"
+    )
+    # The 2D conformal render runs no postrendering operations, so it would neither split a
+    # substructuring region off nor check a redesign.
+    any(op -> op[2] === SolidModels._add_region_box!, target.postrenderer) && throw(
+        ArgumentError(
+            "`render_conformal!` does not split a substructuring region off a model: " *
+            "render a target from `with_region` with `render!`"
+        )
     )
     include_node = node_inclusion(sch, only_nodes, ignore_nodes)
     DeviceLayout.reset_render_kwarg_warnings!()

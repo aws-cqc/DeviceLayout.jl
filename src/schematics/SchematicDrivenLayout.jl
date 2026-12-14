@@ -18,6 +18,9 @@ import Logging:
     shouldlog,
     with_logger
 import LoggingExtras: FormatLogger, MinLevelLogger, TeeLogger
+import Base64
+import JSON
+import SHA
 import StaticArrays
 
 import DeviceLayout:
@@ -159,6 +162,7 @@ include("parameter_set_extraction.jl")
 include("routes.jl")
 include("components/variants.jl")
 include("solidmodels.jl")
+include("substructuring.jl")
 include("pdktools.jl")
 
 include("ExamplePDK/ExamplePDK.jl")
