@@ -758,20 +758,20 @@ function change_handedness!(::Segment) end
 function change_handedness!(::Style) end
 
 function elements(p::Path)
-    taper_inds = handle_generic_tapers!(p)
+    taper_styles = handle_generic_tapers!(p)
     n = undecorated.(nodes(p)) # breaks linked list (no longer needed)
-    restore_generic_tapers!(p, taper_inds)
+    restore_generic_tapers!(p, taper_styles)
     return n
 end
 element_metadata(p::Path) = fill(p.metadata, length(p))
 
 function refs(p::Path{T}) where {T}
-    taper_inds = handle_generic_tapers!(p)
+    taper_styles = handle_generic_tapers!(p)
     r = GeometryReference{T}[]
     for node in p
         append!(r, _refs(segment(node), style(node)))
     end
-    restore_generic_tapers!(p, taper_inds)
+    restore_generic_tapers!(p, taper_styles)
     return r
 end
 
@@ -1248,10 +1248,10 @@ styles of a path are turned into a `CompoundStyle`. The method returns a `Paths.
 """
 function simplify(p::Path, inds::UnitRange=firstindex(p):lastindex(p))
     tag = gensym()
-    taper_inds = handle_generic_tapers!(p, inds)
+    taper_styles = handle_generic_tapers!(p, inds)
     cseg = CompoundSegment(nodes(p)[inds], tag)
     csty = CompoundStyle(cseg.segments, map(style, nodes(p)[inds]), tag)
-    restore_generic_tapers!(p, taper_inds)
+    restore_generic_tapers!(p, taper_styles)
     return Node(cseg, csty)
 end
 
@@ -1601,7 +1601,7 @@ function halo(
         !isnothing(inner_delta) &&
         any(node -> undecorated(node.sty) isa SimpleTraceCorner, pa) &&
         throw(corner_ring_error())
-    taper_inds = handle_generic_tapers!(pa)
+    taper_styles = handle_generic_tapers!(pa)
 
     # If the halo has nonzero extent at the start, extend it before the start
     cap0 = halo_cap(pa[1], zero(outer_delta), outer_delta, inner_delta)
@@ -1656,7 +1656,7 @@ function halo(
         straight!(halopath, zero(outer_delta), Paths.NoRender())
         attach!(halopath, sref(cs), zero(pa.p0[1]))
 
-        restore_generic_tapers!(pa, taper_inds)
+        restore_generic_tapers!(pa, taper_styles)
         return halopath
     end
 
@@ -1701,7 +1701,7 @@ function halo(
     # If the halo has nonzero extent at the end, add termination to halo
     cap1 = halo_cap(pa[end], pathlength(pa[end]), outer_delta, inner_delta)
 
-    restore_generic_tapers!(pa, taper_inds)
+    restore_generic_tapers!(pa, taper_styles)
 
     halo_cap!(halopath, cap1, overlay_caps1)
     memoized_halos[pa] = halopath
