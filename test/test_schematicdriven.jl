@@ -2293,3 +2293,292 @@ end
     @test hook_style(hooks(v).p).overlay_metadata == [SemanticMeta(:b)]
     @test v.sty.overlay_metadata == [SemanticMeta(:a)]
 end
+
+@testitem "Partial schematic render" setup = [CommonTestSetup, QuietGmshSetup] begin
+    using .SchematicDrivenLayout
+    import .SchematicDrivenLayout: SolidModelComponent
+    import DeviceLayout.SolidModels: gmsh, hasgroup, bounds3d
+    import DeviceLayout.SolidModelsExperimental as SME
+    using Logging: NullLogger, with_logger
+
+    @compdef struct PortedBox <: Component
+        name = "box"
+        w = 10μm
+    end
+    function SchematicDrivenLayout._geometry!(cs::CoordinateSystem, b::PortedBox)
+        place!(cs, Rectangle(b.w, b.w), :metal)
+        return place!(cs, Rectangle(1μm, 1μm), :port)
+    end
+    SchematicDrivenLayout.hooks(b::PortedBox) =
+        (; p0=PointHook(0μm, b.w / 2, 0°), p1=PointHook(b.w, b.w / 2, 180°))
+
+    # `a → b → c` fused in a chain, so `plan` nests `c` inside `b`, and `d` placed by its own
+    # spacer, with a route `c → d` that `plan` puts at the top level
+    function chain_schematic(; build=false)
+        g = SchematicGraph("partial")
+        a = add_node!(g, PortedBox(name="a"))
+        b = fuse!(g, a => :p1, PortedBox(name="b") => :p0)
+        c = fuse!(g, b => :p1, PortedBox(name="c") => :p0)
+        spacer = add_node!(g, Spacer(p1=Point(100μm, 5μm)))
+        d = fuse!(g, spacer => :p1_west, PortedBox(name="d") => :p0)
+        route!(
+            g,
+            Paths.StraightAnd90(),
+            c => :p1,
+            d => :p0,
+            Paths.Trace(2μm),
+            SemanticMeta(:metal)
+        )
+        sch = plan(g; log_dir=nothing)
+        place!(sch.coordinate_system, Rectangle(200μm, 20μm), SemanticMeta(:chip))
+        check!(sch)
+        build && build!(sch)
+        return sch, (; a, b, c, d)
+    end
+    tech = ProcessTechnology((; metal=GDSMeta(1), port=GDSMeta(2), chip=GDSMeta(3)), (;))
+    function metal_bounds(cell)
+        flat = flatten(cell)
+        metal = [
+            bounds(e) for
+            (e, m) in zip(elements(flat), element_metadata(flat)) if m == GDSMeta(1)
+        ]
+        return sort(metal; by=r -> ustrip(r.ll.x))
+    end
+    box(x) = Rectangle(Point(x, 0μm), Point(x + 10μm, 10μm))
+    route = Rectangle(Point(30μm, 4μm), Point(100μm, 6μm))
+
+    @testset "Cell" for build in (false, true)
+        sch, (; b, c) = chain_schematic(; build)
+        target = ArtworkTarget(tech)
+        @test metal_bounds(Cell(sch, target)) ==
+              [box(0μm), box(10μm), box(20μm), route, box(100μm)]
+        # Ignoring `b` keeps `c`, which `plan` placed inside it
+        @test metal_bounds(Cell(sch, target; ignore_nodes=["b"])) ==
+              [box(0μm), box(20μm), route, box(100μm)]
+        # Only `c`, where it is in the full render, and the chip outline placed in `sch`
+        only_c = Cell(sch, target; only_nodes=[c])
+        @test metal_bounds(only_c) == [box(20μm)]
+        @test count(==(GDSMeta(3)), element_metadata(flatten(only_c))) == 1
+        # A route isn't drawn between selected nodes unless it is selected itself
+        @test metal_bounds(Cell(sch, target; only_nodes=[:c, :d])) ==
+              [box(20μm), box(100μm)]
+        @test metal_bounds(Cell(sch, target; only_nodes=[b, c], ignore_nodes=[b])) ==
+              [box(20μm)]
+        # Nodes whose subtree renders nothing leave no empty cells behind
+        @test [name(r) for r in refs(only_c)] == ["a_node"]
+        @test [name(r) for r in refs(only(refs(only_c)).structure)] == ["b_node"]
+        # A route selected without its ends
+        route_node = only(n for n in nodes(sch.graph) if component(n) isa RouteComponent)
+        @test metal_bounds(Cell(sch, target; only_nodes=[route_node])) == [route]
+        # A single node or id, not in a collection
+        @test metal_bounds(Cell(sch, target; only_nodes="c")) == [box(20μm)]
+        @test metal_bounds(Cell(sch, target; only_nodes=c)) == [box(20μm)]
+        @test metal_bounds(Cell(sch, target; ignore_nodes=:b)) ==
+              [box(0μm), box(20μm), route, box(100μm)]
+        # Indices in `nodes(sch.graph)`, as `find_components` returns them
+        @test metal_bounds(
+            Cell(sch, target; only_nodes=find_components(RouteComponent, sch))
+        ) == [route]
+        @test metal_bounds(
+            Cell(sch, target; only_nodes=findfirst(==(c), nodes(sch.graph)))
+        ) == [box(20μm)]
+    end
+
+    @testset "Composite" begin
+        inner = SchematicGraph("pair")
+        x = add_node!(inner, PortedBox(name="x"))
+        fuse!(inner, x => :p1, PortedBox(name="y") => :p0)
+        g = SchematicGraph("partial_composite")
+        pair = add_node!(g, BasicCompositeComponent(inner))
+        fuse!(g, pair => :_2_p1, PortedBox(name="e") => :p0)
+        sch = plan(g; log_dir=nothing)
+        check!(sch)
+        target = ArtworkTarget(tech)
+        @test metal_bounds(Cell(sch, target; only_nodes=[pair])) == [box(0μm), box(10μm)]
+        @test metal_bounds(Cell(sch, target; ignore_nodes=[pair])) == [box(20μm)]
+        @test_throws r"`only_nodes` entry \"x\" is not a top-level node.*composite's node" Cell(
+            sch,
+            target;
+            only_nodes=[x]
+        )
+        @test_throws r"`only_nodes` entry \(1, 1\) is .* part of the composite component in node \"pair\"" Cell(
+            sch,
+            target;
+            only_nodes=find_components(PortedBox, sch)
+        )
+    end
+
+    @testset "Target rendering options" begin
+        sch, _ = chain_schematic()
+        target = ArtworkTarget(tech; rendering_options=(; only_nodes=["c"]))
+        # Not passed on to the lower-level `render!`, which would warn
+        @test metal_bounds(Cell(sch, target; strict=:warn)) == [box(20μm)]
+        cell = Cell("partial", nm)
+        render!(cell, sch, target; strict=:warn)
+        @test metal_bounds(cell) == [box(20μm)]
+        # A keyword takes precedence
+        @test length(metal_bounds(Cell(sch, target; only_nodes=[], strict=:warn))) == 5
+        ignore_target = ArtworkTarget(tech; rendering_options=(; ignore_nodes=["b"]))
+        @test metal_bounds(Cell(sch, ignore_target; strict=:warn)) ==
+              [box(0μm), box(20μm), route, box(100μm)]
+    end
+
+    @testset "Entries that aren't nodes" begin
+        sch, _ = chain_schematic()
+        target = ArtworkTarget(tech)
+        @test_throws r"`only_nodes` entry \"e\" is not a top-level node" Cell(
+            sch,
+            target;
+            only_nodes=["e"]
+        )
+        _, other = chain_schematic()
+        @test_throws r"`ignore_nodes` entry \"a\" is a node of a different graph" Cell(
+            sch,
+            target;
+            ignore_nodes=[other.a]
+        )
+        @test_throws r"`only_nodes` entry 9 is not the index of a node" Cell(
+            sch,
+            target;
+            only_nodes=[9]
+        )
+        @test_throws r"`only_nodes` entry 1.5 is a `Float64`" Cell(
+            sch,
+            target;
+            only_nodes=[1.5]
+        )
+    end
+
+    @testset "SolidModel" begin
+        target = SolidModelTarget(tech; indexed_layers=[:port])
+        for render_fn! in (render!, render_conformal!), build in (false, true)
+            sch, (; c) = chain_schematic(; build)
+            sm = SolidModel("partial"; overwrite=true)
+            render_fn!(sm, sch, target; ignore_nodes=[:b])
+            # Ports are numbered over the whole schematic: `b`'s port is port 2
+            @test [hasgroup(sm, "port_$i", 2) for i = 1:4] == [true, false, true, true]
+            sm = SolidModel("partial"; overwrite=true)
+            render_fn!(sm, sch, target; only_nodes=[c])
+            @test [hasgroup(sm, "port_$i", 2) for i = 1:4] == [false, false, true, false]
+            xmin, ymin, _, xmax, ymax, _ = bounds3d(sm["metal", 2])
+            @test [xmin, ymin, xmax, ymax] ≈ [20, 0, 30, 10] atol = 1e-6
+            # From the target's rendering options, not passed on to `SolidModels.render!`
+            sm = SolidModel("partial"; overwrite=true)
+            only_c_target = SolidModelTarget(tech; indexed_layers=[:port], only_nodes=["c"])
+            render_fn!(sm, sch, only_c_target; strict=:warn)
+            @test [hasgroup(sm, "port_$i", 2) for i = 1:4] == [false, false, true, false]
+            # A keyword takes precedence
+            sm = SolidModel("partial"; overwrite=true)
+            render_fn!(sm, sch, only_c_target; ignore_nodes=:c, only_nodes=[], strict=:warn)
+            @test [hasgroup(sm, "port_$i", 2) for i = 1:4] == [true, true, false, true]
+        end
+    end
+
+    # A node whose geometry throws, so a render that includes it logs an error
+    @compdef struct BrokenBox <: Component
+        name = "broken"
+    end
+    SchematicDrivenLayout._geometry!(::CoordinateSystem, ::BrokenBox) =
+        error("BrokenBox geometry")
+    SchematicDrivenLayout.hooks(::BrokenBox) = (; p0=PointHook(0μm, 0μm, 0°))
+    # The errors go to a log file rather than the console
+    quiet_plan(g) = check!(with_logger(() -> plan(g; log_dir=tdir), NullLogger()))
+
+    @testset "Rendering again after an error" begin
+        g = SchematicGraph("partial_broken")
+        add_node!(g, PortedBox(name="a"))
+        broken = add_node!(g, BrokenBox())
+        sch = quiet_plan(g)
+        target = ArtworkTarget(tech)
+        @test_throws r"errors while rendering" Cell(sch, target)
+        @test metal_bounds(Cell(sch, target; ignore_nodes=[broken])) == [box(0μm)]
+        sm_target = SolidModelTarget(tech)
+        for render_fn! in (render!, render_conformal!)
+            sm = SolidModel("partial_broken"; overwrite=true)
+            @test_throws r"errors while rendering" render_fn!(sm, sch, sm_target)
+            sm = SolidModel("partial_broken"; overwrite=true)
+            render_fn!(sm, sch, sm_target; ignore_nodes=[broken])
+            @test hasgroup(sm, "metal", 2)
+        end
+        # Numbering a layer builds every node, so the first indexed render still fails
+        sm = SolidModel("partial_broken"; overwrite=true)
+        @test_throws r"errors while rendering" render!(
+            sm,
+            quiet_plan(g),
+            SolidModelTarget(tech; indexed_layers=[:port]);
+            ignore_nodes=[broken]
+        )
+    end
+
+    @testset "Experimental SolidModelTarget" begin
+        function square(name)
+            cs = CoordinateSystem(name, μm)
+            place!(cs, Rectangle(10μm, 10μm), SME.LayerRef(:metal))
+            return cs
+        end
+        g = SchematicGraph("exp_partial")
+        q1 = add_node!(g, BasicComponent(square("q1")))
+        spacer = add_node!(g, Spacer(p1=Point(50μm, 0μm)))
+        fuse!(g, spacer => :p1_west, BasicComponent(square("q2")) => :west)
+        sch = check!(plan(g; log_dir=nothing))
+        target = SME.SolidModelTarget(
+            SME.SourceStack(
+                :metal => SME.SourceLayer(SME.METAL; level=1);
+                levels=(1 => 0μm,)
+            )
+        )
+        for (selection, x) in (((; only_nodes=[q1]), 0), ((; ignore_nodes=["q1"]), 40))
+            sm = SolidModel("exp_partial"; overwrite=true)
+            render!(sm, sch, target; select_terminals=false, strict=:warn, selection...)
+            xmin, _, _, xmax, _, _ = bounds3d(sm["metal", 2])
+            @test [xmin, xmax] ≈ [x, x + 10] atol = 1e-6
+        end
+        # The geometry of a node that isn't selected isn't built
+        broken = add_node!(g, BrokenBox())
+        sch = quiet_plan(g)
+        sm = SolidModel("exp_partial"; overwrite=true)
+        @test_throws r"errors" render!(sm, sch, target; select_terminals=false)
+        sm = SolidModel("exp_partial"; overwrite=true)
+        render!(sm, sch, target; select_terminals=false, ignore_nodes=[broken])
+        xmin, _, _, xmax, _, _ = bounds3d(sm["metal", 2])
+        @test [xmin, xmax] ≈ [0, 50] atol = 1e-6
+    end
+
+    @testset "SolidModelComponent" begin
+        _author = SolidModel("partial_author"; overwrite=true)
+        brep = joinpath(tdir, "partial_cube.brep")
+        gmsh.model.occ.addBox(-5, -5, -5, 10, 10, 10)
+        gmsh.model.occ.synchronize()
+        gmsh.write(brep)
+        g = SchematicGraph("partial_smc")
+        box_node = add_node!(g, PortedBox(name="box"))
+        cad = fuse!(
+            g,
+            box_node => :p1,
+            SolidModelComponent(brep, SemanticMeta(:chip); name="cad") => :west
+        )
+        sch = plan(g; log_dir=nothing)
+        check!(sch)
+        target = SolidModelTarget(tech)
+        sm = SolidModel("partial_smc"; overwrite=true)
+        render!(sm, sch, target; ignore_nodes=[cad])
+        @test !hasgroup(sm, cad.id, 3)
+        @test hasgroup(sm, "metal", 2)
+        sm = SolidModel("partial_smc"; overwrite=true)
+        render!(sm, sch, target; only_nodes=[cad])
+        @test hasgroup(sm, cad.id, 3)
+        @test !hasgroup(sm, "metal", 2)
+        # A part of a composite component goes with the composite's node
+        outer = SchematicGraph("partial_smc_composite")
+        boxed = add_node!(outer, BasicCompositeComponent(g))
+        e = fuse!(outer, boxed => :_1_p0, PortedBox(name="e") => :p1)
+        sch = plan(outer; log_dir=nothing)
+        check!(sch)
+        sm = SolidModel("partial_smc"; overwrite=true)
+        render!(sm, sch, target; ignore_nodes=[boxed])
+        @test !hasgroup(sm, "partial_smc.cad", 3)
+        sm = SolidModel("partial_smc"; overwrite=true)
+        render!(sm, sch, target; ignore_nodes=[e])
+        @test hasgroup(sm, "partial_smc.cad", 3)
+    end
+end
