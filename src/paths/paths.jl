@@ -88,7 +88,8 @@ import DeviceLayout:
 import DeviceLayout.Polygons: segmentize, intersects
 import DeviceLayout: bounds, halo
 
-export Path, Route, StraightAnd90, StraightAnd45, BSplineRouting, CompoundRouteRule
+export Path,
+    Route, StraightAnd90, StraightAnd45, DubinsRouting, BSplineRouting, CompoundRouteRule
 
 export α0, α1, p0, p1, style0, style1, discretestyle1, contstyle1
 export reconcile!,
@@ -941,6 +942,7 @@ include("segments/offset.jl")
 include("segments/bspline_approximation.jl")
 include("segments/bspline_optimization.jl")
 
+include("dubins.jl")
 include("routes.jl")
 
 include("channel_routing_core.jl")

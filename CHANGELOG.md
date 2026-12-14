@@ -22,6 +22,9 @@ The format of this changelog is based on
     default). With `dim=2` or `dim=1`, it imprints surfaces or curves, such as a port face,
     into a model that is already conformal, and every group keeps its entities
     ([#390](https://github.com/aws-cqc/DeviceLayout.jl/issues/390)).
+  - `Paths.DubinsRouting(bend_radius)` routes between any start and end directions along the
+    shortest forward path of straight segments and fixed-radius turns, using `Straight` and
+    `Turn` segments.
 
 ### Changed
 

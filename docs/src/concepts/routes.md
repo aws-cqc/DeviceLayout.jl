@@ -24,6 +24,42 @@ implementing a specialization for `_route!` directly.
 Others use the rule to route from waypoint to waypoint by implementing `_route_leg!`.
 For example, each leg in `StraightAnd90` routing has a single 90-degree bend with up to one straight segment on either side, or a single straight segment if no bend is necessary.
 
+## Arbitrary directions with a fixed bend radius
+
+`StraightAnd90` and `StraightAnd45` require the start and end directions to lie on a 4- or
+8-point compass. [`Paths.DubinsRouting`](@ref) connects any start and end directions using
+straight segments and turns of a single fixed radius, taking the shortest such path that
+never reverses. Each leg has at most three segments: two turns joined by a straight
+segment, or three turns. Unlike `BSplineRouting`, the result is made only of `Straight` and
+`Turn` segments, but its curvature jumps where they meet.
+
+The shortest path can loop when the endpoint is close to or behind the start, so check
+the result when endpoints are close together relative to the bend radius. Without
+`waydirs`, each waypoint is passed parallel to the line between its neighboring points.
+
+```@example dubins
+using DeviceLayout, .PreferredUnits, FileIO
+import DeviceLayout.Graphics: inch
+c = Cell("dubins")
+rule = Paths.DubinsRouting(100μm)
+for (i, (p1, α1)) in enumerate([
+    (Point(600.0, 300.0)μm, 30°),  # Turn, straight, turn
+    (Point(100.0, 100.0)μm, 180°), # Close endpoint: three turns
+    (Point(-200.0, 0.0)μm, 0°)     # Behind the start: loop around
+])
+    offset = Point(0.0μm, -500.0μm * i)
+    pa = Path(offset)
+    route!(pa, p1 + offset, α1, rule, Paths.Trace(5μm))
+    render!(c, pa, GDSMeta())
+end
+save("dubins_routes.svg", c; width=4inch, height=4inch, background=:white);
+nothing; # hide
+```
+
+```@raw html
+<img src="../dubins_routes.svg" style="width:4in;"/>
+```
+
 ## Channel routing
 
 `RouteChannels` offer a way to run routes in parallel, with routes joining or leaving a channel at different points. Using [`Paths.SingleChannelRouting`](@ref), we can set the "track" (a curve offset from the channel centerline) for each route to follow through the channel, as well as some rules for joining and leaving the channel from route start and end points. Here's a basic example with a straight channel:
