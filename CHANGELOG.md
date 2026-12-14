@@ -31,6 +31,12 @@ The format of this changelog is based on
     default). With `dim=2` or `dim=1`, it imprints surfaces or curves, such as a port face,
     into a model that is already conformal, and every group keeps its entities
     ([#390](https://github.com/aws-cqc/DeviceLayout.jl/issues/390)).
+  - `meander!(path, spec::Paths.MeanderSpec; to, length | total_length)` extends a path to a
+    point straight ahead with a meander of a given length, or to a given total path length,
+    solving the row count and row lengths. The meander stays inside `region` and reports
+    which constraint fails when it can't. `Paths.Transverse` covers the shapes of `bellow!`
+    and `radiator` for an end point straight ahead, and `Paths.meander_capacity` gives the
+    range of lengths that fit. (#21)
 
 ### Changed
 
