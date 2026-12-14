@@ -25,6 +25,10 @@ default implementation of `reconcile!` does nothing.) The `Path` will then be ro
 waypoint-to-waypoint such that the path starts at `r.p0`, passes through each
 point in `r.waypoints` in order, and then ends at `r.p1`. Alternatively,
 `_route!` can be implemented to use `r.waypoints` and/or `r.waydirs` all at once as desired.
+
+For a route with a generic [`Paths.Taper`](@ref) style, the rule receives
+`Paths.NoRenderContinuous()` as `sty`, and `route!` then combines the new segments into one
+node with the taper.
 """
 abstract type RouteRule end
 
@@ -541,6 +545,11 @@ _route!(path, p_end, α_end, rule, sty, waypoints, waydirs)
 ```
 
 followed by checking that the endpoint was successfully reached.
+
+A taper style such as [`Paths.TaperCPW`](@ref) tapers once over the whole route. With a
+generic [`Paths.Taper`](@ref), the new segments are combined into one node by
+[`Paths.simplify!`](@ref), and the taper is resolved from the neighboring styles like any
+other generic taper.
 """
 function route!(
     path::Path{S},
@@ -565,7 +574,9 @@ function route!(
         waydirs,
         initialize_waydirs=initialize_waydirs
     )
-    _route!(path, p_end, α_end, rule, sty, waypoints, waydirs)
+    first_new = length(path) + 1
+    _route!(path, p_end, α_end, rule, _leg_style(sty), waypoints, waydirs)
+    _style_route!(path, first_new:length(path), sty)
     isapprox_angle(α1(path), α_end) || @error """
                                                         Could not automatically route to destination with the correct arrival angle \
                                                         (got $(α1(path)) instead of $α_end). Try adding or adjusting waypoints.\
@@ -576,6 +587,55 @@ function route!(
                  (got $(p1(path)) instead of $p_end). Try adding or adjusting waypoints.\
                  """ _group = :route
 end
+
+# A generic taper has no widths of its own, so the legs are routed with a placeholder and
+# combined afterwards into one node that takes the taper.
+_leg_style(sty) = without_attachments(sty) isa Taper ? NoRenderContinuous() : sty
+
+# Whether the widths of `sty` depend on the length it is applied over, as for a `TaperCPW`
+_needs_length(sty::Style) = sty isa ContinuousStyle{true}
+_needs_length(sty::DecoratedStyle) = _needs_length(sty.s)
+_needs_length(sty::OverlayStyle) = _needs_length(sty.s) || any(_needs_length, sty.overlay)
+
+function _style_route!(path::Path, inds, sty)
+    isempty(inds) && return nothing
+    if without_attachments(sty) isa Taper
+        length(inds) > 1 && simplify!(path, inds)
+        setstyle!(path[first(inds)], sty)
+    elseif _needs_length(sty)
+        _pin_over_route!(path, inds, sty)
+    end
+    return nothing
+end
+
+# Rules give each leg its own copy of a taper, so the taper is pinned again over the whole route
+function _pin_over_route!(path::Path, inds, sty)
+    route_length = sum(pathlength, nodes(path)[inds])
+    iszero(route_length) && return nothing
+    route_sty = _withlength!(copy(sty), route_length)
+    start = zero(route_length)
+    for i in inds
+        stop = start + pathlength(path[i])
+        if stop > start
+            setstyle!(path[i], pin(route_sty; start, stop))
+        else
+            # `pin` needs `stop > start`. The node renders nothing, but it would place the
+            # attachments again.
+            setstyle!(path[i], _remove_attachments(style(path[i])))
+        end
+        start = stop
+    end
+    return nothing
+end
+
+# Unlike `without_attachments`, also removes attachments on overlays
+_remove_attachments(sty::Style) = sty
+_remove_attachments(sty::DecoratedStyle) = _remove_attachments(sty.s)
+_remove_attachments(sty::OverlayStyle) = OverlayStyle(
+    _remove_attachments(sty.s),
+    Style[_remove_attachments(o) for o in sty.overlay],
+    copy(sty.overlay_metadata)
+)
 
 """
     function _route!(path::Path, p_end::Point, α_end, rule::RouteRule, sty, waypoints, waydirs)
@@ -687,9 +747,7 @@ function _route_leg!(
     l3 = _nonnegligible_length(abs(perp) - bend_r, S)
 
     # Taper styles need to know the total length to split the taper appropriately
-    if isa(sty, ContinuousStyle{true})
-        sty = typeof(sty)((getfield(sty, i) for i = 1:(nfields(sty) - 1))..., l1 + l2 + l3)
-    end
+    _needs_length(sty) && (sty = _withlength!(copy(sty), l1 + l2 + l3))
 
     seg_sty = [
         l1 > zero(l1) ? pin(sty, stop=l1) : sty,
@@ -733,12 +791,7 @@ function _route_leg!(
     d_straight = _nonnegligible_length(abs(par) - abs(perp) - d, S)
 
     # Taper styles need to know the total length to split the taper appropriately
-    if isa(sty, ContinuousStyle{true})
-        sty = typeof(sty)(
-            (getfield(sty, i) for i = 1:(nfields(sty) - 1))...,
-            d_diag + l_bend + d_straight
-        )
-    end
+    _needs_length(sty) && (sty = _withlength!(copy(sty), d_diag + l_bend + d_straight))
 
     seg_sty = [
         d_straight > zero(d_straight) ? pin(sty, stop=d_straight) : sty,

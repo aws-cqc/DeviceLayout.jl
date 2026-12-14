@@ -16,6 +16,9 @@ Route(rule, hook0::PointHook, hook1::PointHook; kwargs...) =
         meta::Meta
         _path::Path{T}
         _planned::Bool
+        _taper_ends::Union{Nothing, Tuple{Paths.Style, Paths.Style}}
+        _local_waypoints::Union{Nothing, Tuple{Vector{Point{T}}, Vector{typeof(1.0°)}}}
+        _planned_waypoints::Union{Nothing, Tuple{Vector{Point{T}}, Vector{typeof(1.0°)}}}
 
 Wraps a `Route` in a `Component` type for use with schematics.
 
@@ -36,6 +39,12 @@ mutable struct RouteComponent{T, R <: Paths.RouteRule} <: AbstractComponent{T}
     meta::Meta
     _path::Path{T}
     _planned::Bool
+    # For a `Taper()` style, the styles of the hooks at its ends, set by `plan`
+    _taper_ends::Union{Nothing, Tuple{Paths.Style, Paths.Style}}
+    # Route-local waypoints and waydirs as given, which each `plan` transforms to global ones
+    _local_waypoints::Union{Nothing, Tuple{Vector{Point{T}}, Vector{typeof(1.0°)}}}
+    # The global ones the last `plan` set on `r`, to tell them from ones assigned since
+    _planned_waypoints::Union{Nothing, Tuple{Vector{Point{T}}, Vector{typeof(1.0°)}}}
     function RouteComponent{T, R}(n, r, g, s, m) where {T, R}
         length(s) > 1 && Base.depwarn(
             "A `RouteComponent` with a vector of styles is deprecated and will be removed " *
@@ -43,7 +52,7 @@ mutable struct RouteComponent{T, R <: Paths.RouteRule} <: AbstractComponent{T}
             "leg, each with a single style.",
             :RouteComponent
         )
-        return new{T, R}(n, r, g, s, m, Path{T}(n), true)
+        return new{T, R}(n, r, g, s, m, Path{T}(n), true, nothing, nothing, nothing)
     end
 end
 RouteComponent(
@@ -54,24 +63,62 @@ RouteComponent(
     meta::Meta
 ) where {T, R} = RouteComponent{T, R}(name, r, gw, [sty], meta)
 
+_has_generic_taper(rc::RouteComponent) =
+    length(rc.sty) == 1 && _undec(rc.sty[1]) isa Paths.Taper
+
+_has_taper_ends(rc::RouteComponent) = _has_generic_taper(rc) && !isnothing(rc._taper_ends)
+
+# The styles the route is drawn with: a generic taper is replaced by the one resolved at `plan`
+function _route_styles(rc::RouteComponent{T}) where {T}
+    _has_taper_ends(rc) || return rc.sty
+    sty0, sty1 = rc._taper_ends
+    return [Paths._taper_between(sty0, zero(T), sty1, zero(T))]
+end
+
 function hooks(rc::RouteComponent{T}) where {T}
     rc._planned ||
         @warn "Route component $(rc.name) has not been planned; returning hooks at its unplanned endpoints with its declared styles. Call `plan` first."
     # Once the path is built, take styles from its ends, since they can depend on its length.
     # Don't build it here: `build!` reuses a built path, so it wouldn't report routing errors.
-    built = !isempty(rc._path)
-    p0 = StyledHook(
-        PointHook(rc.r.p0, rc.r.α0),
-        built ? hook_style(p0_hook(rc._path)) :
-        Paths.nextstyle(reverse(_undec(rc.sty[1]), pathlength(rc._path))),
-        rc.meta
-    )
-    p1 = StyledHook(
-        PointHook(rc.r.p1, rc.r.α1 + 180°),
-        built ? hook_style(p1_hook(rc._path)) : Paths.nextstyle(_undec(rc.sty[end])),
-        rc.meta
-    )
+    if _has_taper_ends(rc)
+        sty0, sty1 = rc._taper_ends
+    elseif !isempty(rc._path)
+        sty0, sty1 = hook_style(p0_hook(rc._path)), hook_style(p1_hook(rc._path))
+    else
+        sty0 = Paths.nextstyle(reverse(_undec(rc.sty[1]), pathlength(rc._path)))
+        sty1 = Paths.nextstyle(_undec(rc.sty[end]))
+    end
+    p0 = StyledHook(PointHook(rc.r.p0, rc.r.α0), sty0, rc.meta)
+    p1 = StyledHook(PointHook(rc.r.p1, rc.r.α1 + 180°), sty1, rc.meta)
     return (; p0, p1)
+end
+
+function _resolve_taper!(rc::RouteComponent, h0, h1, hook0::Pair, hook1::Pair)
+    if _has_generic_taper(rc)
+        empty!(rc._path) # drawn with the hook styles of an earlier plan
+        rc._taper_ends = nothing
+        rc._taper_ends = (_taper_end_style(rc, h0, hook0), _taper_end_style(rc, h1, hook1))
+    elseif !isnothing(rc._taper_ends)
+        empty!(rc._path) # drawn with the taper of an earlier plan
+        rc._taper_ends = nothing
+    end
+    return nothing
+end
+
+function _taper_end_style(rc::RouteComponent, h, hook::Pair)
+    hs = hook_style(h)
+    sty = isnothing(hs) ? hs : Paths.undecorated(hs)
+    (sty isa Paths.SimpleTrace || sty isa Paths.SimpleCPW) && return sty
+    found = isnothing(sty) ? "is not a `StyledHook`" : "has style $(summary(sty))"
+    throw(
+        ArgumentError(
+            "Route $(rc.name) has a generic `Paths.Taper()` style, which needs a " *
+            "constant-width `Trace` or `CPW` style at both ends, but hook " *
+            "$(first(hook).id)=>:$(last(hook)) $found. Make it a `StyledHook` with a " *
+            "constant-width `Trace` or `CPW` style, or give the route a " *
+            "`Paths.TaperTrace` or `Paths.TaperCPW` style."
+        )
+    )
 end
 
 function redecorate!(path::Path, sty::Paths.Style) end
@@ -110,7 +157,7 @@ function path(rc::RouteComponent)
             r.p1,
             r.α1,
             r.rule,
-            _undec(rc.sty[1]);
+            _undec(only(_route_styles(rc)));
             waypoints=copy(r.waypoints),
             waydirs=copy(r.waydirs)
         )
@@ -215,6 +262,10 @@ The route will have start and endpoints at the origin until a method like `plan!
 `waypoints` and `waydirs` are in route-local coordinates where the origin is the route start
 and the x-axis is the route's initial direction (unless `global_waypoints` is `true`, in which
 case they are in global coordinates of the parent `Schematic`), and `rule` determines how they will be used.
+
+A generic `Paths.Taper()` style tapers from the style of the first hook to the style of the
+second, both found when the graph is planned. Planning raises an error if either hook is not
+a `StyledHook` with a constant-width `Trace` or `CPW` style.
 
 Additional keyword arguments will become vertex properties for the `RouteComponent`'s node.
 

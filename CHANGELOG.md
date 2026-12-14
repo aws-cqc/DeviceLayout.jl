@@ -82,6 +82,10 @@ The format of this changelog is based on
     readout, with each node where it is in the full layout. A target's `rendering_options`
     can also give them ([#9](https://github.com/aws-cqc/DeviceLayout.jl/issues/9)).
 
+  - A generic `Paths.Taper()` style works on `route!` (#12). On a `Path`, the new segments
+    are combined into one node that tapers between its neighbors. On a `SchematicGraph`, the
+    taper is resolved from the `StyledHook`s at the route's ends when the graph is planned.
+
 ### Changed
 
   - Curvature mesh sizing covers B-splines and their offsets, as it does arcs: points at
@@ -180,6 +184,17 @@ The format of this changelog is based on
     `vertex_merge_atol`.
   - A schematic `render!` or `render_conformal!` no longer throws under `strict` because an
     earlier render of the same schematic logged an error.
+
+  - `route!` with a `TaperTrace` or `TaperCPW` tapers once over the whole route (#12).
+    - A route with more than one leg, including one with waypoints or one where
+      `StraightAnd90` or `StraightAnd45` adds a leg, previously tapered each leg from the
+      start width to the end width, so the width jumped back to the start width at each leg.
+    - Tapers wrapped in a `DecoratedStyle` or `OverlayStyle`, including a taper overlay on a
+      plain style, work with `StraightAnd90` and `StraightAnd45`; they threw an error before.
+      A decorated taper places its attachments once along the route, where other decorated
+      styles place them on each leg.
+  - A generic `Paths.Taper()` node with attachments renders; it threw a `MethodError`.
+  - Planning a schematic more than once no longer moves a route with route-local waypoints.
 
 ### Deprecated
 
