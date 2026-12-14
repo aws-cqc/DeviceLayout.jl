@@ -101,6 +101,8 @@ SchematicDrivenLayout contains some prototype schematic-visualization methods: i
 
 Once you have your schematic, you can [`render!`](@ref render!(::SchematicDrivenLayout.AbstractCoordinateSystem, ::SchematicDrivenLayout.Schematic, ::SchematicDrivenLayout.LayoutTarget)) it to a `Cell` using a [`LayoutTarget`](@ref) (for GDS files), or to a `SolidModel` with a [`SolidModelTarget`](@ref) (for 3D models). See also [Concepts: Rendering](@ref concept-rendering) and [Concepts: SolidModels](@ref concept-solidmodels).
 
+To render only part of a schematic, for example to simulate one qubit and its readout, pass `only_nodes` or `ignore_nodes` to `render!`. Each node that is rendered is at its position in the full schematic, and routes are rendered only if they are selected themselves. Geometry placed directly in the schematic, such as a simulation area, is always rendered, and a `SolidModelTarget`'s operations are applied as in a full render, so an operation on geometry that isn't rendered logs as it would for a schematic without that geometry.
+
 [`build!`](@ref), an optional intermediate step between `plan` and `render!`, is useful for some workflows. `build!` instantiates all component geometries, replacing the `Component`s in the schematic's internal coordinate system with their corresponding `CoordinateSystem`s. This can help with debugging, for example, by separating the construction of native `CoordinateSystem` geometry out from rendering that geometry to backend-specific primitives (`Polygon`s for `Cell`s or plane surfaces for `SolidModel`s).
 
 ## Example

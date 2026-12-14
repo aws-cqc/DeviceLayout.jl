@@ -1641,6 +1641,124 @@ function build!(sch::Schematic, geometry_fn=geometry; strict=:error)
 end
 build!(sch::Schematic, t::Target; strict=:error) = build!(sch; strict=strict)
 
+# A predicate on the top-level nodes of `sch`, from the `only_nodes` and `ignore_nodes`
+# keywords of the schematic `render!` methods. It compares node ids, so it also holds for
+# the nodes of a `deepcopy` of `sch`.
+function node_inclusion(sch::Schematic, only_nodes, ignore_nodes)
+    only_ids = _schematic_node_ids(sch, only_nodes, :only_nodes)
+    ignore_ids = _schematic_node_ids(sch, ignore_nodes, :ignore_nodes)
+    return node -> (isempty(only_ids) || node.id in only_ids) && !(node.id in ignore_ids)
+end
+
+function _schematic_node_ids(sch::Schematic, entries, keyword::Symbol)
+    entries isa Union{AbstractString, Symbol, ComponentNode} && (entries = (entries,))
+    return Set{String}(_schematic_node(sch, entry, keyword).id for entry in entries)
+end
+
+function _schematic_node(sch::Schematic, id::Union{AbstractString, Symbol}, keyword::Symbol)
+    node = get(sch.graph.node_dict, Symbol(id), nothing)
+    isnothing(node) && throw(
+        ArgumentError(
+            "`$keyword` entry $(repr(string(id))) is not a top-level node of schematic " *
+            "$(repr(sch.name)). Pass nodes of `sch.graph` or their ids; for a part of " *
+            "a composite component, pass the composite's node."
+        )
+    )
+    return node
+end
+
+function _schematic_node(sch::Schematic, entry::ComponentNode, keyword::Symbol)
+    node = _schematic_node(sch, entry.id, keyword)
+    node === entry || throw(
+        ArgumentError(
+            "`$keyword` entry $(repr(entry.id)) is a node of a different graph than " *
+            "that of schematic $(repr(sch.name)). Pass nodes of `sch.graph` or their ids."
+        )
+    )
+    return node
+end
+
+function _schematic_node(sch::Schematic, index::Int, keyword::Symbol)
+    graph_nodes = nodes(sch.graph)
+    checkbounds(Bool, graph_nodes, index) || throw(
+        ArgumentError(
+            "`$keyword` entry $index is not the index of a node of schematic " *
+            "$(repr(sch.name)), which has $(length(graph_nodes)) top-level nodes."
+        )
+    )
+    return graph_nodes[index]
+end
+
+# The index of a part of a composite component, as `find_nodes` returns it
+function _schematic_node(
+    sch::Schematic,
+    path::Tuple{Int, Int, Vararg{Int}},
+    keyword::Symbol
+)
+    composite = _schematic_node(sch, first(path), keyword)
+    throw(
+        ArgumentError(
+            "`$keyword` entry $path is the index of a part of the composite component in " *
+            "node $(repr(composite.id)); pass that node to select the composite."
+        )
+    )
+end
+
+function _schematic_node(sch::Schematic, entry, keyword::Symbol)
+    throw(
+        ArgumentError(
+            "`$keyword` entry $(repr(entry)) is a `$(typeof(entry))`. Pass nodes of " *
+            "`sch.graph`, their ids, or their indices in `nodes(sch.graph)`."
+        )
+    )
+end
+
+# The keywords of the schematic `render!` methods that select nodes, which a target's
+# `rendering_options` can also give; they aren't passed on to the lower-level `render!`
+const NODE_SELECTION_KEYWORDS = (:only_nodes, :ignore_nodes)
+
+_without_node_selection(kw) =
+    (; (k => v for (k, v) in pairs(kw) if !(k in NODE_SELECTION_KEYWORDS))...)
+
+# The schematic's coordinate system, with only the nodes for which `include_node` is true.
+# `plan` puts a node's coordinate system inside that of the node it was planned from, so
+# a node that isn't included keeps its references to other nodes and loses only its own
+# geometry: its component, and the entities `index_layer!` placed in it.
+function selected_coordinate_system(sch::Schematic, include_node)
+    nodes_by_cs = IdDict{GeometryStructure, ComponentNode}(
+        structure(ref) => node for (node, ref) in sch.ref_dict
+    )
+    all(include_node, values(nodes_by_cs)) && return sch.coordinate_system
+    return _select_nodes(sch.coordinate_system, nodes_by_cs, include_node, true)
+end
+
+function _select_nodes(
+    cs::CoordinateSystem{S},
+    nodes_by_cs,
+    include_node,
+    keep_own::Bool
+) where {S}
+    selected = CoordinateSystem{S}(name(cs))
+    if keep_own
+        append!(selected.elements, elements(cs))
+        append!(selected.element_metadata, element_metadata(cs))
+    end
+    for ref in refs(cs)
+        node = get(nodes_by_cs, structure(ref), nothing)
+        if isnothing(node)
+            keep_own && push!(selected.refs, ref)
+            continue
+        end
+        child = _select_nodes(structure(ref), nodes_by_cs, include_node, include_node(node))
+        # Leave out a node whose subtree has nothing to render, rather than an empty cell
+        isempty(elements(child)) && isempty(refs(child)) && continue
+        child_ref = copy(ref)
+        child_ref.structure = child
+        push!(selected.refs, child_ref)
+    end
+    return selected
+end
+
 function DeviceLayout.halo(
     sch::Schematic,
     outer_delta,
@@ -1663,12 +1781,31 @@ end
         sch::Schematic,
         target::LayoutTarget;
         strict=:error,
+        only_nodes=get(target.rendering_options, :only_nodes, []),
+        ignore_nodes=get(target.rendering_options, :ignore_nodes, []),
         kwargs...
     )
 
 Render the schematic `sch` to `cs` using `target`'s rendering options, without modifying `sch`.
 
 Users must run `check!(sch)` before calling this method; otherwise, it will throw an error.
+
+`only_nodes` and `ignore_nodes` select which nodes of `sch.graph` are rendered, for example
+to simulate part of a device:
+
+  - If `only_nodes` is not empty, only the nodes in it are rendered.
+  - Nodes in `ignore_nodes` are not rendered.
+  - Entries are `ComponentNode`s, node ids (`String` or `Symbol`), or indices in
+    `nodes(sch.graph)`, such as those [`find_nodes`](@ref) returns with `depth=1`. A single
+    node, id or index can also be passed on its own.
+  - Each rendered node is at its position in the full schematic.
+  - A route is rendered only if it is selected itself, even when both of its ends are.
+  - Only top-level nodes can be selected: a composite component's node is rendered whole or
+    not at all.
+  - Geometry placed directly in `sch`, rather than in a node, is always rendered: for
+    example a chip outline, a simulation area, wave ports or `autofill!` output.
+  - The target's `rendering_options` can give either keyword; a keyword passed to `render!`
+    takes precedence.
 
 The `strict` keyword should be `:error`, `:warn`, or `:no`.
 
@@ -1688,17 +1825,27 @@ function render!(
     sch::Schematic,
     target::LayoutTarget;
     strict=:error,
+    only_nodes=get(target.rendering_options, :only_nodes, []),
+    ignore_nodes=get(target.rendering_options, :ignore_nodes, []),
     kwargs...
 )
     sch.checked[] || error(
         "Cannot render an unchecked Schematic. Run check!(sch::Schematic), or override by setting sch.checked[] = true (not recommended!)"
     )
+    include_node = node_inclusion(sch, only_nodes, ignore_nodes)
     DeviceLayout.reset_render_kwarg_warnings!()
     reopen_logfile(sch, :render)
+    # Reset so that `strict` judges only this render, not an earlier one of `sch`
+    delete!(sch.logger.max_level_logged, :render)
     try
         with_logger(sch.logger) do
             with_geometry_resolution_context() do
-                return render!(cs, sch.coordinate_system; _maps(target)..., kwargs...)
+                return render!(
+                    cs,
+                    selected_coordinate_system(sch, include_node);
+                    _without_node_selection(_maps(target))...,
+                    kwargs...
+                )
             end
         end
     finally
