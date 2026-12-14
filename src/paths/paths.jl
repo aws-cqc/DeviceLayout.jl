@@ -86,6 +86,7 @@ import DeviceLayout:
     uniquename,
     xrefl
 import DeviceLayout.Polygons: segmentize, intersects
+import DeviceLayout.Rectangles: Rectangle
 import DeviceLayout: bounds, halo
 
 export Path, Route, StraightAnd90, StraightAnd45, BSplineRouting, CompoundRouteRule
@@ -940,6 +941,7 @@ include("segments/bspline.jl")
 include("segments/offset.jl")
 include("segments/bspline_approximation.jl")
 include("segments/bspline_optimization.jl")
+include("meanders.jl")
 
 include("routes.jl")
 

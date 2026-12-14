@@ -28,6 +28,9 @@
     corner!
     launch!
     meander!
+    Paths.MeanderSpec
+    Paths.Transverse
+    Paths.meander_capacity
     overlay!
     reconcile!
     Paths.round_trace_transitions!
