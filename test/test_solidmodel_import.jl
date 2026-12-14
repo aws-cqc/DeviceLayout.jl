@@ -857,6 +857,25 @@ end
         @test placed_sig(ss, ps) == placed_sig(sd, pd)
     end
 
+    @testset "flipped copies, and a flip alone" begin
+        flips = [false, true, true]
+        sd = destination("scratch_direct_flip")
+        pd = place_directly!(sd, xao, trs; z=[0μm, 5μm, 10μm], flip=flips, group_map=maps)
+        ss = destination("scratch_placed_flip")
+        ps = import_solid!(ss, xao, trs; z=[0μm, 5μm, 10μm], flip=flips, group_map=maps)
+        @test model_sig(ss) == model_sig(sd)
+        @test placed_sig(ss, ps) == placed_sig(sd, pd)
+        # A flip with no other motion still moves the part, so it takes the scratch path.
+        @test SM._moves(ScaledIsometry(), 0μm, 1.0, true)
+        @test !SM._moves(ScaledIsometry(), 0μm, 1.0, false)
+        sd = destination("scratch_direct_fliponly")
+        pd = place_directly!(sd, xao, [ScaledIsometry()]; flip=true, group_map=identity)
+        ss = destination("scratch_placed_fliponly")
+        ps = import_solid!(ss, xao, [ScaledIsometry()]; flip=true)
+        @test model_sig(ss) == model_sig(sd)
+        @test placed_sig(ss, ps) == placed_sig(sd, pd)
+    end
+
     @testset "a sheet attached to solids, read once per copy" begin
         src = SolidModel("scratch_port_author"; overwrite=true)
         gmsh.model.set_current("scratch_port_author")
