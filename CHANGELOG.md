@@ -86,6 +86,12 @@ The format of this changelog is based on
 
 ### Fixed
 
+  - `SolidModels.import_solid!` no longer slows down with the size of the model when it
+    moves a `.xao` part into place
+    ([#394](https://github.com/aws-cqc/DeviceLayout.jl/issues/394)). A `.xao` merge
+    synchronizes the part's entities, and moving synchronized entities makes the next
+    synchronize take time in proportion to the whole model. Such a part is now read and
+    placed in a temporary model and then merged into the `SolidModel` in place.
   - A curve-preserving Boolean of two regions that share a curve, such as a region and the
     hole it fills, could return the curve as a polyline in one of them. One region holds the
     curve and the other its `reverse`, and the two were discretized at different points: a
