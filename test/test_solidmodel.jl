@@ -2750,7 +2750,7 @@ end
         entmap = [[(Int32(3), Int32(1))]]
         # Both sheets count as new and match, so neither can be chosen.
         moved =
-            @test_logs (:warn, r"2 new entities match its centroid and size") SolidModels._retagged_bystanders(
+            @test_logs (:warn, r"2 entities match its centroid and size") SolidModels._retagged_bystanders(
                 Dict(gone => key),
                 none_before,
                 entmap
@@ -2758,7 +2758,7 @@ end
         @test isempty(moved[gone])
         # No new entity matches.
         moved =
-            @test_logs (:warn, r"0 new entities match its centroid and size") SolidModels._retagged_bystanders(
+            @test_logs (:warn, r"0 entities match its centroid and size") SolidModels._retagged_bystanders(
                 Dict(gone => key .+ 100.0),
                 none_before,
                 entmap
@@ -2787,6 +2787,13 @@ end
         moved = @test_logs min_level = Logging.Warn SolidModels._retagged_bystanders(
             Dict(gone => SolidModels._shape_key(lower)),
             Set{Tuple{Int32, Int32}}(),
+            [[(Int32(3), Int32(1))]]
+        )
+        @test moved[gone] == [lower]
+        # gmsh can give the rebuilt face a tag that another entity had before the fragment.
+        moved = @test_logs min_level = Logging.Warn SolidModels._retagged_bystanders(
+            Dict(gone => SolidModels._shape_key(lower)),
+            Set([lower, upper]),
             [[(Int32(3), Int32(1))]]
         )
         @test moved[gone] == [lower]

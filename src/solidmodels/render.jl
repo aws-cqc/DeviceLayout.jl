@@ -1837,8 +1837,8 @@ end
     _retagged_bystanders(bystanders, ents_before, entmap)
 
 Map each bystander whose tag vanished or changed shape to its new tag, found by shape key
-among new entities that no operand maps to. Without a unique match it maps to no tag and is
-dropped from its groups, with a warning.
+among entities that no operand maps to: new ones first, then, since gmsh can reuse a freed
+tag, any other. Without a unique match it is dropped from its groups, with a warning.
 """
 function _retagged_bystanders(bystanders, ents_before, entmap)
     moved = Dict{Tuple{Int32, Int32}, Vector{Tuple{Int32, Int32}}}()
@@ -1853,23 +1853,35 @@ function _retagged_bystanders(bystanders, ents_before, entmap)
     ])
     isempty(lost) && return moved
     mapped = Set{Tuple{Int32, Int32}}(vcat(entmap...))
-    unclaimed = [dt for dt in exists if !(dt in ents_before) && !(dt in mapped)]
-    keys_after = Dict(dt => _shape_key(dt) for dt in unclaimed)
-    # Each new entity is claimed at most once, so two bystanders cannot move onto it.
+    # Bystanders that kept their tag and shape are not candidates for the others.
+    kept = Set{Tuple{Int32, Int32}}(dt for dt in keys(bystanders) if !(dt in lost))
+    fresh = [dt for dt in exists if !(dt in ents_before) && !(dt in mapped)]
+    keys_after = Dict(dt => _shape_key(dt) for dt in fresh)
+    # Each entity is claimed at most once, so two bystanders cannot move onto it.
     claimed = Set{Tuple{Int32, Int32}}()
+    matches(dt, pool) = [
+        c for c in pool if c[1] == dt[1] &&
+        !(c in claimed) &&
+        _same_shape(bystanders[dt], get!(() -> _shape_key(c), keys_after, c))
+    ]
+    reused = nothing   # entities with a tag seen before the fragment, keyed only if needed
     for dt in lost
-        cands = [
-            c for c in unclaimed if c[1] == dt[1] &&
-            !(c in claimed) &&
-            _same_shape(bystanders[dt], keys_after[c])
-        ]
+        cands = matches(dt, fresh)
+        if isempty(cands)
+            isnothing(reused) && (
+                reused = [
+                    c for c in exists if c in ents_before && !(c in mapped) && !(c in kept)
+                ]
+            )
+            cands = matches(dt, reused)
+        end
         if length(cands) == 1
             moved[dt] = cands
             push!(claimed, only(cands))
         else
             moved[dt] = Tuple{Int32, Int32}[]
             @warn "fragment: $(dt), outside the fragment region, was retagged and " *
-                  "$(length(cands)) new entities match its centroid and size; " *
+                  "$(length(cands)) entities match its centroid and size; " *
                   "dropping it from its groups"
         end
     end
