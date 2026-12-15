@@ -1408,27 +1408,40 @@ _bystanders(::SolidModel, ::Nothing, ::Nothing) = nothing   # the global pass ha
 """
     _bystanders(sm, operands, region)
 
-Group members on the boundary of `operands` but outside `region`, mapped to their bounding
-boxes. The fragment can't change them, but gmsh gives new tags to the parts of a rebuilt
-operand that no other entity holds, so `_fragment_and_map!` matches them by box afterwards.
+Group members on the boundary of `operands` but outside `region`, mapped to their shape
+keys (see `_shape_key`). The fragment can't change them, but gmsh gives new tags to the
+parts of a rebuilt operand that no other entity holds, so `_fragment_and_map!` matches them
+afterwards.
 """
 function _bystanders(sm::SolidModel, operands, region)
     gmsh.model.set_current(name(sm))
-    # Boxes are taken only for group members, not for the whole closure.
+    # Keys are taken only for group members, not for the whole closure.
     members = Set{Tuple{Int32, Int32}}(
         dt for dim = 0:3 for pg in values(dimgroupdict(sm, dim)) for dt in dimtags(pg)
     )
-    boxes = Dict{Tuple{Int32, Int32}, NTuple{6, Float64}}()
-    (isempty(members) || isempty(operands)) && return boxes
+    keys = Dict{Tuple{Int32, Int32}, NTuple{4, Float64}}()
+    (isempty(members) || isempty(operands)) && return keys
     opset = Set{Tuple{Int32, Int32}}(operands)
     for dt in _boundary_closure(operands)
         (dt in members && !(dt in opset)) || continue
-        b = Tuple(gmsh.model.getBoundingBox(dt...))
-        # A member that meets the region can be split, so it is left to the fragment map.
-        _in_region(region, b) || (boxes[dt] = b)
+        # A member that meets the region can be split, so it is left to the fragment map. A
+        # loose box (as for B-spline faces) only makes this test more cautious.
+        _in_region(region, gmsh.model.getBoundingBox(dt...)) || (keys[dt] = _shape_key(dt))
     end
-    return boxes
+    return keys
 end
+
+# Centroid and measure (length, area or volume) of an entity, or a point's coordinates.
+# Unlike a bounding box, which OCC takes from a B-spline face's untrimmed surface, they
+# tell apart the pieces of a split face and don't change when gmsh only retags the entity.
+function _shape_key(dt)
+    first(dt) == 0 && return (Tuple(gmsh.model.getValue(0, last(dt), Float64[]))..., 0.0)
+    return (Tuple(gmsh.model.occ.getCenterOfMass(dt...))..., gmsh.model.occ.getMass(dt...))
+end
+
+# Whether two shape keys describe the same entity, up to OCC's numerical noise.
+_same_shape(a, b) =
+    all(isapprox(a[i], b[i]; atol=1e-5) for i = 1:3) && isapprox(a[4], b[4]; rtol=1e-6)
 
 # OCC pads bounding boxes by about 1e-7 (see `bounds3d`), so the boxes of solids that touch
 # always overlap and the test needs no tolerance.
@@ -1823,9 +1836,9 @@ end
 """
     _retagged_bystanders(bystanders, ents_before, entmap)
 
-Map each bystander whose tag vanished or changed shape to its new tag, found by bounding
-box among new entities that no operand maps to, as `_remap_orphans!` does for operands.
-Without a unique match it maps to no tag and is dropped from its groups, with a warning.
+Map each bystander whose tag vanished or changed shape to its new tag, found by shape key
+among new entities that no operand maps to. Without a unique match it maps to no tag and is
+dropped from its groups, with a warning.
 """
 function _retagged_bystanders(bystanders, ents_before, entmap)
     moved = Dict{Tuple{Int32, Int32}, Vector{Tuple{Int32, Int32}}}()
@@ -1834,23 +1847,21 @@ function _retagged_bystanders(bystanders, ents_before, entmap)
     exists = Set{Tuple{Int32, Int32}}(
         Tuple{Int32, Int32}[dt for dim in dims for dt in gmsh.model.get_entities(dim)]
     )
-    # The same tolerance as `_remap_orphans!`: absorbs OCC's box padding.
-    same_box(a, b) = all(isapprox(a[i], b[i]; atol=1e-5) for i = 1:6)
-    # A surviving tag is checked by box as well, in case gmsh reused it for other geometry.
+    # A surviving tag is checked as well, in case gmsh reused it for other geometry.
     lost = sort!([
-        dt for (dt, b) in bystanders if
-        !(dt in exists) || !same_box(b, gmsh.model.getBoundingBox(dt...))
+        dt for (dt, k) in bystanders if !(dt in exists) || !_same_shape(k, _shape_key(dt))
     ])
     isempty(lost) && return moved
     mapped = Set{Tuple{Int32, Int32}}(vcat(entmap...))
     unclaimed = [dt for dt in exists if !(dt in ents_before) && !(dt in mapped)]
-    boxes_after = Dict(dt => gmsh.model.getBoundingBox(dt...) for dt in unclaimed)
+    keys_after = Dict(dt => _shape_key(dt) for dt in unclaimed)
     # Each new entity is claimed at most once, so two bystanders cannot move onto it.
     claimed = Set{Tuple{Int32, Int32}}()
     for dt in lost
         cands = [
-            c for c in unclaimed if
-            c[1] == dt[1] && !(c in claimed) && same_box(bystanders[dt], boxes_after[c])
+            c for c in unclaimed if c[1] == dt[1] &&
+            !(c in claimed) &&
+            _same_shape(bystanders[dt], keys_after[c])
         ]
         if length(cands) == 1
             moved[dt] = cands
@@ -1858,8 +1869,8 @@ function _retagged_bystanders(bystanders, ents_before, entmap)
         else
             moved[dt] = Tuple{Int32, Int32}[]
             @warn "fragment: $(dt), outside the fragment region, was retagged and " *
-                  "$(length(cands)) new entities share its bounding box; dropping it " *
-                  "from its groups"
+                  "$(length(cands)) new entities match its centroid and size; " *
+                  "dropping it from its groups"
         end
     end
     return moved

@@ -2740,30 +2740,56 @@ end
     @testset "a retagged bystander without a unique match is dropped with a warning" begin
         sm = SolidModel("tf_bystander_lost"; overwrite=true)
         gmsh.model.set_current("tf_bystander_lost")
-        # Two coincident sheets, so two entities have the same bounding box.
+        # Two coincident sheets, so two entities have the same centroid and area.
         a = gmsh.model.occ.addRectangle(0, 0, 0, 1, 1)
         gmsh.model.occ.addRectangle(0, 0, 0, 1, 1)
         gmsh.model.occ.synchronize()
-        box = Tuple(gmsh.model.getBoundingBox(2, a))
+        key = SolidModels._shape_key((Int32(2), Int32(a)))
         gone = (Int32(2), Int32(999))   # a bystander whose tag no longer exists
         none_before = Set{Tuple{Int32, Int32}}()
         entmap = [[(Int32(3), Int32(1))]]
-        # Both sheets count as new and match the box, so neither can be chosen.
+        # Both sheets count as new and match, so neither can be chosen.
         moved =
-            @test_logs (:warn, r"2 new entities share its bounding box") SolidModels._retagged_bystanders(
-                Dict(gone => box),
+            @test_logs (:warn, r"2 new entities match its centroid and size") SolidModels._retagged_bystanders(
+                Dict(gone => key),
                 none_before,
                 entmap
             )
         @test isempty(moved[gone])
-        # No new entity has the box.
+        # No new entity matches.
         moved =
-            @test_logs (:warn, r"0 new entities share its bounding box") SolidModels._retagged_bystanders(
-                Dict(gone => box .+ 100.0),
+            @test_logs (:warn, r"0 new entities match its centroid and size") SolidModels._retagged_bystanders(
+                Dict(gone => key .+ 100.0),
                 none_before,
                 entmap
             )
         @test isempty(moved[gone])
+    end
+
+    @testset "retagged pieces of a split face are told apart" begin
+        # The two triangles of a square split along its diagonal have the same bounding box
+        # (as the pieces of a split B-spline face do, whose boxes come from the untrimmed
+        # surface), but not the same centroid.
+        sm = SolidModel("tf_split_face"; overwrite=true)
+        gmsh.model.set_current("tf_split_face")
+        occ = gmsh.model.occ
+        function triangle(p, q, r)
+            pts = [occ.addPoint(x, y, 0) for (x, y) in (p, q, r)]
+            loop = occ.addCurveLoop([occ.addLine(pts[i], pts[mod1(i + 1, 3)]) for i = 1:3])
+            return (Int32(2), Int32(occ.addPlaneSurface([loop])))
+        end
+        lower = triangle((0, 0), (100, 0), (100, 100))
+        upper = triangle((0, 0), (100, 100), (0, 100))
+        occ.synchronize()
+        @test collect(gmsh.model.getBoundingBox(lower...)) ≈
+              collect(gmsh.model.getBoundingBox(upper...))
+        gone = (Int32(2), Int32(999))   # the lower triangle under its old tag
+        moved = @test_logs min_level = Logging.Warn SolidModels._retagged_bystanders(
+            Dict(gone => SolidModels._shape_key(lower)),
+            Set{Tuple{Int32, Int32}}(),
+            [[(Int32(3), Int32(1))]]
+        )
+        @test moved[gone] == [lower]
     end
 
     @testset "several parts in one call, one box per volume" begin
