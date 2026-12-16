@@ -22,6 +22,16 @@ The format of this changelog is based on
     turns a solver's gradient at the nodes into derivatives with respect to the parameters;
     and `morph_mesh` moves a mesh's nodes by a displacement without re-meshing. Adds
     DelaunayTriangulation.jl and SparseArrays as dependencies.
+  - Design velocities follow DeviceLayout's exact curves (lines, B-splines, arcs and
+    ellipses), which parameters may reshape, and give the mesh's nodes on them the curves'
+    own velocities. `SolidModels.WithVelocities` declares the velocities of an entity's
+    edges, so that their parameters need no layouts. Parameters may move planes in z, and
+    air bridges move with the edges below them. `SolidModels.parametric_edge_nodes!` places
+    high-order mesh nodes on curves at evenly spaced parameters, and
+    `SolidModels.needs_remesh` says when morphs call for re-meshing
+    ([#421](https://github.com/aws-cqc/DeviceLayout.jl/pull/421)).
+  - The single-transmon example takes `domain_center`, which fixes the center of its
+    simulation domain.
   - `SolidModels.import_solid!` takes `flip=true` to import a part upside down, for parts
     mounted face down or authored with z reversed
     ([#393](https://github.com/aws-cqc/DeviceLayout.jl/issues/393)). The flip is a half-turn
