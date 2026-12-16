@@ -8,6 +8,7 @@ together.
 ```@docs
     SolidModels.design_velocities
     SolidModels.has_adaptive_curves
+    SolidModels.WithVelocities
     SolidModels.DesignVelocity
     SolidModels.parameter_unit
     SolidModels.design_displacement
@@ -21,5 +22,7 @@ together.
     SolidModels.morph_mesh
     SolidModels.morph_quality
     SolidModels.MorphQuality
+    SolidModels.needs_remesh
     SolidModels.write_velocities
+    SolidModels.parametric_edge_nodes!
 ```

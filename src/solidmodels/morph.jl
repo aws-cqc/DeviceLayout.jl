@@ -30,7 +30,8 @@ The change in element quality from a [`SolidModels.morph_mesh`](@ref).
   - `max_displacement`: The largest node displacement, in the mesh file's units.
 
 A small `min_jacobian_ratio` (below about 0.3) or a large `max_strain` (above about 0.3)
-indicates that the morphed mesh has degraded and the design should be re-meshed.
+indicates that the morphed mesh has degraded and the design should be re-meshed: see
+[`SolidModels.needs_remesh`](@ref).
 """
 struct MorphQuality
     num_elements::Int
@@ -40,6 +41,24 @@ struct MorphQuality
     max_strain::Float64
     max_displacement::Float64
 end
+
+"""
+    needs_remesh(q::MorphQuality; min_jacobian_ratio=0.3, max_strain=0.3)
+
+Whether a morph, or a sequence of morphs (`morph_quality(reference, mesh)`), has degraded the
+mesh so far that the design should be re-meshed: it inverted an element, its smallest
+Jacobian ratio is below `min_jacobian_ratio`, or its largest strain is above `max_strain`.
+
+A driver that morphs a mesh from step to step of an optimization re-meshes then: it
+renders and meshes the solid model at the current design, takes it as the reference for
+later morphs, and builds the design velocities there. Expect the simulated quantities to
+jump by the discretization error, a percent or so, between the two meshes, and restart
+the step control, such as a trust region, on the new mesh.
+"""
+needs_remesh(q::MorphQuality; min_jacobian_ratio=0.3, max_strain=0.3) =
+    q.num_inverted > 0 ||
+    q.min_jacobian_ratio < min_jacobian_ratio ||
+    q.max_strain > max_strain
 
 """
     morph_mesh(src, dst, displacement; unit=STP_UNIT, check=true)
@@ -144,24 +163,95 @@ function write_velocities(
     scale = Float64(ustrip(STP_UNIT, 1.0 * unit))
     X = _with_mesh(m -> m.nodes, mesh, version)
     names = collect(keys(velocities))
-    V = [velocities[k](X .* scale) ./ scale for k in names]
+    vs = [velocities[k] for k in names]
     open(path, "w") do io
         print(io, "x, y, z")
         for k in names
             print(io, ", $k.x, $k.y, $k.z")
         end
         println(io)
-        for j in axes(X, 2)
-            any(v -> any(!iszero, view(v, :, j)), V) || continue
-            join(io, view(X, :, j), ", ")
-            for v in V
-                print(io, ", ")
-                join(io, view(v, :, j), ", ")
+        # The rows are written a chunk of nodes at a time, so that memory does not grow with
+        # the number of nodes times that of parameters.
+        chunk = 1024
+        buffers = [zeros(3, chunk) for _ in vs]
+        for js in Iterators.partition(axes(X, 2), chunk)
+            V = _evaluate_all!(
+                [view(b, :, 1:length(js)) for b in buffers],
+                vs,
+                X[:, js] .* scale
+            )
+            for (c, j) in enumerate(js)
+                any(v -> any(!iszero, view(v, :, c)), V) || continue
+                join(io, view(X, :, j), ", ")
+                for v in V
+                    print(io, ", ")
+                    join(io, view(v, :, c) ./ scale, ", ")
+                end
+                println(io)
             end
-            println(io)
         end
     end
     return path
+end
+
+######## Exact curves in high-order meshes
+
+"""
+    parametric_edge_nodes!(sm::SolidModel)
+
+Move the inner nodes of the high-order mesh edges of `sm` that lie on B-spline and Bézier
+curves to evenly spaced parameters of their curves, and return how many were moved. Call it
+after `gmsh.model.mesh.generate` with `SolidModels.mesh_order(2)` or higher.
+
+Gmsh places such nodes evenly along the curve's length. They are on the curve, but the
+polynomial edge through them is not, by up to a few nanometres, and neither are the nodes
+that a solver adds when it refines the mesh. Through nodes at evenly spaced parameters, an
+edge of order n is a piece of any curve that is a polynomial of degree at most n in its
+parameter, such as a quadratic Bézier part drawn as a 2-point `Paths.BSpline`, exactly.
+Design velocities give the nodes on such curves the curves' own velocities, so that the
+nodes of a refined, morphed mesh lie on the curves of the new design too.
+"""
+function parametric_edge_nodes!(sm::SolidModel)
+    gmsh.model.set_current(name(sm))
+    moved = 0
+    for (dim, curve) in gmsh.model.get_entities(1)
+        gmsh.model.get_type(dim, curve) in ("BSpline", "Bezier") || continue
+        parameter(node) = only(
+            gmsh.model.get_parametrization(1, curve, gmsh.model.mesh.get_node(node)[1])
+        )
+        # A closed curve's parameter wraps around at its seam, by its period.
+        lo, hi = only.(gmsh.model.get_parametrization_bounds(1, curve))
+        ends = (gmsh.model.get_value(1, curve, [lo]), gmsh.model.get_value(1, curve, [hi]))
+        period = sqrt(sum(abs2, ends[1] .- ends[2])) <= VELOCITY_MERGE_ATOL ? hi - lo : 0.0
+        types, _, nodes = gmsh.model.mesh.get_elements(1, curve)
+        for (type, ns) in zip(types, nodes)
+            # The nodes of an edge: its two ends, then its inner nodes in order.
+            n = gmsh.model.mesh.get_element_properties(type)[4]
+            n > 2 || continue
+            for e = 1:n:length(ns)
+                u0, u1 = parameter(ns[e]), parameter(ns[e + 1])
+                # An edge at the seam: its parameters differ by more than half the period.
+                if abs(u1 - u0) > period / 2 > 0
+                    u1 += u1 < u0 ? period : -period
+                end
+                a = gmsh.model.mesh.get_node(ns[e])[1]
+                b = gmsh.model.mesh.get_node(ns[e + 1])[1]
+                chord = sqrt(sum(abs2, b .- a))
+                for j = 1:(n - 2)
+                    u = u0 + (u1 - u0) * j / (n - 1)
+                    period > 0 && (u = lo + mod(u - lo, period))
+                    x = gmsh.model.get_value(1, curve, [u])
+                    # The node moves by far less than the edge's length, unless its
+                    # parameters are not those of the edge: leave it then.
+                    old = gmsh.model.mesh.get_node(ns[e + 1 + j])[1]
+                    sqrt(sum(abs2, x .- old)) < chord / 4 || continue
+                    gmsh.model.mesh.set_node(ns[e + 1 + j], x, [u])
+                    moved += 1
+                end
+            end
+        end
+    end
+    return moved
 end
 
 ######## Reading and writing
