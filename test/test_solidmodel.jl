@@ -2737,33 +2737,155 @@ end
         @test n_operands[1] == n_operands[2] == 8
     end
 
+    # What `_bystanders` records for a bystander `old` whose geometry was that of `dt` now.
+    snapshot(dt) =
+        (SolidModels._entity_signature(dt), Tuple(gmsh.model.getBoundingBox(dt...)))
+    function tracked(geometry; closure=Set{Tuple{Int32, Int32}}(), tol=1e-4)
+        return (;
+            shapes=Dict(old => first(g) for (old, g) in geometry),
+            boxes=Dict(old => last(g) for (old, g) in geometry),
+            closure=Set{Tuple{Int32, Int32}}(closure),
+            tol
+        )
+    end
+    entmap = [[(Int32(3), Int32(1))]]   # an operand that maps to none of the entities below
+
     @testset "a retagged bystander without a unique match is dropped with a warning" begin
         sm = SolidModel("tf_bystander_lost"; overwrite=true)
         gmsh.model.set_current("tf_bystander_lost")
-        # Two coincident sheets, so two entities have the same bounding box.
+        # Two coincident sheets, so two entities have the same centroid, area and box.
         a = gmsh.model.occ.addRectangle(0, 0, 0, 1, 1)
         gmsh.model.occ.addRectangle(0, 0, 0, 1, 1)
         gmsh.model.occ.synchronize()
-        box = Tuple(gmsh.model.getBoundingBox(2, a))
+        sig, box = snapshot((Int32(2), Int32(a)))
         gone = (Int32(2), Int32(999))   # a bystander whose tag no longer exists
         none_before = Set{Tuple{Int32, Int32}}()
-        entmap = [[(Int32(3), Int32(1))]]
-        # Both sheets count as new and match the box, so neither can be chosen.
+        # Both sheets count as new and match, so neither can be chosen.
         moved =
-            @test_logs (:warn, r"2 new entities share its bounding box") SolidModels._retagged_bystanders(
-                Dict(gone => box),
+            @test_logs (:warn, r"2 entities match its centroid and size") SolidModels._retagged_bystanders(
+                sm,
+                tracked(Dict(gone => (sig, box))),
                 none_before,
                 entmap
             )
         @test isempty(moved[gone])
-        # No new entity has the box.
+        # No new entity matches.
         moved =
-            @test_logs (:warn, r"0 new entities share its bounding box") SolidModels._retagged_bystanders(
-                Dict(gone => box .+ 100.0),
+            @test_logs (:warn, r"0 entities match its centroid and size") SolidModels._retagged_bystanders(
+                sm,
+                tracked(Dict(gone => ((first(sig) .+ 100.0, last(sig)), box))),
                 none_before,
                 entmap
             )
         @test isempty(moved[gone])
+    end
+
+    @testset "retagged pieces of a split face are told apart" begin
+        # The two triangles of a square split along its diagonal have the same bounding box
+        # (as the pieces of a split B-spline face do, whose boxes come from the untrimmed
+        # surface), but not the same centroid.
+        sm = SolidModel("tf_split_face"; overwrite=true)
+        gmsh.model.set_current("tf_split_face")
+        occ = gmsh.model.occ
+        function triangle(p, q, r)
+            pts = [occ.addPoint(x, y, 0) for (x, y) in (p, q, r)]
+            loop = occ.addCurveLoop([occ.addLine(pts[i], pts[mod1(i + 1, 3)]) for i = 1:3])
+            return (Int32(2), Int32(occ.addPlaneSurface([loop])))
+        end
+        lower = triangle((0, 0), (100, 0), (100, 100))
+        upper = triangle((0, 0), (100, 100), (0, 100))
+        occ.synchronize()
+        @test collect(gmsh.model.getBoundingBox(lower...)) ≈
+              collect(gmsh.model.getBoundingBox(upper...))
+        gone = (Int32(2), Int32(999))   # the lower triangle under its old tag
+        moved = @test_logs min_level = Logging.Warn SolidModels._retagged_bystanders(
+            sm,
+            tracked(Dict(gone => snapshot(lower))),
+            Set{Tuple{Int32, Int32}}(),
+            entmap
+        )
+        @test moved[gone] == [lower]
+        # gmsh can give the rebuilt face a tag that the fragment freed, one from the operands'
+        # boundary.
+        moved = @test_logs min_level = Logging.Warn SolidModels._retagged_bystanders(
+            sm,
+            tracked(Dict(gone => snapshot(lower)); closure=[lower, upper]),
+            Set([lower, upper]),
+            entmap
+        )
+        @test moved[gone] == [lower]
+        # A tag from elsewhere in the model is not a candidate.
+        moved = @test_logs (:warn, r"0 entities match") SolidModels._retagged_bystanders(
+            sm,
+            tracked(Dict(gone => snapshot(lower)); closure=[upper]),
+            Set([lower, upper]),
+            entmap
+        )
+        @test isempty(moved[gone])
+    end
+
+    @testset "pieces of a B-spline face that swapped tags move with their geometry" begin
+        # A sheet splits a B-spline patch into two pieces, whose boxes are both the patch's.
+        sm = SolidModel("tf_swapped_tags"; overwrite=true)
+        gmsh.model.set_current("tf_swapped_tags")
+        occ = gmsh.model.occ
+        pts = [occ.addPoint(100i, 100j, 30 * (i == j == 1)) for j = 0:2 for i = 0:2]
+        patch = occ.addBSplineSurface(pts, 3)
+        sheet = occ.addRectangle(70, 0, -50, 100, 200)
+        occ.rotate([(2, sheet)], 70, 0, -50, 0, 1, 0, -pi / 2)
+        _, pieces = occ.fragment([(Int32(2), Int32(patch))], [(Int32(2), Int32(sheet))])
+        occ.synchronize()
+        a, b = first(pieces)
+        @test gmsh.model.getType(a...) == "BSpline surface"
+        @test collect(gmsh.model.getBoundingBox(a...)) ≈
+              collect(gmsh.model.getBoundingBox(b...))
+        # Before the fragment, tag `a` held what is now `b`, and the other way round. Both
+        # tags survive with the same box, so only the signature shows that they changed.
+        moved = @test_logs min_level = Logging.Warn SolidModels._retagged_bystanders(
+            sm,
+            tracked(Dict(a => snapshot(b), b => snapshot(a)); closure=[a, b]),
+            Set([a, b]),
+            entmap
+        )
+        @test moved == Dict(a => [b], b => [a])
+    end
+
+    @testset "a square and its rotation share a signature; the box breaks the tie" begin
+        sm = SolidModel("tf_tie_break"; overwrite=true)
+        gmsh.model.set_current("tf_tie_break")
+        occ = gmsh.model.occ
+        square = (Int32(2), Int32(occ.addRectangle(0, 0, 0, 10, 10)))
+        turned = (Int32(2), Int32(occ.addRectangle(0, 0, 0, 10, 10)))
+        occ.rotate([turned], 5, 5, 0, 0, 0, 1, pi / 4)
+        occ.synchronize()
+        gone = (Int32(2), Int32(999))
+        moved = @test_logs min_level = Logging.Warn SolidModels._retagged_bystanders(
+            sm,
+            tracked(Dict(gone => snapshot(turned))),
+            Set{Tuple{Int32, Int32}}(),
+            entmap
+        )
+        @test moved[gone] == [turned]
+    end
+
+    @testset "a tag that OCC does not know is not measured" begin
+        # gmsh 4.15 can list tags that OCC has dropped. A discrete entity is one too, and
+        # OCC throws if asked its mass.
+        sm = SolidModel("tf_stale_tag"; overwrite=true)
+        gmsh.model.set_current("tf_stale_tag")
+        face = (Int32(2), Int32(gmsh.model.occ.addRectangle(0, 0, 0, 1, 1)))
+        gmsh.model.occ.synchronize()
+        stale = (Int32(2), Int32(gmsh.model.addDiscreteEntity(2)))
+        @test stale in gmsh.model.getEntities(2)
+        gone = (Int32(2), Int32(999))
+        # Both are new, so the stale tag would be measured if it were a candidate.
+        moved = @test_logs min_level = Logging.Warn SolidModels._retagged_bystanders(
+            sm,
+            tracked(Dict(gone => snapshot(face))),
+            Set{Tuple{Int32, Int32}}(),
+            entmap
+        )
+        @test moved[gone] == [face]
     end
 
     @testset "several parts in one call, one box per volume" begin

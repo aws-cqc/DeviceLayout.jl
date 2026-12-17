@@ -74,6 +74,8 @@ The format of this changelog is based on
     parts ([#392](https://github.com/aws-cqc/DeviceLayout.jl/issues/392)). A part that
     touches a face carrying those features costs as much as before. Physical groups on the
     volume's boundary outside the region follow the new tags that the fragment gives them.
+    Each entity is found again by its center and size, which tell apart the pieces of a
+    split B-spline face where their bounding boxes, those of the whole surface, do not.
 
   - Component construction and `parameters` resolve parameter names at compile time instead
     of looking each one up dynamically, and a `@variant` component creates its base variant
