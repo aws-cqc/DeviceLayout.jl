@@ -158,10 +158,26 @@ function uparse(str::AbstractString)
     # "found in multiple registered unit modules" warning for shared length
     # symbols (μm, nm, ...) that exist in both modules with different values.
     try
-        return Unitful.uparse(str; unit_context=PreferredUnits)
+        return _uparse(str, PreferredUnits)
     catch
-        return Unitful.uparse(str)
+        return _uparse(str, Unitful)
     end
+end
+
+# `Unitful.uparse` without its `eval` into `Unitful`, which throws while another package
+# precompiles (for example a workload that loads a YAML `ParameterSet`).
+# `lookup_units` substitutes the units and allows only a `:tuple` or calls to `+ - * / // ^ √ sqrt`.
+_uparse(str, ctx) = _ueval(Unitful.lookup_units(ctx, Base.Meta.parse(str)))
+_ueval(x) = x
+function _ueval(ex::Expr)
+    ex.head === :tuple && return Tuple(map(_ueval, ex.args))
+    f = getfield(Base, ex.args[1])
+    args = map(_ueval, ex.args[2:end])
+    # `eval` lowers `x^2` with a literal integer exponent to `literal_pow`
+    f === (^) &&
+        ex.args[3] isa Integer &&
+        return Base.literal_pow(^, args[1], Val(ex.args[3]))
+    return f(args...)
 end
 
 onemicron(v::T) where {T <: Unitful.Length} =
