@@ -92,6 +92,10 @@ The format of this changelog is based on
     synchronizes the part's entities, and moving synchronized entities makes the next
     synchronize take time in proportion to the whole model. Such a part is now read and
     placed in a temporary model and then merged into the `SolidModel` in place.
+  - `DeviceLayout.uparse`, and so a `ParameterSet` loaded from YAML, now works while another
+    package precompiles, for example in a `PrecompileTools` workload. Before, `Unitful.uparse`
+    called `eval` into `Unitful`, which Julia forbids during precompilation, and each unit
+    string such as `"400.0μm"` stayed a `String`.
   - A curve-preserving Boolean of two regions that share a curve, such as a region and the
     hole it fills, could return the curve as a polyline in one of them. One region holds the
     curve and the other its `reverse`, and the two were discretized at different points: a

@@ -1508,6 +1508,33 @@ end
         z = sum(t_chips) + t_gap - nm_value
         @test (z + nm_value) isa Unitful.Quantity
     end
+
+    @testset "uparse gives the result of Unitful.uparse without eval" begin
+        # `DeviceLayout.uparse` must not `eval` (it would throw in a precompile workload)
+        for str in (
+            "400.0μm",
+            "-2.5mm",
+            "1/μm",
+            "3μm^2",
+            "2μm^-1",
+            "1//2*nm",
+            "√(4)*s",
+            "sqrt(9)Hz",
+            "(1+2)*fH",
+            "1.0*dB",
+            "m/s",
+            "(μm, s)"
+        )
+            ref = try # the implementation with `eval`
+                Unitful.uparse(str; unit_context=DeviceLayout.PreferredUnits)
+            catch
+                Unitful.uparse(str)
+            end
+            @test DeviceLayout.uparse(str) === ref
+        end
+        @test_throws ArgumentError DeviceLayout.uparse("exp(1)")
+        @test_throws ArgumentError DeviceLayout.uparse("foo")
+    end
 end
 
 @testitem "Composite ParameterSet flow" setup = [CommonTestSetup] begin
