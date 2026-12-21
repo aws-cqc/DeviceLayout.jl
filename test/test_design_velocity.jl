@@ -1561,6 +1561,39 @@ end
         @test edge_error() > 1e-5
         @test SM.parametric_edge_nodes!(sm) > 0
         @test edge_error() < 1e-9
+        # A finger whose tip, a quadratic part, has a radius of curvature of 1.25 μm at its
+        # apex, in edges of 12 μm: at their curve's parameters, the tip's middle nodes would
+        # invert elements, so they stay where Gmsh placed them.
+        cs = CoordinateSystem("finger", nm)
+        b0, b1, b2 = Point(40.0μm, 0.0μm), Point(60.0μm, 5.0μm), Point(40.0μm, 10.0μm)
+        tip = Paths.BSpline([b0, b2], 2 * (b1 - b0), 2 * (b2 - b1))
+        outline = CurvilinearPolygon(
+            [Point(0.0μm, 0.0μm), b0, b2, Point(0.0μm, 10.0μm)],
+            [tip],
+            [2]
+        )
+        place!(cs, MeshSized(12μm)(outline), SemanticMeta(:metal))
+        box = centered(Rectangle(300μm, 200μm); on_pt=Point(40μm, 5μm))
+        place!(cs, box, SemanticMeta(:cutout))
+        finger = SolidModel("finger"; overwrite=true)
+        render!(
+            finger,
+            cs;
+            zmap=(_) -> 0μm,
+            curvature_sizing=false,
+            postrender_ops=[
+                ("above", SM.extrude_z!, ("cutout", 100μm)),
+                ("below", SM.extrude_z!, ("cutout", -100μm)),
+                ("domain", SM.union_geom!, ("above", "below", 3, 3))
+            ]
+        )
+        gmsh.model.mesh.generate(3)
+        tets = reduce(vcat, gmsh.model.mesh.get_elements(3)[2])
+        @test all(>(0), gmsh.model.mesh.get_element_qualities(tets, "minSJ"))
+        @test_logs (:warn, r"would invert elements") match_mode = :any SM.parametric_edge_nodes!(
+            finger
+        )
+        @test all(>(0), gmsh.model.mesh.get_element_qualities(tets, "minSJ"))
         # A closed curve, as other packages build: the edges at its seam, where its
         # parameter wraps around, get evenly spaced parameters too, so that every edge's
         # middle node moves.
