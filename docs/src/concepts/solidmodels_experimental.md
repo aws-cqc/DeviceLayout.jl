@@ -258,6 +258,22 @@ render!(cell, cs, stack)
 
 Each layer is rendered to its `gds_meta`.
 
+## Design velocities
+
+[`SolidModels.design_velocities`](@ref) takes a `SolidModelTarget` as it takes the legacy
+target: `f(p)` builds the planned and checked schematic for parameters `p`, a `NamedTuple`,
+and the velocities are those of the geometry that `render!(sm, f(p), target)` renders. The
+stack gives each source layer's z position and extrusion. An operation that extrudes a
+generated layer or translates a layer in z raises geometry above its plane, while
+translations in the plane and revolutions are refused.
+
+```julia
+dv = SolidModels.design_velocities(f, (width=20μm,), target; zlimits=(-1000μm, 500μm))
+```
+
+See [Design Velocities and Mesh Morphing](@ref concept-design-velocities) for how they are
+built and used.
+
 ## Migrating from the legacy API
 
 To migrate components and other code to this new API, replace `SemanticMeta` with `LayerRef`,

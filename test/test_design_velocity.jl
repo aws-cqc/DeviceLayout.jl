@@ -1427,6 +1427,147 @@ end
     @test dv.x(50.0, 0.0, 0.0) ≈ zeros(3) atol = 1e-9
 end
 
+@testitem "Design velocities from a SolidModelsExperimental target" setup =
+    [CommonTestSetup] begin
+    using .SchematicDrivenLayout
+    import .SolidModelsExperimental as SME
+    const SM = DeviceLayout.SolidModels
+    # A metal pad on a 500 μm substrate, which an operation extrudes down.
+    stack = SME.SourceStack(
+        :metal => SME.SourceLayer(SME.METAL; level=1),
+        :substrate => SME.SourceLayer(SME.DIELECTRIC; level=1, thickness=-500μm);
+        levels=(1 => 0μm,)
+    )
+    function pad(p)
+        cs = CoordinateSystem("pad", nm)
+        place!(cs, centered(Rectangle(600μm, 400μm)), SME.LayerRef(:substrate))
+        metal = Rectangle(Point(p.x0, -75μm), Point(p.x0 + p.w, 75μm))
+        place!(cs, metal, SME.LayerRef(:metal))
+        g = SchematicGraph("pad")
+        add_node!(g, BasicComponent(cs))
+        return check!(plan(g; log_dir=nothing))
+    end
+    p0 = (x0=20.0μm, w=240.0μm)
+    zlimits = (-600μm, 100μm)
+    target = SME.SolidModelTarget(stack, [SME.Extrude(:substrate)])
+    dv = SM.design_velocities(pad, p0, target; zlimits)
+    # The pad's edges move with `x0` and `w`, and the field decreases to the substrate's
+    # bottom.
+    @test dv.w(260.0, 0.0, 0.0) ≈ [1, 0, 0] atol = 1e-9
+    @test dv.w(260.0, 0.0, -250.0) ≈ [0.5, 0, 0] atol = 1e-9
+    @test dv.x0(20.0, 0.0, 0.0) ≈ [1, 0, 0] atol = 1e-9
+    # A target that `render!` refuses: the substrate declares a thickness that no operation
+    # extrudes.
+    @test_throws r"never extruded" SM.design_velocities(
+        pad,
+        p0,
+        SME.SolidModelTarget(stack);
+        zlimits
+    )
+    # A parameter of the stack, through a function of the parameters: the substrate's depth.
+    function deep(p)
+        s = SME.SourceStack(
+            :metal => SME.SourceLayer(SME.METAL; level=1),
+            :substrate => SME.SourceLayer(SME.DIELECTRIC; level=1, thickness=-p.depth);
+            levels=(1 => 0μm,)
+        )
+        return SME.SolidModelTarget(s, [SME.Extrude(:substrate)])
+    end
+    dd = SM.design_velocities(_ -> pad(p0), (depth=500.0μm,), deep; zlimits).depth
+    @test dd(0.0, 0.0, -500.0) ≈ [0, 0, -1] atol = 1e-12
+    @test dd(0.0, 0.0, -250.0) ≈ [0, 0, -0.5] atol = 1e-12
+    # The operations of the documentation's Imon: a level span, cuts, a boundary and a
+    # removal, none of which raises geometry. `s` widens the island.
+    imon_stack = SME.SourceStack(
+        :metal_neg => SME.SourceLayer(SME.NULL; level=1),
+        :metal_pos => SME.SourceLayer(SME.METAL; level=1),
+        :chip_outline => SME.SourceLayer(SME.NULL; level=1),
+        :substrate => SME.SourceLayer(SME.DIELECTRIC; level=1, thickness=-500μm),
+        :bounding_volume =>
+            SME.SourceLayer(SME.NULL; level=0 => 1, offset=(-500μm, 500μm));
+        levels=(0 => -500μm, 1 => 0μm)
+    )
+    ops = [
+        SME.Extrude(:substrate),
+        SME.Extrude(:bounding_volume),
+        SME.Cut(:metal_pos, :chip_outline, :metal_neg),
+        SME.Cut(:vacuum, :bounding_volume, :substrate),
+        SME.GetBoundary(:exterior_boundary, :bounding_volume),
+        SME.Remove(:bounding_volume; remove_entities=false)
+    ]
+    function imon(p)
+        cs = CoordinateSystem("imon", nm)
+        island = centered(Rectangle(20μm + 2 * p.s, 200μm))
+        place!(cs, difference2d(offset(island, 30μm)[1], island), SME.LayerRef(:metal_neg))
+        box = centered(Rectangle(500μm, 500μm))
+        for l in (:chip_outline, :substrate, :bounding_volume)
+            place!(cs, box, SME.LayerRef(l))
+        end
+        g = SchematicGraph("imon")
+        add_node!(g, BasicComponent(cs))
+        return check!(plan(g; log_dir=nothing))
+    end
+    imon_target = SME.SolidModelTarget(imon_stack, ops)
+    @test isempty(SME._raised_heights(imon_target))
+    ds = SM.design_velocities(imon, (s=0.0μm,), imon_target; zlimits=(-1000μm, 500μm)).s
+    @test ds(10.0, 0.0, 0.0) ≈ [1, 0, 0] atol = 1e-9
+    @test ds(10.0, 0.0, -250.0) ≈ [0.5, 0, 0] atol = 1e-9
+    # A generated layer extruded from the metal raises geometry above the metal's plane, and
+    # the field is constant up to its top.
+    thick = SME.SolidModelTarget(
+        stack,
+        [SME.Extrude(:substrate), SME.Fuse(:thick, (:metal,)), SME.Extrude(:thick, 2μm)]
+    )
+    @test SME._raised_heights(thick) == Dict("metal" => 2μm)
+    @test SM.design_velocities(pad, p0, thick; zlimits).w(260.0, 0.0, 1.0) ≈ [1, 0, 0] atol =
+        1e-9
+    # A layer that an operation removes raises nothing.
+    removed = SME.SolidModelTarget(
+        stack,
+        [
+            SME.Extrude(:substrate),
+            SME.Translate(:lifted, :metal, 0μm, 0μm, 5μm),
+            SME.Remove(:lifted)
+        ]
+    )
+    @test isempty(SME._raised_heights(removed))
+    # Moves that the velocities cannot follow are refused.
+    moved = SME.SolidModelTarget(
+        stack,
+        [SME.Extrude(:substrate), SME.Translate(:copy, :metal, 5μm, 0μm, 0μm)]
+    )
+    @test_throws r"in the plane" SM.design_velocities(pad, p0, moved; zlimits)
+    revolved = SME.Revolve(:metal, (0μm, 0μm, 0μm), (0, 1, 0), π / 2)
+    @test_throws r"revolution" SME._raised_heights(SME.SolidModelTarget(stack, [revolved]))
+    sunk = SME.SolidModelTarget(
+        stack,
+        [SME.Extrude(:substrate), SME.Translate(:substrate, 0μm, 0μm, -10μm)]
+    )
+    @test_throws r"beyond its extrusion" SME._raised_heights(sunk)
+    # Nodes are selected as for `render!`: without the pad's node, nothing moves.
+    function pads(p)
+        g = SchematicGraph("pads")
+        base, top = CoordinateSystem("base", nm), CoordinateSystem("top", nm)
+        place!(base, centered(Rectangle(600μm, 400μm)), SME.LayerRef(:substrate))
+        metal = Rectangle(Point(p.x0, -75μm), Point(p.x0 + p.w, 75μm))
+        place!(top, metal, SME.LayerRef(:metal))
+        add_node!(g, BasicComponent(base))
+        add_node!(g, BasicComponent(top))
+        return check!(plan(g; log_dir=nothing))
+    end
+    top = last(nodes(pads(p0).graph))
+    @test SM.design_velocities(pads, p0, target; zlimits).w(260.0, 0.0, 0.0) ≈ [1, 0, 0] atol =
+        1e-9
+    dn = @test_logs (:warn, r"does not move") match_mode = :any SM.design_velocities(
+        pads,
+        p0,
+        target;
+        zlimits,
+        ignore_nodes=[top]
+    )
+    @test iszero(dn.w(260.0, 0.0, 0.0))
+end
+
 @testitem "Mesh morphing" setup = [CommonTestSetup, QuietGmshSetup, DesignVelocitySetup] begin
     import .SolidModels.gmsh
     # Mesh a box containing the pad, morph it in every supported Gmsh format, and read it

@@ -26,9 +26,11 @@ The format of this changelog is based on
     ellipses), which parameters may reshape, and give the mesh's nodes on them the curves'
     own velocities. `SolidModels.WithVelocities` declares the velocities of an entity's
     edges, so that their parameters need no layouts. Parameters may move planes in z, and
-    air bridges move with the edges below them. `SolidModels.parametric_edge_nodes!` places
-    high-order mesh nodes on curves at evenly spaced parameters, and
-    `SolidModels.needs_remesh` says when morphs call for re-meshing
+    air bridges move with the edges below them. `design_velocities` takes
+    `SolidModelsExperimental` targets, and selects nodes with `only_nodes` and
+    `ignore_nodes` as `render!` does. `SolidModels.parametric_edge_nodes!` places high-order
+    mesh nodes on curves at evenly spaced parameters, and `SolidModels.needs_remesh` says
+    when morphs call for re-meshing
     ([#421](https://github.com/aws-cqc/DeviceLayout.jl/pull/421)).
   - The single-transmon example takes `domain_center`, which fixes the center of its
     simulation domain.

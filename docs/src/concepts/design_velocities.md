@@ -67,6 +67,10 @@ dv = SolidModels.design_velocities(qubit, (gap=40μm, width=240μm), target)
 dv.gap(140, 0, 0) # ≈ [0.5, 0, 0]: the right pad moves by half the change in the gap
 ```
 
+A [`SolidModelsExperimental.SolidModelTarget`](@ref DeviceLayout.SolidModelsExperimental.SolidModelTarget)
+works the same way: its stack supplies the z positions and extrusions of the source layers,
+and its operations the heights to which they raise geometry.
+
 For a plain coordinate system, pass `map_meta`, `zmap` and `thickness` instead of a target,
 as for [`render!(::SolidModel, ::CoordinateSystem)`](@ref).
 

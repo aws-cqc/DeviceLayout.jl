@@ -484,8 +484,10 @@ velocities are those of the rendered geometry, and `only_nodes` and `ignore_node
 nodes as there. Nodes are matched by id, since `f` builds a new schematic for each `p`. For
 parameters of the technology, such as a layer's thickness or a chip's, `target(p)` may
 instead return the target for parameters `p`: its z coordinates and extrusions then move
-with them, and the velocities have a vertical part. Other keyword arguments are as in
-[`SolidModels.design_velocities`](@ref).
+with them, and the velocities have a vertical part. A function may return any solid-model
+target, such as a
+[`SolidModelsExperimental.SolidModelTarget`](@ref DeviceLayout.SolidModelsExperimental.SolidModelTarget).
+Other keyword arguments are as in [`SolidModels.design_velocities`](@ref).
 """
 SolidModels.design_velocities(f, p0::NamedTuple, target::SolidModelTarget; kwargs...) =
     _target_design_velocities(f, p0, _ -> target; kwargs...)
