@@ -41,6 +41,8 @@ function _boundary_velocities(prepare, p0, names, steps; check=true)
         end
     end
     step(j) = _parameter_step(p0[names[j]], get(steps, names[j], nothing), names[j])
+    # The samplings at p0 of the rigidity check of entities with adaptive curves.
+    fine = Dict{Tuple{Int, Float64}, Vector{Matrix{Float64}}}()
     for (j, k) in enumerate(names)
         if haskey(declared, k)
             _add_declared_velocities!(curves, declared[k], j, k, p0[k], units[j]) ||
@@ -51,7 +53,10 @@ function _boundary_velocities(prepare, p0, names, steps; check=true)
         plus, minus = _with(p, k, p[k] + hj), _with(p, k, p[k] - hj)
         # The step taken, once rounded to the type of the parameter.
         hfloat = _parameter_float((plus[k] - minus[k]) / 2, units[j], k)
-        v, d, dz = _vertex_velocities(base, prepare(plus), prepare(minus), hfloat, k)
+        # The step's displacement, for a length parameter.
+        δ = _is_length_unit(units[j]) ? abs(hfloat) : nothing
+        v, d, dz =
+            _vertex_velocities(base, prepare(plus), prepare(minus), hfloat, k, δ, fine)
         moved = _snap_velocities!(v, d, base)
         _add_curve_velocities!(curves, d, j)
         if any(z -> any(!iszero, z), dz)
@@ -65,7 +70,7 @@ function _boundary_velocities(prepare, p0, names, steps; check=true)
     js = [j for (j, k) in enumerate(names) if haskey(declared, k)]
     check &&
         !isempty(js) &&
-        _check_declared(prepare, p, base, curves, names, js, step, units)
+        _check_declared(prepare, p, base, curves, names, js, step, units, fine)
     _sample_curves!(base, curves, entries, length(names))
     return base, _velocity_matrices(base, entries, length(names)), units, curves, vertical
 end
@@ -105,7 +110,7 @@ end
 # Check the declared velocities of the parameters `js`: the layouts at p ± h r, for a random
 # combination r of them, must differ as their velocities say, and entities that declare
 # nothing must not move.
-function _check_declared(prepare, p, base, curves, names, js, step, units)
+function _check_declared(prepare, p, base, curves, names, js, step, units, fine)
     rng = Random.Xoshiro(0x6465636c)
     # The parameters at p ± h r, built in one pass: one `_with` for each would cost the
     # square of their number.
@@ -120,6 +125,9 @@ function _check_declared(prepare, p, base, curves, names, js, step, units)
         steps[j] = _parameter_float((vplus[i] - vminus[i]) / 2, units[j], names[j])
     end
     plus, minus = typeof(p)(Tuple(vplus)), typeof(p)(Tuple(vminus))
+    # The smallest displacement of the steps of length parameters, or 1 nm.
+    δ = minimum((abs(steps[j]) for j in js if _is_length_unit(units[j])); init=Inf)
+    isinf(δ) && (δ = 1e-3)
     lp, lm = prepare(plus), prepare(minus)
     (length(lp) == length(base) && length(lm) == length(base)) || error(
         "The number of rendered entities changes with the declared parameters, at p0 ± step"
@@ -157,17 +165,16 @@ function _check_declared(prepare, p, base, curves, names, js, step, units)
             (isnothing(la) || isnothing(lb)) && error(
                 "The entity on layer $(layer(b.meta)) changes its topology with the declared parameters, but declares no velocities for them"
             )
-            push!(
-                changes,
-                (
-                    i,
-                    0.0,
-                    maximum(
-                        maximum(abs, (a .- c) ./ 2) for (a, c) in zip(la, lb);
-                        init=0.0
-                    )
+            diff = maximum(maximum(abs, (a .- c) ./ 2) for (a, c) in zip(la, lb); init=0.0)
+            # Adaptive curves may also change shape between their vertices.
+            if !isnothing(b.adaptive)
+                d = _shape_change(b, lp[i], lm[i], la, lb, δ, fine, i)
+                isnothing(d) && error(
+                    "The entity on layer $(layer(b.meta)) changes its shape with the declared parameters, but declares no velocities for them"
                 )
-            )
+                diff = max(diff, d)
+            end
+            push!(changes, (i, 0.0, diff))
         end
     end
     scale = maximum(c[2] for c in changes; init=0.0)
@@ -334,8 +341,10 @@ end
 
 # The velocities of the vertices of the polygons of `base`, and the derivatives of the data of
 # the pieces of its curvilinear entities (nothing for the others), from the layouts `plus` and
-# `minus` at p0 ± h.
-function _vertex_velocities(base, plus, minus, h, k)
+# `minus` at p0 ± h. `δ` is the step's displacement for a length parameter (nothing for
+# others), and `fine` the cache of `_shape_change`.
+function _vertex_velocities(base, plus, minus, h, k, δ, fine)
+    adaptive = Tuple{Int, Vector{Matrix{Float64}}, Vector{Matrix{Float64}}}[]
     (length(plus) == length(base) && length(minus) == length(base)) ||
         _topology_error(k, "the number of rendered entities changed")
     velocities = Vector{Vector{Matrix{Float64}}}(undef, length(base))
@@ -369,19 +378,123 @@ function _vertex_velocities(base, plus, minus, h, k)
             velocities[i] = Matrix{Float64}[]
             continue
         end
+        isnothing(bp.adaptive) == isnothing(b.adaptive) == isnothing(bm.adaptive) ||
+            _topology_error(
+                k,
+                "whether an entity on layer $(layer(b.meta)) samples its curves by their shape changed"
+            )
         lp = _align_loops(b.loops, bp.loops)
         lm = _align_loops(b.loops, bm.loops)
         if isnothing(lp) || isnothing(lm)
-            b.adaptive && _adaptive_error(k, b)
+            isnothing(b.adaptive) || _adaptive_error(k, b)
             _topology_error(
                 k,
                 "the boundary of an entity on layer $(layer(b.meta)) changed its number of loops or vertices"
             )
         end
         velocities[i] = [(lp[l] .- lm[l]) ./ (2h) for l in eachindex(b.loops)]
-        b.adaptive && !_is_rigid(b.loops, velocities[i]) && _adaptive_error(k, b)
+        isnothing(b.adaptive) && continue
+        _is_rigid(b.loops, velocities[i]) || _adaptive_error(k, b)
+        push!(adaptive, (i, lp, lm))
     end
+    _check_rigid_motions(base, plus, minus, adaptive, velocities, h, δ, k, fine)
     return velocities, curves, dz
+end
+
+_is_length_unit(u) = u == STP_UNIT || u == NoUnits # unitless parameters are in μm
+
+# The tolerance of the rigidity check's sampling, relative to the step's displacement.
+const RIGID_CHECK_RTOL = 1e-3
+
+# Check that the entities with adaptive curves `adaptive`, `(i, lp, lm)` with the loops of
+# entity `i` at p0 ± h matched to its vertices, move rigidly. `δ` is the step's displacement,
+# or nothing for the largest of a vertex.
+function _check_rigid_motions(base, plus, minus, adaptive, velocities, h, δ, k, fine)
+    isempty(adaptive) && return nothing
+    if isnothing(δ)
+        vmax =
+            maximum(v -> maximum(abs, v; init=0.0), Iterators.flatten(velocities); init=0.0)
+        δ = iszero(vmax) ? 1e-3 : abs(h) * vmax # 1 nm if no vertex moves
+    end
+    for (i, lp, lm) in adaptive
+        d = _shape_change(base[i], plus[i], minus[i], lp, lm, δ, fine, i)
+        # The tolerance of `_is_rigid`, as a displacement over the step.
+        vmax = maximum(v -> maximum(abs, v; init=0.0), velocities[i]; init=0.0)
+        (isnothing(d) || d > 1e-4 * max(1.0, vmax) * abs(h)) && _adaptive_error(k, base[i])
+    end
+    return nothing
+end
+
+# The largest change of shape of `b`, an entity with adaptive curves, to `bp` and `bm` at
+# p0 ± h, whose vertices match its own as `lp` and `lm`, or nothing if their structure
+# changes. A sampling hides changes below its tolerance, so they are compared on samplings
+# within `RIGID_CHECK_RTOL * δ`, those at p0 ± h pulled back by the rigid motion of the
+# vertices. `fine` caches the sampling at p0, of entity `i`.
+function _shape_change(b, bp, bm, lp, lm, δ, fine, i)
+    (isnothing(bp.adaptive) || isnothing(bm.adaptive)) && return nothing
+    # Entities with the same data render the same.
+    _same_data(bp.adaptive.entity, b.adaptive.entity) &&
+        _same_data(bm.adaptive.entity, b.adaptive.entity) &&
+        return 0.0
+    atol = _check_atol(b.adaptive, RIGID_CHECK_RTOL * δ)
+    f0 = get!(() -> _adaptive_loops(b.adaptive, atol), fine, (i, atol))
+    change = 0.0
+    for (o, l) in ((bp, lp), (bm, lm))
+        loops = _adaptive_loops(o.adaptive, atol)
+        if l != b.loops
+            θ, c0, c1 = _rigid_fit(b.loops, l)
+            R = [cos(θ) sin(θ); -sin(θ) cos(θ)] # the rotation by -θ
+            loops = [R * (x .- c1) .+ c0 for x in loops]
+        end
+        aligned = _align_loops(f0, loops)
+        isnothing(aligned) && return nothing
+        for (a, f) in zip(aligned, f0)
+            change = max(change, maximum(abs, a .- f; init=0.0))
+        end
+    end
+    return change
+end
+
+# The rotation θ and centroids c0 and c1 of the rigid motion x ↦ R(θ) (x - c0) + c1 that best
+# maps the loops `a` to `b`, vertex by vertex.
+function _rigid_fit(a, b)
+    x, y = reduce(hcat, a), reduce(hcat, b)
+    c0, c1 = sum(x, dims=2) ./ size(x, 2), sum(y, dims=2) ./ size(y, 2)
+    dx, dy = x .- c0, y .- c1
+    θ = atan(sum(dx[1, :] .* dy[2, :] .- dx[2, :] .* dy[1, :]), sum(dx .* dy))
+    return θ, c0, c1
+end
+
+# The check's sampling tolerance in μm: `atol`, or the rendering's if finer.
+_check_atol(a::_AdaptiveEntity, atol) =
+    haskey(a.options, :atol) ? min(atol, _stp_float(a.options.atol)) : atol
+
+# The loops of an entity with adaptive curves, sampled within `atol` μm.
+_adaptive_loops(a::_AdaptiveEntity, atol) = _boundary_loops(
+    a.entity;
+    a.options...,
+    atol=atol * DeviceLayout.onemicron(DeviceLayout.coordinatetype(a.entity))
+)
+
+# Whether `a` and `b` hold the same data to the bit, field by field and element by element,
+# so that `to_polygons` samples them the same; false when that cannot be told.
+_same_data(a, b, depth=0) = false
+function _same_data(a::T, b::T, depth=0) where {T}
+    a === b && return true
+    (isbitstype(T) || a isa Union{Type, Module} || depth >= 8) && return false
+    if a isa AbstractArray
+        axes(a) == axes(b) || return false
+        return all(eachindex(a)) do i
+            return isassigned(a, i) == isassigned(b, i) &&
+                   (!isassigned(a, i) || _same_data(a[i], b[i], depth + 1))
+        end
+    end
+    n = fieldcount(T)
+    n == 0 && return false
+    return all(1:n) do i
+        return isdefined(a, i) == isdefined(b, i) &&
+               (!isdefined(a, i) || _same_data(getfield(a, i), getfield(b, i), depth + 1))
+    end
 end
 
 function _adaptive_error(k, b)
@@ -389,7 +502,7 @@ function _adaptive_error(k, b)
         "Cannot compute the design velocity of :$k: it changes the shape of a curve on layer $(layer(b.meta)) that is not a line or an arc. Such curves, like B-splines, are discretized adaptively, so their vertices are not the same points of the curve at p0 ± step, and they may only move rigidly."
     )
     return error(
-        "Cannot compute the design velocity of :$k: it changes the shape of an entity of type $(nameof(b.type)) on layer $(layer(b.meta)), from another package, whose curves are taken to be discretized adaptively, so that their vertices are not the same points of the curves at p0 ± step. If `to_polygons` samples its curves at values of their parameters that do not depend on the design, or it has none, declare it with a method of `SolidModels.has_adaptive_curves` that returns `false`."
+        "Cannot compute the design velocity of :$k: it changes the shape of an entity of type $(nameof(b.type)) on layer $(layer(b.meta)), from another package, whose curves are taken to be discretized adaptively, so that their vertices are not the same points of the curves at p0 ± step. If `to_polygons` samples its curves at values of their parameters that do not depend on the design, or it has none, declare it with a method of `SolidModels.has_adaptive_curves` that returns `false`; or render it as DeviceLayout's curvilinear entities, whose curves may change shape."
     )
 end
 

@@ -88,7 +88,10 @@ The construction has three steps:
       + Other entities, such as polygons and entity types from other packages, are
         differenced at the vertices of `to_polygons`, which must be the same points of the
         geometry at `p0 ± h`. [`SolidModels.has_adaptive_curves`](@ref) says which entities
-        sample their curves by shape, which may then only move rigidly. Entity types it does
+        sample their curves by shape, which may then only move rigidly. Since a sampling
+        hides changes of shape below its tolerance, the motion is also checked on a sampling
+        a thousand times finer than the step's displacement, which resolves bends of more
+        than 10⁻³ of the parameter's change. Entity types it does
         not know, such as those of other packages, are taken to, unless they declare a
         sampling that does not depend on the design, such as a fixed number of steps per
         segment. Between vertices the field is linear, so a curve that a parameter bends may

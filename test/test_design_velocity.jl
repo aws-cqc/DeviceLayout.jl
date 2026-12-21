@@ -270,6 +270,124 @@ end
     dv = SM.design_velocities(region, (h=0.0μm,); zlimits, pieces=16)
     @test dv.h(60.0, 0.0, 0.0) ≈ [0, 0.5, 0] atol = 1e-9
     @test dv.h(80.0, 0.0, 0.0) ≈ [0, 0.75, 0] atol = 1e-3
+    # A bend that the sampling at the step hides fails too: `a` shifts the region and moves the
+    # control points up and down in turn, `bend` times as much, so that each part bends while
+    # its ends stay on their line, and a straight part stays one edge at p0 ± step...
+    function bent(p; bend=1.0, shift=1.0, wave=0.0μm)
+        cs = CoordinateSystem("region", nm)
+        ctrl = [Point(40.0μm * j + shift * p.a, (-1)^j * (wave + bend * p.a)) for j = 0:4]
+        place!(cs, SplineSide(ctrl, 30.0μm), SemanticMeta(:region))
+        return cs
+    end
+    velocity(f; kwargs...) = SM.design_velocities(f, (a=0.0μm,); zlimits, kwargs...).a
+    @test_throws r"has_adaptive_curves" velocity(bent)
+    # ...also when no vertex moves...
+    @test_throws r"has_adaptive_curves" velocity(p -> bent(p; shift=0.0))
+    # ...down to a bend of about a thousandth of the parameter's change.
+    @test_throws r"has_adaptive_curves" velocity(p -> bent(p; bend=1e-2))
+    @test velocity(p -> bent(p; bend=1e-4))(80.0, 0.0, 0.0) ≈ [1, 0, 0] atol = 1e-9
+    # A rigid motion passes, also when the step moves curved parts farther than their vertices
+    # are apart on the finer sampling, and a fixed sampling follows the bend.
+    @test velocity(p -> bent(p; bend=0.0))(80.0, 0.0, 0.0) ≈ [1, 0, 0] atol = 1e-9
+    wavy(p) = bent(p; bend=0.0, shift=5.0, wave=10.0μm)
+    @test velocity(wavy)(80.0, 5.0, 0.0) ≈ [5, 0, 0] atol = 1e-6
+    @test velocity(bent; pieces=16)(80.0, 0.0, 0.0) ≈ [1, 0.5, 0] atol = 1e-3
+    # A rotation passes too, of a region bounded by a closed quadratic B-spline, like
+    # SplineComponents' `SplineRegion`.
+    struct SplineLoop{T} <: DeviceLayout.GeometryEntity{T}
+        ctrl::Vector{Point{T}}
+    end
+    function DeviceLayout.to_polygons(r::SplineLoop{T}; atol=1.0nm, kwargs...) where {T}
+        n = length(r.ctrl)
+        pts = Point{T}[]
+        for i = 1:n
+            b1 = r.ctrl[mod1(i + 1, n)]
+            b0, b2 = (r.ctrl[i] + b1) / 2, (b1 + r.ctrl[mod1(i + 2, n)]) / 2
+            bend = b0 - 2 * b1 + b2
+            m = max(1, ceil(Int, sqrt(hypot(bend.x, bend.y) / (4 * atol))))
+            append!(
+                pts,
+                [(1 - t)^2 * b0 + 2t * (1 - t) * b1 + t^2 * b2 for t in (0:(m - 1)) ./ m]
+            )
+        end
+        return Polygon(pts)
+    end
+    DeviceLayout.transform(r::SplineLoop, f::DeviceLayout.Transformation) =
+        SplineLoop(f.(r.ctrl))
+    Base.convert(::Type{DeviceLayout.GeometryEntity{T}}, r::SplineLoop) where {T} =
+        SplineLoop{T}(convert.(Point{T}, r.ctrl))
+    hexagon = [Point(100.0μm * cos(k * π / 3), 100.0μm * sin(k * π / 3)) for k = 0:5]
+    function turned(p)
+        cs = CoordinateSystem("turned", nm)
+        loop = DeviceLayout.transform(SplineLoop(hexagon), Rotation(p.θ))
+        place!(cs, loop, SemanticMeta(:region))
+        return cs
+    end
+    dθ = SM.design_velocities(turned, (θ=0.0°,); steps=(θ=1e-3°,), zlimits).θ
+    # At the middle of a side of the hexagon, a point of the curve, in μm per degree.
+    x, y = 75.0, 50.0 * sqrt(3) / 2
+    @test dθ(x, y, 0.0) ≈ [-y, x, 0] .* (π / 180) rtol = 1e-6
+    # Nor may a declared parameter bend an entity that declares nothing: a pad declares the
+    # velocity of its right edge, and `w` also bends a side.
+    function declared(p; bend=1.0)
+        cs = CoordinateSystem("declared", nm)
+        pad = Polygon([
+            Point(0.0μm, 0.0μm),
+            Point(100.0μm + p.w, 0.0μm),
+            Point(100.0μm + p.w, 50.0μm),
+            Point(0.0μm, 50.0μm)
+        ])
+        v = Point(1, 0)
+        edges = [1 => [zero(v), v], 2 => [v, v], 3 => [v, zero(v)]]
+        place!(cs, SM.WithVelocities(:w => edges)(pad), SemanticMeta(:metal))
+        ctrl = [Point(40.0μm * j, 200.0μm + (-1)^j * bend * p.w) for j = 0:4]
+        place!(cs, SplineSide(ctrl, 230.0μm), SemanticMeta(:metal))
+        return cs
+    end
+    dw = SM.design_velocities(p -> declared(p; bend=0.0), (w=0.0μm,); zlimits).w
+    @test dw(100.0, 25.0, 0.0) ≈ [1, 0, 0] atol = 1e-9
+    @test_throws r"changes its shape with the declared parameters" SM.design_velocities(
+        declared,
+        (w=0.0μm,);
+        zlimits
+    )
+    # An entity whose sampling turns adaptive or fixed with the parameter changes topology.
+    struct Switch{T} <: DeviceLayout.GeometryEntity{T}
+        side::SplineSide{T}
+        adaptive::Bool
+    end
+    DeviceLayout.to_polygons(s::Switch; kwargs...) = to_polygons(s.side; kwargs...)
+    DeviceLayout.transform(s::Switch, f::DeviceLayout.Transformation) =
+        Switch(DeviceLayout.transform(s.side, f), s.adaptive)
+    Base.convert(::Type{DeviceLayout.GeometryEntity{T}}, s::Switch) where {T} =
+        Switch{T}(convert(DeviceLayout.GeometryEntity{T}, s.side), s.adaptive)
+    SM.has_adaptive_curves(s::Switch; kwargs...) = s.adaptive
+    function switched(p, adaptive)
+        cs = CoordinateSystem("switched", nm)
+        ctrl = [Point(40.0μm * j + p.a, 0.0μm) for j = 0:4]
+        place!(cs, Switch(SplineSide(ctrl, 30.0μm), adaptive(p.a)), SemanticMeta(:region))
+        return cs
+    end
+    for adaptive in (a -> a > zero(a), a -> a <= zero(a))
+        @test_throws r"samples its curves by their shape changed" velocity(
+            p -> switched(p, adaptive)
+        )
+    end
+    # Entities with the same data are skipped; data that cannot be compared, such as data that
+    # refer to themselves, count as changed.
+    side(y) = SplineSide([Point(0.0μm, y), Point(40.0μm, 0.0μm)], 30.0μm)
+    @test SM._same_data(side(1.0μm), side(1.0μm))
+    @test !SM._same_data(side(1.0μm), side(1.5μm))
+    @test !SM._same_data(side(1.0μm), Rectangle(1μm, 1μm))
+    @test SM._same_data(Dict(:a => [1.0]), Dict(:a => [1.0]))
+    @test SM._same_data(Vector{Any}(undef, 2), Vector{Any}(undef, 2))
+    @test !SM._same_data(Any[1, 2], Vector{Any}(undef, 2))
+    mutable struct Link
+        next::Any
+    end
+    l1, l2 = Link(nothing), Link(nothing)
+    l1.next, l2.next = l1, l2
+    @test !SM._same_data(l1, l2)
     # Entities in a vector take the keywords too.
     ellipse = Ellipse(Point(0.0μm, 0.0μm), (10.0μm, 5.0μm), 0.0°)
     @test SM.has_adaptive_curves([ellipse])

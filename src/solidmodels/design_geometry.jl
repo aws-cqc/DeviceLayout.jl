@@ -7,16 +7,21 @@ import DeviceLayout.Clipper
 import DeviceLayout: clip
 import DeviceLayout.Polygons: _all_contours
 
+# An entity with adaptive curves and its options of `to_polygons`, to sample it again.
+struct _AdaptiveEntity
+    entity::Any
+    options::NamedTuple
+end
+
 struct _LayoutEntity
     index::Int # position in the flattened coordinate system
     meta::Meta
     z::Float64
     thickness::Float64
     loops::Vector{Matrix{Float64}} # 2 × n vertices of each boundary loop, in STP_UNIT
-    # Whether `to_polygons` places the vertices of the entity's curves by their shape, as for
-    # B-splines, so that its vertices follow points of its curves only when it moves rigidly
-    # (`has_adaptive_curves`), and the type of the entity.
-    adaptive::Bool
+    # The entity and its options if `to_polygons` places the vertices of its curves by their
+    # shape (`has_adaptive_curves`), so that it may only move rigidly; then its type.
+    adaptive::Union{Nothing, _AdaptiveEntity}
     type::Type
     # The exact pieces of the loops of a curvilinear entity, or nothing. Its loops are then
     # their samples at fixed parameters, which are added once its velocities are known.
@@ -42,6 +47,9 @@ function _layout_entities(cs, map_meta, zmap, thickness, raised=(_) -> 0.0; kwar
         pieces = _curve_loops(e; kwargs...)
         loops = isnothing(pieces) ? _boundary_loops(e; kwargs...) : Matrix{Float64}[]
         isempty(loops) && isnothing(pieces) && continue
+        adaptive =
+            isnothing(pieces) && has_adaptive_curves(e; kwargs...) ?
+            _AdaptiveEntity(e, values(kwargs)) : nothing
         push!(
             entities,
             _LayoutEntity(
@@ -50,7 +58,7 @@ function _layout_entities(cs, map_meta, zmap, thickness, raised=(_) -> 0.0; kwar
                 _stp_float(zmap(m)),
                 _stp_float(thickness(m)),
                 loops,
-                isnothing(pieces) && has_adaptive_curves(e; kwargs...),
+                adaptive,
                 DeviceLayout.unstyled_type(e),
                 pieces,
                 _declared_pieces(e; kwargs...),
@@ -177,7 +185,10 @@ Whether `to_polygons(entity; kwargs...)` places the vertices of the curves of `e
 their shape, so that a vertex is not the same point of a curve once a parameter changes the
 curve's shape. [`SolidModels.design_velocities`](@ref) then lets parameters move the entity
 only rigidly: the central difference of a vertex would slide along its curve, and the field,
-which is linear between vertices, could miss how the curve bends between them.
+which is linear between vertices, could miss how the curve bends between them. Since a
+sampling hides changes of shape below its tolerance, the motion is also checked on a sampling
+with `atol` a thousandth of the step's displacement, so `to_polygons` must honour `atol`:
+bends of more than 10⁻³ of the parameter's change then fail.
 
 It matters only for entities that are differenced at the vertices of `to_polygons`:
 DeviceLayout's curvilinear entities, as the solid model renders them, are differenced at

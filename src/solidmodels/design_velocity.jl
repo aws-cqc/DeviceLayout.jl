@@ -458,7 +458,8 @@ be given otherwise.
   - Other entities, such as polygons and entity types from other packages, are
     differenced at the vertices of `to_polygons`, which must be the same points of the
     geometry at `p0 ± steps[k]`; [`SolidModels.has_adaptive_curves`](@ref) says which
-    entities sample curves by their shape, which may then only move rigidly.
+    entities sample curves by their shape, which may then only move rigidly, as checked on
+    a sampling within a thousandth of the step's displacement.
   - Parameters whose velocities an entity declares with [`SolidModels.WithVelocities`](@ref)
     are not differenced: two layouts in a random combination of them check the
     declarations, unless `check=false`.
