@@ -735,8 +735,8 @@ const _MeshControlPointOwners = Dict{Tuple{String, Int}, Set{_MeshControlPointRe
 Append mesh-size control points for `prims` (a primitive or vector of
 primitives from [`to_primitives`](@ref)) under `(h, α)` when `h > 0`, sampling each
 primitive's boundary at `⌈L / h⌉` evenly-spaced arc-length intervals at
-height `z`. When `curvature_sizing=true`, exact circular primitives also add a
-radius-sized control point at their center, including when `h <= 0`. If
+height `z`. When `curvature_sizing=true`, exact circular primitives and B-splines also add
+radius-sized control points at their centers of curvature, including when `h <= 0`. If
 `mesh_points` is provided, all generated controls are also recorded for composition with
 postrender extrusions. Does NOT finalize the size field.
 """
@@ -960,6 +960,53 @@ function _sample_segment_curvature_meshsize!(
     )
 end
 
+# A B-spline's curvature varies along it, and its offsets share its centers of curvature:
+# points at the centers where the radius is less than the spline's length, sized by the
+# radius rounded down to a power of √2 so that the size fields stay few. They come from the
+# spline's grid with chords within a 32nd of the radius, half a radius apart along the curve
+# (the lesser of two) or where the size falls; offsets turn as their spline does. Radii
+# below a nanometre are cusps, which get none, as corners do.
+function _sample_segment_curvature_meshsize!(
+    seg::Union{Paths.BSpline{T}, Paths.OffsetSegment{T, <:Paths.BSpline{T}}},
+    z::Float64,
+    seen::Set{_MeshControlPointRecord},
+    points::Union{Nothing, Set{_MeshControlPointRecord}}
+) where {T}
+    curve, _ = Paths.forward_spline(seg)
+    spline = curve isa Paths.OffsetSegment ? curve.seg : curve
+    len = _stp_float(pathlength(spline))
+    prev, prev_radius, prev_h = (Inf, Inf), Inf, Inf
+    for t in DeviceLayout.discretization_grid(spline, onenanometer(T); rtol=1 / 32)
+        g = Paths.Interpolations.gradient(spline.r, t)[1]
+        ρ = 1 / DeviceLayout._bspline_signed_curvature(spline.r, t)
+        d = if curve isa Paths.ConstantOffset
+            curve.offset
+        elseif curve isa Paths.GeneralOffset
+            Paths.getoffset(curve, Paths.t_to_arclength(spline, t))
+        else
+            zero(ρ)
+        end
+        radius = abs(_stp_float(ρ - d))
+        1e-3 <= radius < len || continue
+        n = Point(-g.y, g.x) / norm(g)
+        q = spline.r(t) + d * n
+        x = (_stp_float(q.x), _stp_float(q.y))
+        h = 2.0^(floor(2 * log2(radius)) / 2)
+        (h < prev_h || hypot((x .- prev)...) >= min(radius, prev_radius) / 2) || continue
+        prev, prev_radius, prev_h = x, radius, h
+        center = spline.r(t) + ρ * n
+        _add_curvature_mesh_size_point!(
+            _stp_float(center.x),
+            _stp_float(center.y),
+            h,
+            z,
+            seen,
+            points
+        )
+    end
+    return nothing
+end
+
 _sample_segment_curvature_meshsize!(
     ::Paths.Segment,
     ::Float64,
@@ -1129,8 +1176,8 @@ _default_size_primitives(el; kwargs...) = to_polygons(el; kwargs...)
 Build the mesh-size control-point dictionary (`MESHSIZE_PARAMS[:cp]`) and its KDTrees
 from `cs`, without querying a geometry kernel. For every flattened element with a positive
 mesh size, rendered primitive boundaries are sampled at `⌈L / h⌉` arc-length intervals
-and stored under `(h, α)`. Exact circular primitives can also contribute curvature-center
-points independently of their entity mesh size.
+and stored under `(h, α)`. Exact circular primitives and B-splines can also contribute
+curvature-center points independently of their entity mesh size.
 
 This constructs the same data used by `render!`'s mesh-size callback, but can be called on
 a coordinate system before rendering to a `SolidModel`.
@@ -1140,9 +1187,9 @@ Keywords:
   - `primitives_of = _default_size_primitives`: element-to-primitives function. `render!`
     uses `el -> to_primitives(sm, el)` so the sampled primitive form matches the model.
   - `zmap = (_) -> 0.0`: metadata-to-height function for the generated control points.
-  - `curvature_sizing = true`: add radius-sized control points at the centers of exact
-    circular primitives when `primitives_of` preserves them. Disable to retain perimeter-only
-    sizing.
+  - `curvature_sizing = true`: add radius-sized control points at the centers of curvature
+    of exact circular primitives and B-splines when `primitives_of` preserves them. Disable
+    to retain perimeter-only sizing.
   - remaining keywords are forwarded to `sizeandgrading` and `primitives_of`.
 """
 function populate_size_fields!(
@@ -1295,11 +1342,11 @@ Render `cs` to `sm`.
     when their base layer is referenced. Default is `false`.
   - `preflattened`: If `true`, treat `cs` as already flat and skip flattening it. Default is
     `false`.
-  - `curvature_sizing`: If `true`, add radius-sized mesh control points at the centers of exact
-    circular primitives preserved by the rendering backend. For `extrude_z!` postrender
-    operations, generated perimeter and curvature controls are repeated at requested extrusion
-    mesh layers, or at intervals no larger than each control's target size when no layers are
-    specified. Default is `true`.
+  - `curvature_sizing`: If `true`, add radius-sized mesh control points at the centers of
+    curvature of exact circular primitives and B-splines preserved by the rendering backend.
+    For `extrude_z!` postrender operations, generated perimeter and curvature controls are
+    repeated at requested extrusion mesh layers, or at intervals no larger than each
+    control's target size when no layers are specified. Default is `true`.
   - `verbose`: If `true`, log a message for each `PhysicalGroup` created while rendering `cs`
     and for each postrendering operation, reporting the operation being run and then the
     resulting entity count, bounding box, and elapsed time. Each operation is logged before it

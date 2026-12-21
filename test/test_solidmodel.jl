@@ -1710,6 +1710,56 @@
             @test isempty(SolidModels.mesh_control_points())
         end
 
+        @testset "B-spline curvature sizing" begin
+            # A finger whose tip, a quadratic part, has a radius of curvature of 1.25 μm at its
+            # apex (50, 5) μm: points at its centers of curvature, sized by their radii
+            # rounded down to powers of √2, the smallest at the apex's center (48.75, 5) μm.
+            b0, b1, b2 = Point(40.0μm, 0.0μm), Point(60.0μm, 5.0μm), Point(40.0μm, 10.0μm)
+            tip = Paths.BSpline([b0, b2], 2 * (b1 - b0), 2 * (b2 - b1))
+            finger = CurvilinearPolygon(
+                [Point(0.0μm, 0.0μm), b0, b2, Point(0.0μm, 10.0μm)],
+                [tip],
+                [2]
+            )
+            cs = CoordinateSystem("bspline_curvature", nm)
+            render!(cs, finger, SemanticMeta(:metal))
+            sm = SolidModel("bspline_curvature", overwrite=true)
+            render!(sm, cs)
+            cps = SolidModels.mesh_control_points()
+            sizes = sort(first.(collect(keys(cps))))
+            @test first(sizes) == 1.0
+            @test all(h -> log2(h) * 2 ≈ round(log2(h) * 2), sizes)
+            @test minimum(p -> hypot(p[1] - 48.75, p[2] - 5.0), cps[(1.0, -1.0)]) < 0.1
+            @test sum(length, values(cps)) < 20
+            render!(
+                SolidModel("bspline_curvature_off", overwrite=true),
+                cs;
+                curvature_sizing=false
+            )
+            @test isempty(SolidModels.mesh_control_points())
+            # A trace along a B-spline that bends: points for each of its edges, the offsets of
+            # its centerline, which share their centers but not their radii. A straight one
+            # gets none.
+            function trace(y)
+                pa = Path(Point(0.0μm, 0.0μm); α0=0°)
+                waypoints = [Point(100.0μm, y), Point(200.0μm, 0.0μm)]
+                bspline!(pa, waypoints, 0°, Paths.Trace(10μm); auto_speed=true)
+                cs = CoordinateSystem("trace", nm)
+                place!(cs, pa, SemanticMeta(:metal))
+                render!(SolidModel("trace_off", overwrite=true), cs; curvature_sizing=false)
+                plain = deepcopy(SolidModels.mesh_control_points())
+                render!(SolidModel("trace", overwrite=true), cs)
+                return Dict(
+                    k => v for (k, v) in SolidModels.mesh_control_points() if
+                    length(v) != length(get(plain, k, []))
+                )
+            end
+            @test isempty(trace(0.0μm))
+            bent = trace(30.0μm)
+            @test length(bent) >= 2
+            @test sum(length, values(bent)) < 40
+        end
+
         @testset "Mesh-size extrusion ladder" begin
             SolidModels.clear_mesh_control_points!()
             seen = Set{NTuple{5, Float64}}()

@@ -38,6 +38,9 @@ The format of this changelog is based on
 
 ### Changed
 
+  - Curvature mesh sizing covers B-splines and their offsets, as it does arcs: points at
+    their centers of curvature, half a radius apart along the curve and sized by the radius,
+    keep mesh edges short at tight bends ([#421](https://github.com/aws-cqc/DeviceLayout.jl/pull/421#issuecomment-7900141641)).
   - In `SolidModelsExperimental`, the error for a metal connected component with no
     `Terminal` or `Ground` locator gives the number of surfaces and the bounding box of the
     component, so you can find it in the model.
