@@ -1190,6 +1190,53 @@ end
     dz =
         SM.design_velocities(qubit, p0, target; parameters=(:gap,), zlimits=(-150μm, 150μm))
     @test only(dz.gap.planes).support == (-150.0, 150.0)
+    # `only_nodes` and `ignore_nodes` select nodes as `render!` does: node `b`, whose pad's
+    # edge moves with `x`, is left out, as a node of another schematic, or by its id...
+    function chip(p)
+        g = SchematicGraph("chip")
+        csa, csb = CoordinateSystem("a", nm), CoordinateSystem("b", nm)
+        pad = Rectangle(Point(-300μm, -50μm), Point(-100μm, 50μm))
+        render!(csa, pad, LayerVocabulary.METAL_NEGATIVE)
+        pad = Rectangle(Point(100μm + p.x, -50μm), Point(300μm, 50μm))
+        render!(csb, pad, LayerVocabulary.METAL_NEGATIVE)
+        add_node!(g, BasicComponent(csa))
+        add_node!(g, BasicComponent(csb))
+        sch = plan(g; log_dir=nothing)
+        area = centered(Rectangle(2mm, 2mm))
+        for m in (
+            LayerVocabulary.SIMULATED_AREA,
+            LayerVocabulary.WRITEABLE_AREA,
+            LayerVocabulary.CHIP_AREA
+        )
+            render!(sch.coordinate_system, area, m)
+        end
+        check!(sch)
+        return sch
+    end
+    x0 = (x=0.0μm,)
+    @test SM.design_velocities(chip, x0, target).x(100.0, 0.0, 0.0) ≈ [1, 0, 0] atol = 1e-9
+    a = first(nodes(chip(x0).graph))
+    for kw in ((only_nodes=[a],), (only_nodes="a",), (ignore_nodes=[:b],))
+        dx = @test_logs (:warn, r"does not move") match_mode = :any SM.design_velocities(
+            chip,
+            x0,
+            target;
+            kw...
+        )
+        @test iszero(dx.x(100.0, 0.0, 0.0))
+    end
+    # ...or by the target's rendering options.
+    fnames = fieldnames(typeof(target))
+    fields = Any[getfield(target, k) for k in fnames]
+    i = findfirst(==(:rendering_options), fnames)
+    fields[i] = merge(target.rendering_options, (only_nodes=["a"],))
+    only_a = typeof(target)(fields...)
+    dx = @test_logs (:warn, r"does not move") match_mode = :any SM.design_velocities(
+        chip,
+        x0,
+        only_a
+    )
+    @test iszero(dx.x(100.0, 0.0, 0.0))
 end
 
 @testitem "Design velocities with air bridges" setup = [CommonTestSetup] begin
@@ -1278,6 +1325,17 @@ end
         ("all", SM.union_geom!, ("_p", "metal", 2, 2))
     ]
     @test SchematicDrivenLayout._raised_heights(ops) == Dict("bridge" => 5μm)
+    # A translation in the plane, or a revolution, moves geometry that the velocities cannot.
+    @test_throws r"in the plane" SchematicDrivenLayout._raised_heights([(
+        "_p",
+        SM.translate!,
+        ("bridge", 1μm, 0μm, 3μm)
+    )])
+    @test_throws r"revolution" SchematicDrivenLayout._raised_heights([(
+        "_p",
+        SM.revolve!,
+        ("bridge", 2, 0μm, 0μm, 0μm, 0, 1, 0, π / 2)
+    )])
     # Raised heights that change with the parameters are an error.
     function target_at(p)
         t = ExamplePDK.singlechip_solidmodel_target()
