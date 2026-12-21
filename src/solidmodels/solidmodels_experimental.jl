@@ -225,4 +225,6 @@ function render!(
     end
 end
 
+include("experimental/design_velocities.jl")
+
 end # module SolidModelsExperimental
