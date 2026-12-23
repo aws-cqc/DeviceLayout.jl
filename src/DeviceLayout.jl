@@ -515,7 +515,6 @@ import .Paths:
     path_in,
     path_out,
     previous,
-    rotated_direction,
     route!,
     segment,
     setsegment!,
