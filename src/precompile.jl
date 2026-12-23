@@ -13,7 +13,7 @@ else
         # Workload uses ExamplePDK, but ExamplePDK changes are still not breaking
         # Just change the workload along with ExamplePDK as necessary
         using .SchematicDrivenLayout:
-            SchematicGraph, add_node!, attach!, check!, fuse!, plan, route!
+            SchematicGraph, add_node!, check!, fuse!, plan, route!
         using .SchematicDrivenLayout.ExamplePDK
         using .SchematicDrivenLayout.ExamplePDK.LayerVocabulary
         using .ExamplePDK.ChipTemplates,
