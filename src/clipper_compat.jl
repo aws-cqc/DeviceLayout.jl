@@ -1,6 +1,6 @@
 # Clipper1-style names and types over Clipper2.
 #
-# DeviceLayout was written against Clipper.jl 0.6, which wraps Clipper1. Clipper.jl 0.7
+# DeviceLayout was written against Clipper.jl 0.6, which wraps Clipper1. Clipper.jl now
 # wraps Clipper2 with Clipper2's own API and names (#199). This module keeps what
 # DeviceLayout and its users rely on: the Clipper1 names that `clip` and `offset` take,
 # as aliases of Clipper.jl's enums, the `PolyNode` tree that `ClippedPolygon` stores, and
@@ -11,7 +11,7 @@
 # Software License 1.0, see THIRDPARTY.md).
 module Clipper
 
-# Clipper.jl 0.7. Its names would clash with this module's.
+# Clipper.jl. Its names would clash with this module's.
 import Clipper as C2
 # Methods of Clipper.jl's own tree accessors, so code that calls
 # `Clipper.children(cp.tree)` after `import Clipper` keeps working.

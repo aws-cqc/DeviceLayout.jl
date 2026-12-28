@@ -1803,6 +1803,21 @@ end
             strict=:no
         ) isa Dict
     end
+    # The message tells where the component is.
+    located =
+        log ->
+            missing_locator(log) && occursin(
+                "1 surface, x 0.0 to 10.0 um, y 0.0 to 10.0 um, z 0.0 um",
+                log.message
+            )
+    with_test_logger(missing_locator; required=located) do
+        return render!(
+            SolidModel("located_warning"; overwrite=true),
+            planned_schematic(),
+            target;
+            strict=:no
+        )
+    end
 
     # A component whose geometry throws is logged and rendered empty instead of escaping.
     @compdef struct FailingComponent <: AbstractComponent{Float64}

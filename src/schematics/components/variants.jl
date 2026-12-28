@@ -55,12 +55,15 @@ function variant_expr(T::Expr, name::Symbol; new_defaults::Expr=:((;)), map_meta
         Base.@__doc__(struct $name <: supertype($T)
             parameters::NamedTuple
             _geometry::CoordinateSystem{coordinatetype($T)}
+            _base::Base.RefValue{Any} # base variant, created on first use
         end)
+        ($escname)(parameters::NamedTuple, _geometry::CoordinateSystem) =
+            ($escname)(parameters, _geometry, Ref{Any}(nothing))
         SchematicDrivenLayout.parameters(comp::$escname) = comp.parameters
         SchematicDrivenLayout.parameter_names(::$esctype) =
             union(parameter_names($T), keys($new_defaults))
         SchematicDrivenLayout.default_parameters(::$esctype) =
-            merge_recursive(default_parameters($T), $new_defaults)
+            _merge_recursive(default_parameters($T), $new_defaults)
         Base.getproperty(comp::$escname, prop::Symbol) = begin
             prop === :parameters && return getfield(comp, :parameters)
             prop === :_geometry && return getfield(comp, :_geometry)
@@ -72,16 +75,27 @@ function variant_expr(T::Expr, name::Symbol; new_defaults::Expr=:((;)), map_meta
             union([:parameters, :_geometry], parameter_names(comp))
         function ($escname)(; kwargs...)
             _check_variant_kwargs($escname, kwargs)
-            params = merge_recursive(default_parameters($escname), (; pairs(kwargs)...))
+            params = _merge_recursive(default_parameters($escname), (; pairs(kwargs)...))
             return ($escname)(
                 params,
                 CoordinateSystem{coordinatetype($T)}(uniquename(params.name))
             )
         end
 
-        # Base variant has the same name and parameters (for shared parameters)
-        SchematicDrivenLayout.base_variant(comp::$escname) =
-            create_component($T, comp.name; select(comp.parameters, parameter_names($T))...)
+        # Base variant has the same name and parameters (for shared parameters). It is
+        # created once per variant instance: `hooks`, `_geometry!`, and the rotation checks
+        # all go through it, and components may call `hooks` many times.
+        SchematicDrivenLayout.base_variant(comp::$escname) = begin
+            base = getfield(comp, :_base)
+            if isnothing(base[])
+                base[] = create_component(
+                    $T,
+                    comp.name;
+                    select(comp.parameters, parameter_names($T))...
+                )
+            end
+            return base[]::$T
+        end
         SchematicDrivenLayout.base_variant(::$esctype) = $T
         # Hooks are the same, except for metadata if a map_meta function was specified
         SchematicDrivenLayout.hooks(comp::$escname) =
@@ -122,7 +136,7 @@ function composite_variant_expr(
             union(parameter_names($T), keys($new_defaults))
         # Default parameters are overridden via recursive merge with new_defaults
         SchematicDrivenLayout.default_parameters(::$esctype) =
-            merge_recursive(default_parameters($T), $new_defaults)
+            _merge_recursive(default_parameters($T), $new_defaults)
         Base.getproperty(comp::$escname, prop::Symbol) = begin
             prop === :parameters && return getfield(comp, :parameters)
             prop === :_geometry && return getfield(comp, :_geometry)
@@ -143,7 +157,7 @@ function composite_variant_expr(
             kwargs...
         )
             _check_variant_kwargs($escname, kwargs)
-            params = merge_recursive(default_parameters($escname), (; pairs(kwargs)...))
+            params = _merge_recursive(default_parameters($escname), (; pairs(kwargs)...))
             g = isnothing(_graph) ? SchematicGraph(uniquename(params.name)) : _graph
             sch = something(_schematic, Schematic{coordinatetype($T)}(g; log_dir=nothing))
             h = something(_hooks, Dict{Symbol, Union{Hook, Vector{<:Hook}}}())

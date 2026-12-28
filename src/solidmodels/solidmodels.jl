@@ -379,6 +379,14 @@ with the new groups. (No entities are deleted, just the group entries.)
 function Base.setindex!(sm::SolidModel, dimtags, groupname::String)
     gmsh.model.set_current(name(sm))
     _synchronize!(sm) # Need to synchronize to add elements to physical group
+    return _set_group!(sm, dimtags, groupname)
+end
+Base.setindex!(sm::SolidModel, dimtags, name::Symbol) = setindex!(sm, dimtags, string(name))
+
+# `setindex!` without the synchronize, for registering many groups after one synchronize.
+# Physical groups live in the gmsh model rather than the OCC kernel, so adding them does not
+# make the model stale again. The caller must synchronize first and keep `sm` current.
+function _set_group!(sm::SolidModel, dimtags, groupname::String)
     # Set the group for each dimension
     for dim in unique(first.(dimtags))
         tags = last.(dimtags[first.(dimtags) .== dim])
@@ -400,7 +408,6 @@ function Base.setindex!(sm::SolidModel, dimtags, groupname::String)
         end
     end
 end
-Base.setindex!(sm::SolidModel, dimtags, name::Symbol) = setindex!(sm, dimtags, string(name))
 
 """
     get(sm::SolidModel, name, dim, default::AbstractPhysicalGroup)
@@ -440,7 +447,8 @@ end
 Return the rectangular prism defined bounding `group` or `dimtags` with an offset of `delta`.
 
 Note that OpenCASCADE bounding boxes are not tight, and will typically extend beyond the exact
-bounding box by 1e-7μm at each face.
+bounding box by 1e-7μm at each face. A spline's bounds also enclose its control points, which
+may lie far from the curve itself.
 
 The result is returned as the tuple `(xmin, ymin, zmin, xmax, ymax, zmax)`.
 """
@@ -525,6 +533,11 @@ end
 include("render.jl")
 include("postrender.jl")
 include("import.jl")
+include("design_geometry.jl")
+include("design_derivatives.jl")
+include("design_field.jl")
+include("design_velocity.jl")
+include("morph.jl")
 include("conformal/conformal.jl")
 
 using .ConformalRender: render_conformal!, ConformalRenderContext, add_conformal_loop!

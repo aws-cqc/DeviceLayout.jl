@@ -729,8 +729,8 @@ const _MeshControlPointOwners = Dict{Tuple{String, Int}, Set{_MeshControlPointRe
 Append mesh-size control points for `prims` (a primitive or vector of
 primitives from [`to_primitives`](@ref)) under `(h, α)` when `h > 0`, sampling each
 primitive's boundary at `⌈L / h⌉` evenly-spaced arc-length intervals at
-height `z`. When `curvature_sizing=true`, exact circular primitives also add a
-radius-sized control point at their center, including when `h <= 0`. If
+height `z`. When `curvature_sizing=true`, exact circular primitives and B-splines also add
+radius-sized control points at their centers of curvature, including when `h <= 0`. If
 `mesh_points` is provided, all generated controls are also recorded for composition with
 postrender extrusions. Does NOT finalize the size field.
 """
@@ -954,6 +954,54 @@ function _sample_segment_curvature_meshsize!(
     )
 end
 
+# A B-spline's radius of curvature varies along it. Walking its discretization grid, add a
+# point at the center of curvature, sized by the radius rounded down to a power of √2 (so
+# the number of size fields stays small):
+#   - only where the radius is under the spline's length;
+#   - at least half a radius from the previous point along the curve, or where the size drops;
+#   - not where the radius is under 1 nm (a cusp, which gets none, like a corner).
+# An offset shares its spline's centers of curvature, with radius |ρ - offset|.
+function _sample_segment_curvature_meshsize!(
+    seg::Union{Paths.BSpline{T}, Paths.OffsetSegment{T, <:Paths.BSpline{T}}},
+    z::Float64,
+    seen::Set{_MeshControlPointRecord},
+    points::Union{Nothing, Set{_MeshControlPointRecord}}
+) where {T}
+    curve, _ = Paths.forward_spline(seg)
+    spline = curve isa Paths.OffsetSegment ? curve.seg : curve
+    len = _stp_float(pathlength(spline))
+    prev, prev_radius, prev_h = (Inf, Inf), Inf, Inf
+    for t in DeviceLayout.discretization_grid(spline, onenanometer(T); rtol=1 / 32)
+        g = Paths.Interpolations.gradient(spline.r, t)[1]
+        ρ = 1 / DeviceLayout._bspline_signed_curvature(spline.r, t)
+        d = if curve isa Paths.ConstantOffset
+            curve.offset
+        elseif curve isa Paths.GeneralOffset
+            Paths.getoffset(curve, Paths.t_to_arclength(spline, t))
+        else
+            zero(ρ)
+        end
+        radius = abs(_stp_float(ρ - d))
+        _stp_float(onenanometer(T)) <= radius < len || continue
+        n = Point(-g.y, g.x) / norm(g)
+        q = spline.r(t) + d * n
+        x = (_stp_float(q.x), _stp_float(q.y))
+        h = 2.0^(floor(2 * log2(radius)) / 2)
+        (h < prev_h || hypot((x .- prev)...) >= min(radius, prev_radius) / 2) || continue
+        prev, prev_radius, prev_h = x, radius, h
+        center = spline.r(t) + ρ * n
+        _add_curvature_mesh_size_point!(
+            _stp_float(center.x),
+            _stp_float(center.y),
+            h,
+            z,
+            seen,
+            points
+        )
+    end
+    return nothing
+end
+
 _sample_segment_curvature_meshsize!(
     ::Paths.Segment,
     ::Float64,
@@ -1123,8 +1171,8 @@ _default_size_primitives(el; kwargs...) = to_polygons(el; kwargs...)
 Build the mesh-size control-point dictionary (`MESHSIZE_PARAMS[:cp]`) and its KDTrees
 from `cs`, without querying a geometry kernel. For every flattened element with a positive
 mesh size, rendered primitive boundaries are sampled at `⌈L / h⌉` arc-length intervals
-and stored under `(h, α)`. Exact circular primitives can also contribute curvature-center
-points independently of their entity mesh size.
+and stored under `(h, α)`. Exact circular primitives and B-splines can also contribute
+curvature-center points independently of their entity mesh size.
 
 This constructs the same data used by `render!`'s mesh-size callback, but can be called on
 a coordinate system before rendering to a `SolidModel`.
@@ -1134,9 +1182,9 @@ Keywords:
   - `primitives_of = _default_size_primitives`: element-to-primitives function. `render!`
     uses `el -> to_primitives(sm, el)` so the sampled primitive form matches the model.
   - `zmap = (_) -> 0.0`: metadata-to-height function for the generated control points.
-  - `curvature_sizing = true`: add radius-sized control points at the centers of exact
-    circular primitives when `primitives_of` preserves them. Disable to retain perimeter-only
-    sizing.
+  - `curvature_sizing = true`: add radius-sized control points at the centers of curvature
+    of exact circular primitives and B-splines when `primitives_of` preserves them. Disable
+    to retain perimeter-only sizing.
   - remaining keywords are forwarded to `sizeandgrading` and `primitives_of`.
 """
 function populate_size_fields!(
@@ -1227,11 +1275,11 @@ Render `cs` to `sm`.
     when their base layer is referenced. Default is `false`.
   - `preflattened`: If `true`, treat `cs` as already flat and skip flattening it. Default is
     `false`.
-  - `curvature_sizing`: If `true`, add radius-sized mesh control points at the centers of exact
-    circular primitives preserved by the rendering backend. For `extrude_z!` postrender
-    operations, generated perimeter and curvature controls are repeated at requested extrusion
-    mesh layers, or at intervals no larger than each control's target size when no layers are
-    specified. Default is `true`.
+  - `curvature_sizing`: If `true`, add radius-sized mesh control points at the centers of
+    curvature of exact circular primitives and B-splines preserved by the rendering backend.
+    For `extrude_z!` postrender operations, generated perimeter and curvature controls are
+    repeated at requested extrusion mesh layers, or at intervals no larger than each
+    control's target size when no layers are specified. Default is `true`.
   - `verbose`: If `true`, log a message for each `PhysicalGroup` created while rendering `cs`
     and for each postrendering operation, reporting the operation being run and then the
     resulting entity count, bounding box, and elapsed time. Each operation is logged before it
@@ -1302,10 +1350,12 @@ end
 function _fragment_three_pass!(sm::SolidModel; region=nothing, reporter=nothing)
     for dims in ([0, 1], [1, 2], [2, 3])
         t_fragment = time_ns()
+        operands = _entities_in_region(sm, dims, region)
         _fragment_and_map!(
             sm,
             dims;
-            included_entities=_entities_in_region(sm, dims, region)
+            included_entities=operands,
+            bystanders=_bystanders(sm, operands, region)
         )
         _step(
             reporter,
@@ -1321,22 +1371,41 @@ end
 _entities_in_region(::SolidModel, dims, ::Nothing) = nothing   # all entities of `dims`
 function _entities_in_region(sm::SolidModel, dims, region)
     gmsh.model.set_current(name(sm))
-    ents = vcat([gmsh.model.get_entities(dim) for dim in dims]...)
-    selected = filter(dt -> _in_region(region, bounds3d([dt])), ents)
-    # A boolean that rebuilds an entity can retag its sub-entities, including those outside
-    # the region. `_fragment_and_map!` can only follow operands, so the full boundary of
-    # every selected top-dimension entity is submitted too, as the global pass does
-    # implicitly.
-    top = maximum(dims)
-    parents = filter(dt -> dt[1] == top, selected)
-    isempty(parents) && return selected
-    closure = filter(
-        dt -> dt[1] in dims,
-        [(d, abs(t)) for (d, t) in gmsh.model.get_boundary(parents, false, false, false)]
-    )
+    # Asked of the kernel rather than the model: a fragment that merges points can leave
+    # their tags listed in the gmsh model after OCC has dropped them (gmsh 4.15), and such a
+    # tag is not a valid operand.
+    ents = vcat([kernel(sm).get_entities(dim) for dim in dims]...)
+    # The rest of a selected volume's boundary is left out: for a large enclosing volume it
+    # holds every feature in the model. `_bystanders` follows the groups on it instead.
     # In the global pass's order (dimension, then tag): tag preservation depends on operand
     # order, and a volume listed before its faces retags its boundary curves.
-    return sort!(unique(vcat(selected, closure)))
+    return sort!(filter(dt -> _in_region(region, bounds3d([dt])), ents))
+end
+
+_bystanders(::SolidModel, ::Nothing, ::Nothing) = nothing   # the global pass has none
+"""
+    _bystanders(sm, operands, region)
+
+Group members on the boundary of `operands` but outside `region`, mapped to their bounding
+boxes. The fragment can't change them, but gmsh gives new tags to the parts of a rebuilt
+operand that no other entity holds, so `_fragment_and_map!` matches them by box afterwards.
+"""
+function _bystanders(sm::SolidModel, operands, region)
+    gmsh.model.set_current(name(sm))
+    # Boxes are taken only for group members, not for the whole closure.
+    members = Set{Tuple{Int32, Int32}}(
+        dt for dim = 0:3 for pg in values(dimgroupdict(sm, dim)) for dt in dimtags(pg)
+    )
+    boxes = Dict{Tuple{Int32, Int32}, NTuple{6, Float64}}()
+    (isempty(members) || isempty(operands)) && return boxes
+    opset = Set{Tuple{Int32, Int32}}(operands)
+    for dt in _boundary_closure(operands)
+        (dt in members && !(dt in opset)) || continue
+        b = Tuple(gmsh.model.getBoundingBox(dt...))
+        # A member that meets the region can be split, so it is left to the fragment map.
+        _in_region(region, b) || (boxes[dt] = b)
+    end
+    return boxes
 end
 
 # OCC pads bounding boxes by about 1e-7 (see `bounds3d`), so the boxes of solids that touch
@@ -1353,6 +1422,9 @@ _in_region(region, b) = any(r -> _boxes_touch(r, b), region)
 #   - `fragment!(sm; reporter)`: post-postrender fragment pass. Stock always runs the
 #     three-pass `_fragment_and_map!`; conformal only runs it when
 #     `fragment_backstop=true`.
+#   - `prepare!(groups, k; zmap, points_cache, kwargs...)`, optional: called once with the
+#     `(meta, primitives)` of every rendered group before any group is emitted. Conformal
+#     uses it to emit all BSpline curves first.
 # Every other step (gmsh setup, metadata loop, control-point collection,
 # postrender, retained-group cleanup, final synchronize) is common.
 function _render_orchestrator!(
@@ -1360,6 +1432,7 @@ function _render_orchestrator!(
     cs::AbstractCoordinateSystem{T};
     emit!,
     fragment!,
+    (prepare!)=nothing,
     map_meta=layer,
     postrender_ops=[],
     post_fragment_ops=[],
@@ -1400,17 +1473,35 @@ function _render_orchestrator!(
 
     # Create physical groups
     _note(reporter, "render!: rendering entities to physical groups of model $(name(sm))")
-    for meta in unique(element_metadata(flat)) # For each unique (layer, level, index) triple
+    # Each unique (layer, level, index) triple that is rendered
+    metas = filter(unique(element_metadata(flat))) do meta
         mapped_name = map_meta(meta)
-        isnothing(mapped_name) && continue
-        if !isnothing(used_names) &&
-           string(mapped_name) ∉ used_names &&
-           string(layer(meta)) ∉ used_names
-            continue
+        isnothing(mapped_name) && return false
+        return isnothing(used_names) ||
+               string(mapped_name) ∈ used_names ||
+               string(layer(meta)) ∈ used_names
+    end
+    # A strategy with a `prepare!` step sees every group's primitives before any is emitted
+    primitives = Dict{eltype(metas), Any}()
+    if !isnothing(prepare!)
+        for meta in metas
+            idx = (element_metadata(flat) .== meta)
+            primitives[meta] = to_primitives.(sm, elements(flat)[idx]; kwargs...)
         end
+        prepare!(
+            [(meta, primitives[meta]) for meta in metas],
+            kernel(sm);
+            zmap=zmap,
+            points_cache=points_cache,
+            kwargs...
+        )
+    end
+    for meta in metas
+        mapped_name = map_meta(meta)
         t_group = time_ns()
         idx = (element_metadata(flat) .== meta) # Get the corresponding elements
-        els = to_primitives.(sm, elements(flat)[idx]; kwargs...)
+        els =
+            get(() -> to_primitives.(sm, elements(flat)[idx]; kwargs...), primitives, meta)
         meshsizes = sizeandgrading.(elements(flat)[idx]; kwargs...)
 
         # Add to model using kernel via the strategy-specific emit function.
@@ -1456,6 +1547,8 @@ function _render_orchestrator!(
             end
         end
     end
+    # Remove the scratch points that held the poles of BSpline curves (see `_add_bspline!`)
+    _remove_scratch_points!(kernel(sm), points_cache)
     # Synchronize the entities to the model.
     _synchronize!(sm)
 
@@ -1577,16 +1670,24 @@ end
 # All groups will point to the same volume/area/etc, but tags, entity count, etc may change.
 # frag_dims specifies the dimensions to be included in fragmentation, whilst
 # excluded_physical_groups are physical groups not to be included in the fragmentation.
+#
+# `bystanders` (see `_bystanders`) are group members outside the operands to follow by box.
 function _fragment_and_map!(
     sm::SolidModel,
     frag_dims;
     excluded_physical_groups=PhysicalGroup[],
-    included_entities=nothing
+    included_entities=nothing,
+    bystanders=nothing
 )
     gmsh.model.set_current(name(sm))
+    # Bystanders can be of lower dimension than the operands, and synchronizing drops
+    # vanished tags from groups, so the groups of those dimensions are read beforehand too.
+    by_dims =
+        isnothing(bystanders) ? Int[] :
+        setdiff(unique(Int[first(dt) for dt in keys(bystanders)]), frag_dims)
     # Get the tags of entities in existing groups
     groups = [
-        (name, dimtags(pg)) for dim in frag_dims for
+        (name, dimtags(pg)) for dim in vcat(frag_dims, by_dims) for
         (name, pg) in pairs(dimgroupdict(sm, dim))
     ]
     allents =
@@ -1605,6 +1706,11 @@ function _fragment_and_map!(
     boxes_before = Dict(dt => gmsh.model.getBoundingBox(dt...) for dt in allents)
     ents_before = Set{Tuple{Int32, Int32}}(
         vcat([gmsh.model.get_entities(dim) for dim in frag_dims]...)
+    )
+    # Entities of the bystanders' other dimensions, for their "new entity" test.
+    by_before = union(
+        ents_before,
+        Tuple{Int32, Int32}[dt for dim in by_dims for dt in gmsh.model.get_entities(dim)]
     )
 
     # Fragment will preserve tags if possible
@@ -1653,19 +1759,73 @@ function _fragment_and_map!(
         kernel(sm).remove(setdiff(allents, frags))
     end
     isempty(entmap) && return _synchronize!(sm)
-    # Members outside the fragment keep their tags. Groups with members inside are re-added even
-    # when tags were preserved: gmsh drops physical membership on rebuilt entities.
+    # Old tag => new tags of bystanders that the fragment retagged.
+    moved =
+        isnothing(bystanders) ? Dict{Tuple{Int32, Int32}, Vector{Tuple{Int32, Int32}}}() :
+        _retagged_bystanders(bystanders, by_before, entmap)
+    # Members outside the fragment keep their tags unless they are retagged bystanders.
+    # Groups with members inside are re-added even when tags were preserved: gmsh drops
+    # physical membership on rebuilt entities.
     for (name, dim_tags) in groups
         isempty(dim_tags) && continue
         idx = indexin(dim_tags, allents)
-        all(isnothing, idx) && continue
+        all(isnothing, idx) && !any(dt -> haskey(moved, dt), dim_tags) && continue
         newtags = Tuple{Int32, Int32}[]
         for (dt, i) in zip(dim_tags, idx)
-            isnothing(i) ? push!(newtags, dt) : append!(newtags, entmap[i])
+            if !isnothing(i)
+                append!(newtags, entmap[i])
+            else
+                append!(newtags, get(moved, dt, (dt,)))
+            end
         end
         sm[name] = newtags
     end
     return _synchronize!(sm)
+end
+
+"""
+    _retagged_bystanders(bystanders, ents_before, entmap)
+
+Map each bystander whose tag vanished or changed shape to its new tag, found by bounding
+box among new entities that no operand maps to, as `_remap_orphans!` does for operands.
+Without a unique match it maps to no tag and is dropped from its groups, with a warning.
+"""
+function _retagged_bystanders(bystanders, ents_before, entmap)
+    moved = Dict{Tuple{Int32, Int32}, Vector{Tuple{Int32, Int32}}}()
+    isempty(bystanders) && return moved
+    dims = unique(Int[first(dt) for dt in keys(bystanders)])
+    exists = Set{Tuple{Int32, Int32}}(
+        Tuple{Int32, Int32}[dt for dim in dims for dt in gmsh.model.get_entities(dim)]
+    )
+    # The same tolerance as `_remap_orphans!`: absorbs OCC's box padding.
+    same_box(a, b) = all(isapprox(a[i], b[i]; atol=1e-5) for i = 1:6)
+    # A surviving tag is checked by box as well, in case gmsh reused it for other geometry.
+    lost = sort!([
+        dt for (dt, b) in bystanders if
+        !(dt in exists) || !same_box(b, gmsh.model.getBoundingBox(dt...))
+    ])
+    isempty(lost) && return moved
+    mapped = Set{Tuple{Int32, Int32}}(vcat(entmap...))
+    unclaimed = [dt for dt in exists if !(dt in ents_before) && !(dt in mapped)]
+    boxes_after = Dict(dt => gmsh.model.getBoundingBox(dt...) for dt in unclaimed)
+    # Each new entity is claimed at most once, so two bystanders cannot move onto it.
+    claimed = Set{Tuple{Int32, Int32}}()
+    for dt in lost
+        cands = [
+            c for c in unclaimed if
+            c[1] == dt[1] && !(c in claimed) && same_box(bystanders[dt], boxes_after[c])
+        ]
+        if length(cands) == 1
+            moved[dt] = cands
+            push!(claimed, only(cands))
+        else
+            moved[dt] = Tuple{Int32, Int32}[]
+            @warn "fragment: $(dt), outside the fragment region, was retagged and " *
+                  "$(length(cands)) new entities share its bounding box; dropping it " *
+                  "from its groups"
+        end
+    end
+    return moved
 end
 """
     _remap_orphans!(entmap, allents, boxes_before, ents_before, frag_dims)
@@ -1715,7 +1875,8 @@ function _fragment_and_map!(
     ::SolidModel{GmshNative},
     frag_dims;
     excluded_physical_groups=PhysicalGroup[],
-    included_entities=nothing
+    included_entities=nothing,
+    bystanders=nothing
 ) end
 
 # Assumes `gmsh` has been initialized and the current model has been set beforehand, and that
@@ -1750,6 +1911,9 @@ Orchestrator-local state for point deduplication during a `render!` /
     `_add_to_current_solidmodel!(::CurvilinearRegion)`), and reset to
     `false` by `_refresh_live_points!` the next time a liveness check
     needs to know.
+  - `scratch`, `scratch_xyz` — free OCC points that `_add_bspline!` moves into place as
+    the poles of each BSpline curve, and their coordinates. `_remove_scratch_points!`
+    removes them.
 
 `_render_orchestrator!` creates one `PointsCache` per pass and threads it
 through the emit-callback into `_add_to_current_solidmodel!` /
@@ -1759,8 +1923,11 @@ mutable struct PointsCache
     tree::RTree{Float64, 3, SpatialIndexing.SpatialElem{Float64, 3, Nothing, Int32}}
     live::Set{Int32}
     stale::Bool
+    scratch::Vector{Int32}
+    scratch_xyz::Vector{NTuple{3, Float64}}
 end
-PointsCache() = PointsCache(RTree{Float64, 3}(Int32), Set{Int32}(), true)
+PointsCache() =
+    PointsCache(RTree{Float64, 3}(Int32), Set{Int32}(), true, Int32[], NTuple{3, Float64}[])
 
 function _get_or_add_points!(k, pts_xy, z, points_cache; atol=POINT_MERGE_ATOL)
     return _get_or_add_point!.(
@@ -1982,7 +2149,7 @@ function _add_loop!(
         if isnothing(curve_idx)
             return k.add_line(endpoints[1], endpoints[2])
         else
-            return _add_curve!(endpoints, cl.curves[curve_idx], k, z; atol)
+            return _add_curve!(endpoints, cl.curves[curve_idx], k, z; atol, points_cache)
         end
     end
     return k.add_curve_loop(collect(Iterators.flatten(curves)))
@@ -2029,31 +2196,80 @@ function _add_curve!(endpoints, seg::Paths.Turn, k::OpenCascade, z; kwargs...)
     end
 end
 
-# Exact *interpolating* cubic BSpline in OCC
-# (occ.addBSpline and geo.addBSpline instead use control points, and geo.addSpline uses Catmull-Rom splines)
-function _add_curve!(endpoints, seg::Paths.BSpline, k::OpenCascade, z; kwargs...)
-    midpts =
-        k.add_point.(
-            ustrip.(STP_UNIT, getx.(seg.p[2:(end - 1)])),
-            ustrip.(STP_UNIT, gety.(seg.p[2:(end - 1)])),
-            ustrip(STP_UNIT, z)
-        )
-    pts = [endpoints[1], midpts..., endpoints[2]]
-    # Tangents for start and end as concatenated 3d vectors
-    tangents = [
-        ustrip(STP_UNIT, seg.t0.x),
-        ustrip(STP_UNIT, seg.t0.y),
-        0,
-        ustrip(STP_UNIT, seg.t1.x),
-        ustrip(STP_UNIT, seg.t1.y),
-        0
-    ]
-    return k.addSpline( # C2 B-spline that goes through pts
-        pts,
-        -1, # just use next tag
-        tangents
-    )
+# Cubic BSpline in OCC
+function _add_curve!(
+    endpoints,
+    seg::Paths.BSpline,
+    k::OpenCascade,
+    z;
+    points_cache=nothing,
+    kwargs...
+)
+    poles, knots = _bspline_poles(seg, z)
+    return _add_bspline!(k, endpoints, poles, knots, points_cache)
 end
+
+# The interior poles of `seg` at height `z` as STP coordinates, and its distinct knots (see
+# `Paths._clamped_bspline`)
+function _bspline_poles(seg::Paths.BSpline, z)
+    poles, knots = Paths._clamped_bspline(seg)
+    zf = _stp_float(z)
+    inner = [(_stp_float(getx(q)), _stp_float(gety(q)), zf) for q in poles[2:(end - 1)]]
+    return inner, knots
+end
+
+"""
+    _add_bspline!(k::OpenCascade, endpoints, poles, knots, points_cache)
+
+Add the clamped cubic B-spline curve from the point tag `endpoints[1]` to `endpoints[2]`
+with interior `poles` (STP coordinates) and distinct `knots`, as from `_bspline_poles`.
+
+This is the curve of a `Paths.BSpline` exactly. `occ.addSpline` would interpolate its points
+instead, with tangent magnitudes of its own.
+
+The interior poles are not vertices of the curve, but OCC takes them as point tags. With a
+`PointsCache`, they are the cache's scratch points, moved into place for each curve;
+otherwise they are added and removed again. Removing a point makes OCC scan every edge and
+point in the model, and moving one costs about a tenth of that.
+"""
+function _add_bspline!(k::OpenCascade, endpoints, poles, knots, points_cache)
+    tags = [_pole_point!(k, points_cache, i, xyz) for (i, xyz) in enumerate(poles)]
+    multiplicities = [4; ones(Int, length(knots) - 2); 4]
+    curve = k.add_bspline(
+        [first(endpoints); tags; last(endpoints)],
+        -1,
+        3,
+        Float64[],
+        knots,
+        multiplicities
+    )
+    isnothing(points_cache) && k.remove([(0, t) for t in tags])
+    return curve
+end
+
+_pole_point!(k, ::Nothing, i, xyz) = k.add_point(xyz...)
+
+# Scratch point `i`, moved to `xyz`. A curve built from it earlier doesn't move with it.
+function _pole_point!(k, cache::PointsCache, i, xyz)
+    if i > length(cache.scratch)
+        push!(cache.scratch, k.add_point(xyz...))
+        push!(cache.scratch_xyz, xyz)
+    elseif cache.scratch_xyz[i] != xyz
+        d = xyz .- cache.scratch_xyz[i]
+        k.translate([(0, cache.scratch[i])], d...)
+        # As OCC computes it, so that rounding errors don't accumulate
+        cache.scratch_xyz[i] = cache.scratch_xyz[i] .+ d
+    end
+    return cache.scratch[i]
+end
+
+function _remove_scratch_points!(k, cache::PointsCache)
+    isempty(cache.scratch) || k.remove([(0, t) for t in cache.scratch])
+    empty!(cache.scratch)
+    empty!(cache.scratch_xyz)
+    return nothing
+end
+_remove_scratch_points!(k, ::Nothing) = nothing
 
 # Offset curves
 _add_curve!(endpoints, seg::Paths.OffsetSegment, k, z; kwargs...) =
@@ -2080,7 +2296,8 @@ function _add_offset_curve!(
     offset,
     k,
     z;
-    atol=DeviceLayout.onenanometer(typeof(offset))
+    atol=DeviceLayout.onenanometer(typeof(offset)),
+    points_cache=nothing
 )
     bspline_approx = bspline_approximation(Paths.offset(seg, offset); atol)
     newstarts = DeviceLayout.p0.(bspline_approx.segments)[2:end]
@@ -2093,7 +2310,7 @@ function _add_offset_curve!(
     starts = [first(endpoints), newpts...]
     stops = [newpts..., last(endpoints)]
     endp_pairs = [[start, stop] for (start, stop) in zip(starts, stops)]
-    return _add_curve!.(endp_pairs, bspline_approx.segments, k, z)
+    return _add_curve!.(endp_pairs, bspline_approx.segments, k, z; points_cache)
 end
 
 """

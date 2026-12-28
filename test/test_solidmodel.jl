@@ -151,15 +151,19 @@
     sm = SolidModel("test"; overwrite=true)
     zmap = (m) -> (layer(m) == :l1 ? 25μm : 0μm)
     render!(sm, cs, zmap=zmap)
-    x0, y0, z0, x1, y1, z1 = SolidModels.bounds3d(sm["l1", 2])
-    # Compare 3D model bounds with discretized version from cs
+    # Compare the bounds of the 3D model's curves with the discretized version from cs.
+    # (`bounds3d` is looser: OCC's box for a spline encloses its control points.)
+    xy = mapreduce(vcat, SolidModels.gmsh.model.getEntities(1)) do (_, c)
+        lo, hi = SolidModels.gmsh.model.getParametrizationBounds(1, c)
+        v = SolidModels.gmsh.model.getValue(1, c, collect(range(lo[1], hi[1], length=1001)))
+        return [v[1:3:end] v[2:3:end]]
+    end
+    x0, y0 = minimum(xy, dims=1)
+    x1, y1 = maximum(xy, dims=1)
     x0d, y0d = bounds(cs).ll.x, bounds(cs).ll.y
     x1d, y1d = bounds(cs).ur.x, bounds(cs).ur.y
-    # Why only accurate to within 1um? Shouldn't it be ~1nm?
-    # bbox is approximate (and not tight even when exact geometry makes it easy)
-    # but it may be that the approximation isn't so good near sharper turns
     @test all(
-        isapprox.([x0, y0, x1, y1], ustrip.(STP_UNIT, [x0d, y0d, x1d, y1d]), atol=1.0)
+        isapprox.([x0, y0, x1, y1], ustrip.(STP_UNIT, [x0d, y0d, x1d, y1d]), atol=2e-3)
     )
     n_bnd = length(SolidModels.get_boundary(sm["l1", 2]))
     # Try BSpline approximation with fewer points
@@ -1685,6 +1689,56 @@
             @test isempty(SolidModels.mesh_control_points())
         end
 
+        @testset "B-spline curvature sizing" begin
+            # A finger whose tip, a quadratic part, has a radius of curvature of 1.25 μm at its
+            # apex (50, 5) μm: points at its centers of curvature, sized by their radii
+            # rounded down to powers of √2, the smallest at the apex's center (48.75, 5) μm.
+            b0, b1, b2 = Point(40.0μm, 0.0μm), Point(60.0μm, 5.0μm), Point(40.0μm, 10.0μm)
+            tip = Paths.BSpline([b0, b2], 2 * (b1 - b0), 2 * (b2 - b1))
+            finger = CurvilinearPolygon(
+                [Point(0.0μm, 0.0μm), b0, b2, Point(0.0μm, 10.0μm)],
+                [tip],
+                [2]
+            )
+            cs = CoordinateSystem("bspline_curvature", nm)
+            render!(cs, finger, SemanticMeta(:metal))
+            sm = SolidModel("bspline_curvature", overwrite=true)
+            render!(sm, cs)
+            cps = SolidModels.mesh_control_points()
+            sizes = sort(first.(collect(keys(cps))))
+            @test first(sizes) == 1.0
+            @test all(h -> log2(h) * 2 ≈ round(log2(h) * 2), sizes)
+            @test minimum(p -> hypot(p[1] - 48.75, p[2] - 5.0), cps[(1.0, -1.0)]) < 0.1
+            @test sum(length, values(cps)) < 20
+            render!(
+                SolidModel("bspline_curvature_off", overwrite=true),
+                cs;
+                curvature_sizing=false
+            )
+            @test isempty(SolidModels.mesh_control_points())
+            # A trace along a B-spline that bends: points for each of its edges, the offsets of
+            # its centerline, which share their centers but not their radii. A straight one
+            # gets none.
+            function trace(y)
+                pa = Path(Point(0.0μm, 0.0μm); α0=0°)
+                waypoints = [Point(100.0μm, y), Point(200.0μm, 0.0μm)]
+                bspline!(pa, waypoints, 0°, Paths.Trace(10μm); auto_speed=true)
+                cs = CoordinateSystem("trace", nm)
+                place!(cs, pa, SemanticMeta(:metal))
+                render!(SolidModel("trace_off", overwrite=true), cs; curvature_sizing=false)
+                plain = deepcopy(SolidModels.mesh_control_points())
+                render!(SolidModel("trace", overwrite=true), cs)
+                return Dict(
+                    k => v for (k, v) in SolidModels.mesh_control_points() if
+                    length(v) != length(get(plain, k, []))
+                )
+            end
+            @test isempty(trace(0.0μm))
+            bent = trace(30.0μm)
+            @test length(bent) >= 2
+            @test sum(length, values(bent)) < 40
+        end
+
         @testset "Mesh-size extrusion ladder" begin
             SolidModels.clear_mesh_control_points!()
             seen = Set{NTuple{5, Float64}}()
@@ -2131,7 +2185,8 @@ end
     straight!(pa, 9.0μm)
     occ, cell =
         @test_logs match_mode = :any (:warn, r"runs backward") union_area(pa, "point")
-    @test occ ≈ cell rtol = 1e-6
+    # The union recovers pieces of the curves it cuts, which `cell` discretizes
+    @test occ ≈ cell rtol = 1e-4
 
     # Periodic styles lower to one region per side too
     base = Path(Point(0.0μm, 0.0μm))
@@ -2806,11 +2861,97 @@ end
 
         st = slab_and_top("tf_slab_targeted")
         fragment_near!(st, "top")
-        # Fails if the slab's faces outside the region are not submitted with the slab.
+        # The slab is rebuilt, and gmsh rebinds its faces and edges outside the region under
+        # new tags. Fails if the groups do not follow them.
         @test Set(dimtags(st["slab_faces", 2])) == Set((2, t) for t in faceset(st, "slab"))
-        # Fails if the operands are not in the order the global pass uses.
         @test length(dimtags(st["slab_edges", 1])) == n_edges_global
         @test shared(st, "slab", "top") == 1
+    end
+
+    @testset "a large enclosing volume's far boundary is not submitted (#392)" begin
+        # A container around a slab carrying `n` pads, fragmented globally once. Its boundary
+        # holds the faces of every pad, but a part far from all of them should be fragmented
+        # with the container alone, at a cost that does not grow with `n`.
+        function container(nm, n)
+            sm = SolidModel(nm; overwrite=true)
+            gmsh.model.set_current(nm)
+            occ = gmsh.model.occ
+            vac = occ.addBox(-100, -100, -100, 1000, 1000, 300)
+            slab = occ.addBox(0, 0, 0, 800, 800, 50)
+            pads = [occ.addBox(60 * i, 0, 50, 20, 20, 5) for i = 0:(n - 1)]
+            occ.synchronize()
+            faces = gmsh.model.getBoundary([(3, vac)], false, false, false)
+            curves = gmsh.model.getBoundary(faces, false, false, false)
+            sm["vacuum"] = [(Int32(3), Int32(vac))]
+            sm["slab"] = [(Int32(3), Int32(slab))]
+            sm["pads"] = [(Int32(3), Int32(p)) for p in pads]
+            sm["outer"] = [(d, abs(t)) for (d, t) in faces]
+            sm["outer_edges"] = unique([(d, abs(t)) for (d, t) in curves])
+            _fragment_three_pass!(sm)
+            sm["vacuum"] = setdiff(
+                dimtags(sm["vacuum", 3]),
+                dimtags(sm["slab", 3]),
+                dimtags(sm["pads", 3])
+            )
+            part = occ.addBox(700, 700, 150, 10, 10, 10)   # floating, far from every pad
+            occ.synchronize()
+            sm["part"] = [(Int32(3), Int32(part))]
+            return sm
+        end
+        boxes(sm, g, d) = Set(
+            round.(gmsh.model.getBoundingBox(dt...); digits=6) for dt in dimtags(sm[g, d])
+        )
+        n_operands = map((2, 12)) do n
+            sm = container("tf_container_$n", n)
+            region = [SolidModels.bounds3d(dimtags(sm["part", 3]); delta=1e-3)]
+            ops = SolidModels._entities_in_region(sm, [2, 3], region)
+            outer, edges = boxes(sm, "outer", 2), boxes(sm, "outer_edges", 1)
+            @test (@test_logs min_level = Logging.Warn fragment_near!(sm, "part")) ==
+                  dimtags(sm["part", 3])
+            # The container's outer faces and edges are rebuilt under new tags; their groups
+            # follow them.
+            @test length(dimtags(sm["outer", 2])) == 6
+            @test boxes(sm, "outer", 2) == outer
+            @test length(dimtags(sm["outer_edges", 1])) == 12
+            @test boxes(sm, "outer_edges", 1) == edges
+            @test length(dimtags(sm["pads", 3])) == n
+            vac = setdiff(dimtags(sm["vacuum", 3]), dimtags(sm["part", 3]))
+            @test length(vac) == 1
+            @test length(intersect(faceset(sm, "part"), boundary_tags(vac))) == 6
+            @test isempty(orphan_faces(sm))
+            return length(ops)
+        end
+        # The part, its faces and the container: the pads' faces are not operands.
+        @test n_operands[1] == n_operands[2] == 8
+    end
+
+    @testset "a retagged bystander without a unique match is dropped with a warning" begin
+        sm = SolidModel("tf_bystander_lost"; overwrite=true)
+        gmsh.model.set_current("tf_bystander_lost")
+        # Two coincident sheets, so two entities have the same bounding box.
+        a = gmsh.model.occ.addRectangle(0, 0, 0, 1, 1)
+        gmsh.model.occ.addRectangle(0, 0, 0, 1, 1)
+        gmsh.model.occ.synchronize()
+        box = Tuple(gmsh.model.getBoundingBox(2, a))
+        gone = (Int32(2), Int32(999))   # a bystander whose tag no longer exists
+        none_before = Set{Tuple{Int32, Int32}}()
+        entmap = [[(Int32(3), Int32(1))]]
+        # Both sheets count as new and match the box, so neither can be chosen.
+        moved =
+            @test_logs (:warn, r"2 new entities share its bounding box") SolidModels._retagged_bystanders(
+                Dict(gone => box),
+                none_before,
+                entmap
+            )
+        @test isempty(moved[gone])
+        # No new entity has the box.
+        moved =
+            @test_logs (:warn, r"0 new entities share its bounding box") SolidModels._retagged_bystanders(
+                Dict(gone => box .+ 100.0),
+                none_before,
+                entmap
+            )
+        @test isempty(moved[gone])
     end
 
     @testset "several parts in one call, one box per volume" begin
@@ -2893,6 +3034,108 @@ end
         @test (@test_logs (:warn,) fragment_near!(sm, "chip")) == before
         @test (@test_logs fragment_near!(sm, "chip"; warn=false)) == before
         @test dimtags(sm["chip", 3]) == before
+    end
+
+    # Two boxes stacked at z = 0, already conformal, with a group on every dimension that a
+    # later imprint could disturb: both volumes, their shared face, and the edges of that face.
+    function conformal_stack(nm)
+        sm = SolidModel(nm; overwrite=true)
+        gmsh.model.set_current(nm)
+        lower = gmsh.model.occ.addBox(0, 0, -10, 10, 10, 10)
+        upper = gmsh.model.occ.addBox(0, 0, 0, 10, 10, 10)
+        gmsh.model.occ.synchronize()
+        sm["diel"] = [(Int32(3), Int32(lower))]
+        sm["vac"] = [(Int32(3), Int32(upper))]
+        _fragment_three_pass!(sm)
+        iface = only(intersect(faceset(sm, "diel"), faceset(sm, "vac")))
+        sm["interface"] = [(Int32(2), Int32(iface))]
+        edges = gmsh.model.getBoundary([(2, iface)], false, false, false)
+        sm["interface_edges"] = unique([(d, abs(t)) for (d, t) in edges])
+        return sm
+    end
+    area(sm, grp) = sum(gmsh.model.occ.getMass(d, t) for (d, t) in dimtags(sm[grp, 2]))
+    volume(sm, grp) = sum(gmsh.model.occ.getMass(d, t) for (d, t) in dimtags(sm[grp, 3]))
+
+    @testset "dim=2: a port face is imprinted and every group is kept" begin
+        sm = conformal_stack("tf_port")
+        gmsh.model.set_current("tf_port")
+        port = gmsh.model.occ.addRectangle(2, 2, 0, 4, 4)   # on the shared face
+        gmsh.model.occ.synchronize()
+        sm["port"] = [(Int32(2), Int32(port))]
+        n_volumes = nentities(sm, 3)
+        n_edges = length(dimtags(sm["interface_edges", 1]))
+
+        res = @test_logs fragment_near!(sm, "port"; dim=2)  # no "nothing to fragment" warning
+        @test Set(res) == Set(dimtags(sm["port", 2]))
+        # No duplicate volumes beside the fragments (cf. `fragment_geom!` with defaults).
+        @test nentities(sm, 3) == n_volumes
+        @test length(vtags(sm, "diel")) == 1 && length(vtags(sm, "vac")) == 1
+        @test volume(sm, "diel") ≈ 1000 && volume(sm, "vac") ≈ 1000
+        # The port is now a face of both volumes, and the shared face holds the port and the
+        # rest of the old face.
+        port_faces = Set(t for (_, t) in dimtags(sm["port", 2]))
+        @test port_faces ⊆ intersect(faceset(sm, "diel"), faceset(sm, "vac"))
+        @test area(sm, "port") ≈ 16
+        @test length(dimtags(sm["interface", 2])) == 2
+        @test area(sm, "interface") ≈ 100
+        # The interface's outer edges lie outside the port and survive as they were.
+        @test length(dimtags(sm["interface_edges", 1])) == n_edges
+        @test isempty(orphan_faces(sm))
+    end
+
+    @testset "dim=2: a port at a corner of the shared face" begin
+        # The global pass merges the coincident corner points of the two boxes, and gmsh
+        # keeps listing the merged points' tags. The port's region holds one of them.
+        sm = conformal_stack("tf_port_corner")
+        gmsh.model.set_current("tf_port_corner")
+        @test !isempty(setdiff(gmsh.model.getEntities(0), gmsh.model.occ.getEntities(0)))
+        port = gmsh.model.occ.addRectangle(0, 0, 0, 4, 4)
+        gmsh.model.occ.synchronize()
+        sm["port"] = [(Int32(2), Int32(port))]
+        fragment_near!(sm, "port"; dim=2)
+        port_faces = Set(t for (_, t) in dimtags(sm["port", 2]))
+        @test port_faces ⊆ intersect(faceset(sm, "diel"), faceset(sm, "vac"))
+        @test area(sm, "port") ≈ 16
+        @test area(sm, "interface") ≈ 100
+        @test nentities(sm, 3) == 2
+        @test isempty(orphan_faces(sm))
+    end
+
+    @testset "dim=1: a curve is imprinted into a face" begin
+        sm = conformal_stack("tf_curve")
+        gmsh.model.set_current("tf_curve")
+        a = gmsh.model.occ.addPoint(0, 5, 10)
+        b = gmsh.model.occ.addPoint(10, 5, 10)
+        line = gmsh.model.occ.addLine(a, b)     # across the top face of `vac`
+        gmsh.model.occ.synchronize()
+        sm["cut"] = [(Int32(1), Int32(line))]
+        top_faces() =
+            filter(faceset(sm, "vac")) do t
+                bb = gmsh.model.getBoundingBox(2, t)
+                return bb[3] ≈ 10 && bb[6] ≈ 10
+            end
+        @test length(top_faces()) == 1
+        fragment_near!(sm, "cut"; dim=1)
+        @test length(top_faces()) == 2          # the top face is split along the curve
+        curves(ts) = Set(
+            abs(t) for
+            (_, t) in gmsh.model.getBoundary([(2, f) for f in ts], false, false, false)
+        )
+        @test Set(t for (_, t) in dimtags(sm["cut", 1])) ⊆ curves(top_faces())
+        @test volume(sm, "vac") ≈ 1000
+        @test isempty(orphan_faces(sm))
+    end
+
+    @testset "dim: validation" begin
+        sm = conformal_stack("tf_dim_valid")
+        gmsh.model.set_current("tf_dim_valid")
+        port = gmsh.model.occ.addRectangle(2, 2, 0, 4, 4)
+        gmsh.model.occ.synchronize()
+        sm["port"] = [(Int32(2), Int32(port))]
+        @test_throws ArgumentError fragment_near!(sm, "port")           # no dim-3 "port"
+        @test_throws ArgumentError fragment_near!(sm, "vac"; dim=2)     # no dim-2 "vac"
+        @test_throws ArgumentError fragment_near!(sm, "port"; dim=0)
+        @test_throws ArgumentError fragment_near!(sm, "port"; dim=4)
     end
 
     @testset "objects touching only each other are fragmented" begin
@@ -3191,4 +3434,161 @@ end
         read(joinpath(logdir, "verbose_sch.log"), String),
         "debug_check | [Debug] verbose_sch debug message"
     )
+end
+
+@testitem "SolidModel BSpline edges reproduce their BSplines" setup =
+    [CommonTestSetup, QuietGmshSetup] begin
+    using DeviceLayout.Curvilinear: CurvilinearPolygon
+    const gmsh = SolidModels.gmsh
+    stp(p) = ustrip.(μm, [getx(p), gety(p)])
+    # Points along every spline edge in the model
+    function spline_samples(n)
+        curves = [
+            t for
+            (_, t) in gmsh.model.getEntities(1) if gmsh.model.getType(1, t) == "BSpline"
+        ]
+        return map(curves) do c
+            lo, hi = gmsh.model.getParametrizationBounds(1, c)
+            v = gmsh.model.getValue(1, c, collect(range(lo[1], hi[1], length=n)))
+            return [v[(3i - 2):(3i - 1)] for i = 1:n]
+        end
+    end
+    # Largest distance from the spline edges to the polyline through `exact`
+    function max_deviation(exact)
+        segdist(x, a, b) =
+            norm(x - (a + clamp(dot(x - a, b - a) / dot(b - a, b - a), 0, 1) * (b - a)))
+        function dist(x)
+            i = argmin(j -> norm(exact[j] - x), eachindex(exact))
+            nbrs = [j for j in (i - 1, i + 1) if checkbounds(Bool, exact, j)]
+            return minimum(j -> segdist(x, exact[i], exact[j]), nbrs)
+        end
+        return maximum(dist, Iterators.flatten(spline_samples(201)))
+    end
+    renders = (render!, SolidModels.render_conformal!)
+
+    @testset "Two-point BSpline" begin
+        # An S-shaped segment whose shape depends on its tangent magnitudes. OCC keeps only
+        # the directions of the end tangents `addSpline` is given, which would put this edge
+        # 5.6 μm off the BSpline.
+        b = Paths.BSpline(
+            [Point(0.0μm, 0.0μm), Point(100.0μm, 230.0μm)],
+            Point(0.0μm, 450.0μm),
+            Point(0.0μm, 450.0μm)
+        )
+        cp = CurvilinearPolygon(
+            [Point(-50.0μm, 0.0μm), b.p[1], b.p[2], Point(-50.0μm, 230.0μm)],
+            [b],
+            [2]
+        )
+        exact = [stp(b.r(t)) for t in range(0, 1, length=40001)]
+        for render in renders
+            cs = CoordinateSystem("bspline_edge", nm)
+            place!(cs, cp, :a)
+            sm = SolidModel("bspline_edge"; overwrite=true)
+            render(sm, cs)
+            @test length(spline_samples(2)) == 1
+            @test max_deviation(exact) < 1e-6 # 1 pm
+            # No control point is left in the model
+            @test length(gmsh.model.getEntities(0)) == 4
+        end
+    end
+
+    # The 4-point S-curve that the offset test below offsets
+    s_curve = Paths.BSpline(
+        Point.([(0, 0), (40, 20), (80, -20), (120, 20)]) .* μm,
+        Point(100.0, 0.0)μm,
+        Point(100.0, 0.0)μm
+    )
+
+    @testset "BSpline with interior points" begin
+        # `addSpline` would interpolate the points with tangent magnitudes of its own,
+        # 10.6 μm off the BSpline, and leave them in the model as points.
+        b = s_curve
+        cp = CurvilinearPolygon(
+            [b.p[1], b.p[end], Point(120.0μm, -30.0μm), Point(0.0μm, -30.0μm)],
+            [b],
+            [1]
+        )
+        exact = [stp(b.r(t)) for t in range(0, 1, length=40001)]
+        for render in renders
+            cs = CoordinateSystem("bspline_points", nm)
+            place!(cs, cp, :a)
+            sm = SolidModel("bspline_points"; overwrite=true)
+            render(sm, cs)
+            @test length(spline_samples(2)) == 1
+            @test max_deviation(exact) < 1e-6 # 1 pm
+            @test length(gmsh.model.getEntities(0)) == 4
+        end
+    end
+
+    @testset "Part of a BSpline" begin
+        # After `split`, a BSpline is part of the curve through its points
+        L = Paths.pathlength(s_curve)
+        for b in (
+            Paths.split(s_curve, L / 3)...,
+            Paths.reverse(last(Paths.split(s_curve, L / 3)))
+        )
+            cp = CurvilinearPolygon(
+                [Paths.p0(b), Paths.p1(b), Point(60.0μm, -60.0μm)],
+                [b],
+                [1]
+            )
+            exact = [stp(b.r(t)) for t in range(0, 1, length=40001)]
+            for render in renders
+                cs = CoordinateSystem("bspline_part", nm)
+                place!(cs, cp, :a)
+                sm = SolidModel("bspline_part"; overwrite=true)
+                render(sm, cs)
+                @test length(spline_samples(2)) == 1
+                @test max_deviation(exact) < 1e-6 # 1 pm
+            end
+        end
+    end
+
+    @testset "Part of a BSpline split at one of its points" begin
+        # The part has a knot of its parent at 1, up to rounding (0.9999999999999999). The knot
+        # inserted at 1 beside it would leave a span OCC rejects as too short.
+        b = Paths.BSpline(
+            [Point(20.0i, 20.0 * isodd(i))μm for i = 0:7],
+            Point(20.0, 0.0)μm,
+            Point(20.0, 0.0)μm
+        )
+        part = Paths.reverse(last(Paths.split(b, Paths.t_to_arclength(b, 4 / 7))))
+        cp = CurvilinearPolygon(
+            [Paths.p0(part), Paths.p1(part), Point(110.0μm, -100.0μm)],
+            [part],
+            [1]
+        )
+        exact = [stp(part.r(t)) for t in range(0, 1, length=40001)]
+        for render in renders
+            cs = CoordinateSystem("bspline_part_at_point", nm)
+            place!(cs, cp, :a)
+            sm = SolidModel("bspline_part_at_point"; overwrite=true)
+            render(sm, cs)
+            @test length(spline_samples(2)) == 1
+            @test max_deviation(exact) < 1e-6 # 1 pm
+        end
+    end
+
+    @testset "Offset BSpline within atol" begin
+        # The edges of the BSpline approximation of an offset curve are within `atol` of the
+        # offset curve itself, not only DeviceLayout's approximation of it
+        seg = Paths.offset(s_curve, 2μm)
+        P0, P1 = Paths.p0(seg), Paths.p1(seg)
+        cp = CurvilinearPolygon(
+            [P0, P1, Point(getx(P1), -30μm), Point(getx(P0), -30μm)],
+            [seg],
+            [1]
+        )
+        L = Paths.pathlength(seg)
+        exact = [stp(seg(s)) for s in range(zero(L), L, length=40001)]
+        for render in renders
+            cs = CoordinateSystem("offset_bspline_edge", nm)
+            place!(cs, cp, :a)
+            sm = SolidModel("offset_bspline_edge"; overwrite=true)
+            render(sm, cs)
+            @test !isempty(spline_samples(2))
+            @test max_deviation(exact) < 1e-3 # 1 nm
+        end
+    end
 end
