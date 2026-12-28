@@ -960,12 +960,13 @@ function _sample_segment_curvature_meshsize!(
     )
 end
 
-# A B-spline's curvature varies along it, and its offsets share its centers of curvature:
-# points at the centers where the radius is less than the spline's length, sized by the
-# radius rounded down to a power of √2 so that the size fields stay few. They come from the
-# spline's grid with chords within a 32nd of the radius, half a radius apart along the curve
-# (the lesser of two) or where the size falls; offsets turn as their spline does. Radii
-# below a nanometre are cusps, which get none, as corners do.
+# A B-spline's radius of curvature varies along it. Walking its discretization grid, add a
+# point at the center of curvature, sized by the radius rounded down to a power of √2 (so
+# the number of size fields stays small):
+#   - only where the radius is under the spline's length;
+#   - at least half a radius from the previous point along the curve, or where the size drops;
+#   - not where the radius is under 1 nm (a cusp, which gets none, like a corner).
+# An offset shares its spline's centers of curvature, with radius |ρ - offset|.
 function _sample_segment_curvature_meshsize!(
     seg::Union{Paths.BSpline{T}, Paths.OffsetSegment{T, <:Paths.BSpline{T}}},
     z::Float64,
@@ -987,7 +988,7 @@ function _sample_segment_curvature_meshsize!(
             zero(ρ)
         end
         radius = abs(_stp_float(ρ - d))
-        1e-3 <= radius < len || continue
+        _stp_float(onenanometer(T)) <= radius < len || continue
         n = Point(-g.y, g.x) / norm(g)
         q = spline.r(t) + d * n
         x = (_stp_float(q.x), _stp_float(q.y))
