@@ -22,29 +22,12 @@ import DeviceLayout:
     Transformations,
     UPREFERRED
 import DeviceLayout:
-    aref,
-    sref,
-    gdslayer,
-    layer,
-    μm,
-    nm,
-    elements,
-    element_metadata,
-    refs,
-    render!,
-    structure
+    aref, sref, gdslayer, layer, μm, nm, elements, element_metadata, refs, render!
 import DeviceLayout: flatten, flatten!, order!, traverse!, uniquename # to re-export
 
 export Cell, CellArray, CellReference
-export cell,
-    dbscale,
-    gdslayers,
-    geometry_fingerprint,
-    flatten,
-    flatten!,
-    order!,
-    traverse!,
-    uniquename
+export dbscale,
+    gdslayers, geometry_fingerprint, flatten, flatten!, order!, traverse!, uniquename
 
 # Avoid circular definitions
 abstract type AbstractCell{S} <: AbstractCoordinateSystem{S} end
@@ -69,21 +52,6 @@ const CellReference = StructureReference{S, T} where {S, T <: AbstractCell}
 Alias for [`ArrayReference`](@ref)s to `Cell`s.
 """
 const CellArray = ArrayReference{S, T} where {S, T <: AbstractCell}
-"""
-    cell(r::CellRef)
-
-!!! warning "Deprecated"
-
-    `cell` is deprecated. Use [`structure`](@ref) instead.
-"""
-function cell(r::CellRef)
-    Base.depwarn(
-        "`cell` is deprecated and will be removed in DeviceLayout.jl 2.0. " *
-        "Use `structure(ref)` instead.",
-        :cell
-    )
-    return structure(r)
-end
 
 """
     mutable struct Cell{S<:Coordinate} <: AbstractCell{S}
