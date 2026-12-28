@@ -30,7 +30,7 @@ layer_record(tech::ProcessTechnology) = tech.layer_record
 parameters(tech::ProcessTechnology) = tech.parameters
 Base.merge(t1::ProcessTechnology, t2::ProcessTechnology) = ProcessTechnology(
     merge(t1.layer_record, t2.layer_record),
-    merge_recursive(t1.parameters, t2.parameters)
+    _merge_recursive(t1.parameters, t2.parameters)
 )
 
 """

@@ -1,0 +1,885 @@
+@testsnippet DesignVelocitySetup begin
+    const SM = DeviceLayout.SolidModels
+    # A fixed rectangular cutout containing a pad whose position and width are parameters.
+    function pad_in_cutout(p)
+        cs = CoordinateSystem("pad_in_cutout", nm)
+        render!(cs, centered(Rectangle(600μm, 400μm)), SemanticMeta(:cutout))
+        render!(
+            cs,
+            Rectangle(Point(p.x0, -75μm), Point(p.x0 + p.w, 75μm)),
+            SemanticMeta(:pad)
+        )
+        return cs
+    end
+    const PAD_P0 = (x0=20.0μm, w=240.0μm)
+    # Run `f`, and then restore the Gmsh options `names`, which it may change, even if it
+    # fails.
+    function with_gmsh_options(f, names...)
+        saved = [name => SM.get_gmsh_number(name) for name in names]
+        try
+            return f()
+        finally
+            for (name, value) in saved
+                SM.set_gmsh_option(name, value)
+            end
+        end
+    end
+end
+
+@testitem "Design velocities of polygons" setup = [CommonTestSetup, DesignVelocitySetup] begin
+    dv = SM.design_velocities(pad_in_cutout, PAD_P0; zlimits=(-150μm, 150μm))
+    @test keys(dv) == (:x0, :w)
+    @test SM.parameter_unit(dv.x0) == SM.STP_UNIT
+    # Inside the pad, a translation is rigid and a width change is linear in x: P1 harmonic
+    # interpolation reproduces both exactly.
+    for (x, y) in ((100.0, 0.0), (21.0, 70.0), (259.0, -74.0), (140.0, 10.0))
+        @test dv.x0(x, y, 0.0) ≈ [1, 0, 0] atol = 1e-9
+        @test dv.w(x, y, 0.0) ≈ [(x - 20) / 240, 0, 0] atol = 1e-9
+    end
+    # Zero on and outside the fixed cutout, and beyond the profile.
+    @test iszero(dv.x0(300.0, 0.0, 0.0))
+    @test iszero(dv.x0(0.0, 200.0, 0.0))
+    @test iszero(dv.x0(350.0, 0.0, 0.0))
+    @test iszero(dv.x0(100.0, 0.0, -150.0))
+    @test iszero(dv.x0(100.0, 0.0, 200.0))
+    # The profile is linear between the plane and zlimits, and V stays in-plane.
+    @test dv.x0(100.0, 0.0, 75.0) ≈ [0.5, 0, 0] atol = 1e-9
+    @test dv.x0(100.0, 0.0, -30.0) ≈ [0.8, 0, 0] atol = 1e-9
+    # Unitful points, and a matrix of points.
+    @test dv.w(140μm, 10μm, 0μm) ≈ dv.w(140.0, 10.0, 0.0)
+    X = [100.0 140.0 350.0; 0.0 10.0 0.0; 0.0 75.0 0.0]
+    @test dv.w(X) ≈ hcat(dv.w(100.0, 0.0, 0.0), dv.w(140.0, 10.0, 75.0), zeros(3))
+
+    # Combined displacement Σ δp V, with parameter changes in any length unit.
+    d = SM.design_displacement(dv, (x0=1μm, w=2000nm))
+    @test d(140.0, 10.0, 0.0) ≈ dv.x0(140.0, 10.0, 0.0) + 2 * dv.w(140.0, 10.0, 0.0)
+    @test_throws ArgumentError SM.design_displacement(dv, (x0=1.0,))
+    @test_throws ArgumentError SM.design_displacement(dv, (y=1μm,))
+
+    # Unitless coordinates (μm) give the same field.
+    function unitless(p)
+        cs = CoordinateSystem{Float64}("unitless")
+        render!(cs, centered(Rectangle(600.0, 400.0)), SemanticMeta(:cutout))
+        render!(
+            cs,
+            Rectangle(Point(p.x0, -75.0), Point(p.x0 + p.w, 75.0)),
+            SemanticMeta(:pad)
+        )
+        return cs
+    end
+    du = SM.design_velocities(unitless, (x0=20.0, w=240.0); zlimits=(-150, 150))
+    @test SM.parameter_unit(du.w) == Unitful.NoUnits
+    @test du.w(140.0, 10.0, 0.0) ≈ [0.5, 0, 0] atol = 1e-9
+
+    # The layout is built with parameters of one type, here from integer lengths, so that it
+    # is compiled once.
+    types = Set{DataType}()
+    counted(p) = (push!(types, typeof(p)); pad_in_cutout(p))
+    dt = SM.design_velocities(counted, (x0=20μm, w=240μm); zlimits=(-150μm, 150μm))
+    @test length(types) == 1
+    @test dt.w(140.0, 10.0, 0.0) ≈ dv.w(140.0, 10.0, 0.0) atol = 1e-9
+
+    # Entities that `map_meta` skips do not constrain the field: without the cutout, the
+    # field around the pad decays to the window boundary instead.
+    dskip = SM.design_velocities(
+        pad_in_cutout,
+        PAD_P0;
+        parameters=(:x0,),
+        map_meta=m -> layer(m) == :cutout ? nothing : layername(m),
+        zlimits=(-150μm, 150μm)
+    )
+    @test 0 < dskip.x0(300.0, 0.0, 0.0)[1] < 1 # where the skipped cutout's edge is
+    @test iszero(dskip.x0(400.0, 0.0, 0.0)) # outside the default window
+end
+
+@testitem "Design velocities of concentric loops" setup =
+    [CommonTestSetup, DesignVelocitySetup] begin
+    # The loops of a ring have the same centroid and number of vertices: the vertices tell
+    # them apart, whatever their order at p0 ± step.
+    square(s) = centered(Rectangle(s, s))
+    function ring(p)
+        cs = CoordinateSystem("ring", μm)
+        render!(
+            cs,
+            Rounded(10μm)(difference2d(square(200μm + p.r), square(100μm))),
+            SemanticMeta(:ring)
+        )
+        return cs
+    end
+    dv = SM.design_velocities(ring, (r=10.0μm,); zlimits=(-10μm, 10μm))
+    @test dv.r(105.0, 0.0, 0.0) ≈ [0.5, 0, 0] atol = 1e-9
+    @test dv.r(50.0, 0.0, 0.0) ≈ zeros(3) atol = 1e-12
+    loop(s) = [s -s -s s; s s -s -s]
+    @test SM._align_loops([loop(100.0), loop(50.0)], [loop(50.0), loop(100.001)]) ==
+          [loop(100.001), loop(50.0)]
+    # A loop with no unambiguous match.
+    @test isnothing(SM._align_loops([loop(100.0)], [loop(50.0)]))
+end
+
+@testitem "Design gradients" setup = [CommonTestSetup, DesignVelocitySetup] begin
+    import Random
+    # The derivatives from a gradient at the nodes of a mesh are those from the velocities
+    # at the nodes, for one plane and for the two planes of an extruded pad.
+    rng = Random.Xoshiro(1)
+    X = [800 .* rand(rng, 2, 2000) .- 400; 400 .* rand(rng, 1, 2000) .- 200]
+    G = randn(rng, 3, 2000, 2)
+    for thickness in (m -> 0μm, m -> layer(m) == :pad ? 50μm : 0μm)
+        dv = SM.design_velocities(pad_in_cutout, PAD_P0; thickness, zlimits=(-150μm, 150μm))
+        d = SM.design_gradient(dv, X, G)
+        # The adjoint of the harmonic interpolation solves for none of the fields.
+        @test all(isnothing(pf.values[]) for v in dv for pf in v.planes)
+        @test keys(d) == keys(dv)
+        # The adjoint and the fields differ by the solves' tolerance, relative to the terms
+        # of the sum.
+        for k in keys(dv), q = 1:2
+            terms = G[:, :, q] .* dv[k](X)
+            @test d[k][q] ≈ sum(terms) atol = 1e-12 * sum(abs, terms)
+        end
+    end
+    # One velocity and one quantity, at positions with units.
+    dv = SM.design_velocities(pad_in_cutout, PAD_P0; zlimits=(-150μm, 150μm))
+    terms = G[:, :, 1] .* dv.w(X)
+    @test SM.design_gradient(dv.w, X .* μm, G[:, :, 1]) ≈ sum(terms) atol =
+        1e-12 * sum(abs, terms)
+    # Positions and a gradient in the mesh's length unit.
+    dmm = SM.design_gradient(dv.w, X ./ 1000, 1000 .* G[:, :, 1]; unit=mm)
+    @test dmm ≈ sum(terms) atol = 1e-12 * sum(abs, terms)
+    @test_throws ArgumentError SM.design_gradient(dv, X[1:2, :], G)
+    @test_throws ArgumentError SM.design_gradient(dv, X, G[:, 1:10, :])
+    # A displacement is one solve on each plane, of the sum of the fields' given values.
+    dd = SM.design_velocities(pad_in_cutout, PAD_P0; zlimits=(-150μm, 150μm))
+    D = SM.design_displacement(dd, (x0=1μm, w=2μm))(X)
+    @test all(isnothing(pf.values[]) for v in dd for pf in v.planes)
+    @test D ≈ dd.x0(X) .+ 2 .* dd.w(X) rtol = 1e-12
+end
+
+@testitem "Design velocities of overlapping and touching geometry" setup =
+    [CommonTestSetup, DesignVelocitySetup] begin
+    # A rectangle moving diagonally across a fixed one: where their edges cross, the
+    # crossing slides along the fixed edge.
+    function crossing(p)
+        cs = CoordinateSystem("crossing", nm)
+        render!(cs, centered(Rectangle(600μm, 400μm)), SemanticMeta(:box))
+        render!(cs, Rectangle(Point(-100μm, -50μm), Point(0μm, 50μm)), SemanticMeta(:a))
+        render!(
+            cs,
+            Rectangle(Point(-50μm + p.s, -20μm + p.s), Point(50μm + p.s, 20μm + p.s)),
+            SemanticMeta(:b)
+        )
+        return cs
+    end
+    dv = SM.design_velocities(crossing, (s=0.0μm,); zlimits=(-10μm, 10μm))
+    @test dv.s(0.0, 20.0, 0.0) ≈ [0, 1, 0] atol = 1e-9
+    @test dv.s(0.0, -20.0, 0.0) ≈ [0, 1, 0] atol = 1e-9
+    # The fixed edge between the crossings slides tangentially, and stays fixed beyond.
+    @test dv.s(0.0, 0.0, 0.0) ≈ [0, 1, 0] atol = 1e-9
+    @test dv.s(0.0, 40.0, 0.0) ≈ [0, 1 / 3, 0] atol = 1e-9
+    @test dv.s(-50.0, 50.0, 0.0) ≈ [0, 0, 0] atol = 1e-9
+    @test dv.s(50.0, 0.0, 0.0) ≈ [1, 1, 0] atol = 1e-9
+
+    # A pad that touches the cutout's edge and slides along it.
+    function sliding(p)
+        cs = CoordinateSystem("sliding", nm)
+        render!(cs, centered(Rectangle(600μm, 400μm)), SemanticMeta(:cutout))
+        render!(
+            cs,
+            Rectangle(Point(p.x0, 100μm), Point(p.x0 + 50μm, 200μm)),
+            SemanticMeta(:pad)
+        )
+        return cs
+    end
+    dv = SM.design_velocities(sliding, (x0=0.0μm,); zlimits=(-10μm, 10μm))
+    @test dv.x0(0.0, 200.0, 0.0) ≈ [1, 0, 0] atol = 1e-9
+    @test dv.x0(25.0, 200.0, 0.0) ≈ [1, 0, 0] atol = 1e-9
+    @test iszero(dv.x0(100.0, 200.0, 0.0))
+    @test iszero(dv.x0(-100.0, 200.0, 0.0))
+
+    # Coincident entities on several layers, and a clipped polygon with a hole, which is
+    # rendered as its contours rather than the keyholed polygon of `to_polygons`.
+    function clipped(p)
+        cs = CoordinateSystem("clipped", nm)
+        area = centered(Rectangle(600μm, 400μm))
+        render!(cs, area, SemanticMeta(:area_a))
+        render!(cs, area, SemanticMeta(:area_b))
+        ring = difference2d(
+            centered(Rectangle(200μm + p.r, 200μm + p.r)),
+            centered(Rectangle(100μm, 100μm))
+        )
+        render!(cs, ring, SemanticMeta(:ring))
+        return cs
+    end
+    dv = SM.design_velocities(clipped, (r=0.0μm,); zlimits=(-10μm, 10μm))
+    @test dv.r(100.0, 0.0, 0.0) ≈ [0.5, 0, 0] atol = 1e-9
+    @test dv.r(100.0, 100.0, 0.0) ≈ [0.5, 0.5, 0] atol = 1e-9
+    @test iszero(dv.r(50.0, 0.0, 0.0)) # the fixed hole
+    @test iszero(dv.r(0.0, 0.0, 0.0))
+end
+
+@testitem "Design velocities of curves from other packages" setup =
+    [CommonTestSetup, DesignVelocitySetup] begin
+    # A region whose lower side is a quadratic B-spline, as an entity type of this test. Its
+    # `to_polygons` samples each part of the spline by its shape, one step for a straight
+    # part, or in `pieces` equal steps of the part's parameter.
+    struct SplineSide{T} <: DeviceLayout.GeometryEntity{T}
+        ctrl::Vector{Point{T}}
+        top::T
+    end
+    SplineSide(ctrl, top) = SplineSide{typeof(1.0μm)}(ctrl, top)
+    function DeviceLayout.to_polygons(
+        r::SplineSide{T};
+        atol=1.0nm,
+        pieces=nothing,
+        kwargs...
+    ) where {T}
+        pts = Point{T}[]
+        for i = 1:(length(r.ctrl) - 2)
+            b0, b1 = (r.ctrl[i] + r.ctrl[i + 1]) / 2, r.ctrl[i + 1]
+            b2 = (r.ctrl[i + 1] + r.ctrl[i + 2]) / 2
+            bend = b0 - 2 * b1 + b2
+            n = something(
+                pieces,
+                max(1, ceil(Int, sqrt(hypot(bend.x, bend.y) / (4 * atol))))
+            )
+            append!(
+                pts,
+                [(1 - t)^2 * b0 + 2t * (1 - t) * b1 + t^2 * b2 for t in (0:(n - 1)) ./ n]
+            )
+        end
+        push!(pts, (r.ctrl[end - 1] + r.ctrl[end]) / 2)
+        push!(pts, Point(pts[end].x, r.top), Point(pts[1].x, r.top))
+        return Polygon(pts)
+    end
+    DeviceLayout.transform(r::SplineSide, f::DeviceLayout.Transformation) =
+        SplineSide(f.(r.ctrl), r.top)
+    Base.convert(::Type{DeviceLayout.GeometryEntity{T}}, r::SplineSide) where {T} =
+        SplineSide{T}(convert.(Point{T}, r.ctrl), convert(T, r.top))
+    # The height h of the middle control point raises the side by its basis function: 0.5 at
+    # x = 60 and 100 μm, the ends of the middle part, and 0.75 in its middle.
+    function region(p)
+        cs = CoordinateSystem("region", nm)
+        ctrl = [Point(40.0μm * j, j == 2 ? p.h : 0.0μm) for j = 0:4]
+        place!(cs, SplineSide(ctrl, 30.0μm), SemanticMeta(:region))
+        return cs
+    end
+    zlimits = (-10μm, 10μm)
+    # Its curves are taken to be sampled by shape, so h may not change their shape...
+    @test_throws r"has_adaptive_curves" SM.design_velocities(region, (h=0.0μm,); zlimits)
+    # ...nor when it says so, while with a fixed number of steps the field follows the spline.
+    SM.has_adaptive_curves(::SplineSide; pieces=nothing, kwargs...) = isnothing(pieces)
+    @test_throws r"has_adaptive_curves" SM.design_velocities(region, (h=0.0μm,); zlimits)
+    dv = SM.design_velocities(region, (h=0.0μm,); zlimits, pieces=16)
+    @test dv.h(60.0, 0.0, 0.0) ≈ [0, 0.5, 0] atol = 1e-9
+    @test dv.h(80.0, 0.0, 0.0) ≈ [0, 0.75, 0] atol = 1e-3
+    # Entities in a vector take the keywords too.
+    ellipse = Ellipse(Point(0.0μm, 0.0μm), (10.0μm, 5.0μm), 0.0°)
+    @test SM.has_adaptive_curves([ellipse])
+    @test !SM.has_adaptive_curves([ellipse]; Δθ=1°)
+    # Entities without curves are not.
+    @test !SM.has_adaptive_curves(Rectangle(10μm, 10μm))
+    @test !SM.has_adaptive_curves(difference2d(Rectangle(10μm, 10μm), Rectangle(5μm, 5μm)))
+    @test !SM.has_adaptive_curves(
+        DeviceLayout.Polygons.LineSegment(Point(0μm, 0μm), Point(1μm, 0μm))
+    )
+end
+
+@testitem "Design velocities of extrusions that touch other geometry" setup =
+    [CommonTestSetup, DesignVelocitySetup] begin
+    # A flip chip, as with ExamplePDK's bumps: a bump extruded from the bottom chip at z = 0
+    # to the top chip at z = 10 μm, and a pad on each chip. `t` widens the top pad, `x` moves
+    # the bump, and `s` moves the bump and the top pad's right edge together. The bump moves
+    # with its vertices on both planes, so it moves rigidly, and the geometry of each plane
+    # constrains only its own field.
+    function flipchip(p)
+        cs = CoordinateSystem("flipchip", nm)
+        render!(cs, centered(Rectangle(600μm, 400μm)), SemanticMeta(:cutout))
+        render!(cs, centered(Rectangle(600μm, 400μm)), SemanticMeta(:topcutout))
+        render!(cs, centered(Rectangle(100μm, 100μm)), SemanticMeta(:pad))
+        render!(
+            cs,
+            Rectangle(Point(-20μm + p.x + p.s, -20μm), Point(20μm + p.x + p.s, 20μm)),
+            SemanticMeta(:bump)
+        )
+        render!(
+            cs,
+            Rectangle(Point(-30μm - p.t / 2, -30μm), Point(30μm + p.t / 2 + p.s, 30μm)),
+            SemanticMeta(:toppad)
+        )
+        return cs
+    end
+    chips = (
+        zmap=m -> layer(m) in (:toppad, :topcutout) ? 10μm : 0μm,
+        thickness=m -> layer(m) == :bump ? 10μm : 0μm,
+        zlimits=(-100μm, 110μm)
+    )
+    dv = SM.design_velocities(flipchip, (x=0.0μm, t=0.0μm, s=0.0μm); chips...)
+    for z in (0.0, 5.0, 10.0)
+        # The fixed bump that lands on the moving top pad's plane stays fixed.
+        @test dv.t(20.0, 0.0, z) ≈ zeros(3) atol = 1e-9
+        # The moving bump moves rigidly, and the fixed pads that it touches stay fixed.
+        @test dv.x(20.0, 0.0, z) ≈ [1, 0, 0] atol = 1e-9
+        # The bump and the top pad's edge that move together.
+        @test dv.s(20.0, 0.0, z) ≈ [1, 0, 0] atol = 1e-9
+    end
+    @test dv.t(30.0, 0.0, 10.0) ≈ [0.5, 0, 0] atol = 1e-9
+    @test dv.x(30.0, 0.0, 10.0) ≈ zeros(3) atol = 1e-9
+    @test dv.x(50.0, 0.0, 0.0) ≈ zeros(3) atol = 1e-9
+    @test dv.s(30.0, 0.0, 10.0) ≈ [1, 0, 0] atol = 1e-9
+    @test dv.s(50.0, 0.0, 0.0) ≈ zeros(3) atol = 1e-9
+    # Each plane where geometry moves has its field, interpolated linearly in z between the
+    # planes.
+    @test [pf.slab for pf in dv.s.planes] == [(0.0, 0.0), (10.0, 10.0)]
+    @test [pf.support for pf in dv.s.planes] == [(-100.0, 10.0), (0.0, 110.0)]
+    @test only(dv.t.planes).support == (0.0, 110.0)
+    # Pads aligned on both chips, which touch only in projection.
+    function aligned(p)
+        cs = CoordinateSystem("aligned", nm)
+        render!(cs, centered(Rectangle(600μm, 400μm)), SemanticMeta(:cutout))
+        render!(cs, centered(Rectangle(600μm, 400μm)), SemanticMeta(:topcutout))
+        render!(cs, centered(Rectangle(60μm, 60μm)), SemanticMeta(:pad))
+        render!(
+            cs,
+            Rectangle(Point(-20μm + p.x, -20μm), Point(20μm + p.x, 20μm)),
+            SemanticMeta(:bump)
+        )
+        render!(cs, centered(Rectangle(60μm + p.t, 60μm)), SemanticMeta(:toppad))
+        return cs
+    end
+    da = SM.design_velocities(aligned, (x=0.0μm, t=0.0μm); chips...)
+    @test da.t(30.0, 0.0, 10.0) ≈ [0.5, 0, 0] atol = 1e-9
+    @test da.t(30.0, 0.0, 0.0) ≈ zeros(3) atol = 1e-9
+    @test da.x(20.0, 0.0, 5.0) ≈ [1, 0, 0] atol = 1e-9
+    @test da.x(30.0, 0.0, 10.0) ≈ zeros(3) atol = 1e-9
+    # A moving extrusion with a fixed sheet within its heights, in the window: the extrusion
+    # is present on each plane it passes through, so that every plane gives its walls their
+    # velocity.
+    function block(p)
+        cs = CoordinateSystem("block", nm)
+        render!(cs, centered(Rectangle(600μm, 400μm)), SemanticMeta(:cutout))
+        render!(
+            cs,
+            centered(Rectangle(40μm, 40μm), on_pt=Point(p.x, 0μm)),
+            SemanticMeta(:block)
+        )
+        render!(
+            cs,
+            centered(Rectangle(8μm, 8μm), on_pt=Point(34μm, 0μm)),
+            SemanticMeta(:sheet)
+        )
+        return cs
+    end
+    db = SM.design_velocities(
+        block,
+        (x=0.0μm,);
+        zmap=m -> layer(m) == :sheet ? 10μm : 0μm,
+        thickness=m -> layer(m) == :block ? 20μm : 0μm,
+        zlimits=(-100μm, 120μm)
+    )
+    @test length(db.x.planes) == 3
+    for z in (0.0, 5.0, 10.0, 15.0, 20.0)
+        @test db.x(20.0, 0.0, z) ≈ [1, 0, 0] atol = 1e-9
+    end
+    @test db.x(30.0, 0.0, 10.0) ≈ zeros(3) atol = 1e-9
+end
+
+@testitem "Design velocities of curves" setup = [CommonTestSetup, DesignVelocitySetup] begin
+    # A B-spline trace, which `x0` translates and `y1` reshapes.
+    function trace(p)
+        cs = CoordinateSystem("trace", nm)
+        pa = Path(Point(p.x0, 0μm); α0=0°)
+        bspline!(
+            pa,
+            [Point(p.x0 + 100μm, p.y1), Point(p.x0 + 200μm, 0μm)],
+            0°,
+            Paths.Trace(2μm)
+        )
+        place!(cs, pa, SemanticMeta(:metal))
+        return cs
+    end
+    p0 = (x0=0.0μm, y1=50.0μm)
+    dv = SM.design_velocities(trace, p0; parameters=(:x0,), zlimits=(-100μm, 100μm))
+    @test dv.x0(0.0, 1.0, 0.0) ≈ [1, 0, 0] atol = 1e-5
+    @test_throws r"may only move rigidly" SM.design_velocities(
+        trace,
+        p0;
+        parameters=(:y1,),
+        zlimits=(-100μm, 100μm)
+    )
+    # The edges of a tapered turn are not arcs.
+    function taper(p)
+        cs = CoordinateSystem("taper", nm)
+        pa = Path(Point(0μm, 0μm); α0=0°)
+        turn!(pa, 90°, 100μm, Paths.TaperTrace(10μm, p.w))
+        place!(cs, pa, SemanticMeta(:metal))
+        return cs
+    end
+    @test_throws r"may only move rigidly" SM.design_velocities(
+        taper,
+        (w=4.0μm,);
+        zlimits=(-100μm, 100μm)
+    )
+    # Arcs: the corner radius of a rounded pad. The midpoint of a corner's arc moves by
+    # 1/√2 - 1 in x and y.
+    function rounded(p)
+        cs = CoordinateSystem("rounded", nm)
+        render!(cs, centered(Rectangle(600μm, 400μm)), SemanticMeta(:cutout))
+        place!(cs, Rounded(p.r)(centered(Rectangle(200μm, 150μm))), SemanticMeta(:pad))
+        return cs
+    end
+    dr = SM.design_velocities(rounded, (r=20.0μm,); zlimits=(-100μm, 100μm))
+    mid = (80 + 20 / √2, 55 + 20 / √2)
+    @test dr.r(mid..., 0.0) ≈ [1 / √2 - 1, 1 / √2 - 1, 0] atol = 1e-3
+end
+
+@testitem "Design velocity errors" setup = [CommonTestSetup, DesignVelocitySetup] begin
+    # A pad that detaches from the edge it touches changes the layout's topology.
+    function detaching(p)
+        cs = CoordinateSystem("detaching", nm)
+        render!(cs, centered(Rectangle(600μm, 400μm)), SemanticMeta(:cutout))
+        render!(
+            cs,
+            Rectangle(Point(0μm, 100μm + p.y), Point(50μm, 200μm + p.y)),
+            SemanticMeta(:pad)
+        )
+        return cs
+    end
+    @test_throws r"leaves the edge it lies on" SM.design_velocities(
+        detaching,
+        (y=0.0μm,);
+        zlimits=(-10μm, 10μm)
+    )
+    # A window that leaves out moving geometry, and one that cuts through a moving edge.
+    @test_throws r"does not contain the moving geometry" SM.design_velocities(
+        pad_in_cutout,
+        PAD_P0;
+        zlimits=(-150μm, 150μm),
+        window=Rectangle(Point(-300μm, -200μm), Point(100μm, 200μm))
+    )
+    # A moving vertex inside the window whose edges reach fixed vertices outside it.
+    function lead(p)
+        cs = CoordinateSystem("lead", nm)
+        render!(
+            cs,
+            Polygon([Point(p.x, 0μm), Point(500μm, -50μm), Point(500μm, 50μm)]),
+            SemanticMeta(:lead)
+        )
+        return cs
+    end
+    @test_throws r"window cuts a moving edge" SM.design_velocities(
+        lead,
+        (x=0.0μm,);
+        zlimits=(-10μm, 10μm),
+        window=centered(Rectangle(400μm, 400μm))
+    )
+    # A change in the number of entities.
+    function appearing(p)
+        cs = CoordinateSystem("appearing", nm)
+        render!(cs, centered(Rectangle(600μm, 400μm)), SemanticMeta(:cutout))
+        p.w > 100μm && render!(cs, centered(Rectangle(p.w, 50μm)), SemanticMeta(:pad))
+        return cs
+    end
+    @test_throws r"number of rendered entities changed" SM.design_velocities(
+        appearing,
+        (w=100.0μm,);
+        zlimits=(-10μm, 10μm)
+    )
+    # A parameter that moves geometry in z, here through a layer height that depends on it.
+    height = Ref(0.0μm)
+    lifted(p) = (height[] = p.z; pad_in_cutout(PAD_P0))
+    @test_throws r"z or thickness" SM.design_velocities(
+        lifted,
+        (z=0.0μm,);
+        zmap=m -> layer(m) == :pad ? height[] : 0μm,
+        zlimits=(-10μm, 10μm)
+    )
+    # Nothing bounds the profile without zlimits.
+    @test_throws r"pass `zlimits`" SM.design_velocities(pad_in_cutout, PAD_P0)
+    # Parameters must be continuous, known, and have a step if they are not lengths.
+    @test_throws ArgumentError SM.design_velocities(pad_in_cutout, PAD_P0; parameters=(:h,))
+    @test_throws r"integer" SM.design_velocities(
+        p -> pad_in_cutout(PAD_P0),
+        (n=3,);
+        zlimits=(-10μm, 10μm)
+    )
+    @test_throws r"give its finite-difference step" SM.design_velocities(
+        p -> pad_in_cutout(PAD_P0),
+        (θ=10°,);
+        zlimits=(-10μm, 10μm)
+    )
+    # A parameter that moves nothing gives a warning and a zero velocity.
+    dv = @test_logs (:warn, r"does not move any rendered geometry") SM.design_velocities(
+        (p -> pad_in_cutout(merge(PAD_P0, (x0=p.x0,)))),
+        (x0=20.0μm, unused=1.0μm);
+        zlimits=(-10μm, 10μm)
+    )
+    @test isempty(dv.unused.planes)
+    @test iszero(dv.unused(100.0, 0.0, 0.0))
+    @test dv.x0(100.0, 0.0, 0.0) ≈ [1, 0, 0] atol = 1e-9
+end
+
+@testitem "Design velocities from a SolidModelTarget" setup = [CommonTestSetup] begin
+    using .SchematicDrivenLayout
+    import .SchematicDrivenLayout.ExamplePDK
+    import .SchematicDrivenLayout.ExamplePDK: LayerVocabulary
+    const SM = DeviceLayout.SolidModels
+    # A pair of pads in a ground-plane cutout on the ExamplePDK single-chip target.
+    function qubit(p)
+        g = SchematicGraph("qubit")
+        floorplan = plan(g)
+        cs = floorplan.coordinate_system
+        render!(cs, centered(Rectangle(600μm, 400μm)), LayerVocabulary.METAL_NEGATIVE)
+        for s in (-1, 1)
+            render!(
+                cs,
+                centered(
+                    Rectangle(p.width, 150μm),
+                    on_pt=Point(s * (p.gap + p.width) / 2, 0μm)
+                ),
+                LayerVocabulary.METAL_POSITIVE
+            )
+        end
+        area = centered(Rectangle(2mm, 2mm))
+        render!(cs, area, LayerVocabulary.SIMULATED_AREA)
+        render!(cs, area, LayerVocabulary.WRITEABLE_AREA)
+        render!(cs, area, LayerVocabulary.CHIP_AREA)
+        check!(floorplan)
+        return floorplan
+    end
+    target = ExamplePDK.singlechip_solidmodel_target()
+    p0 = (gap=40.0μm, width=240.0μm)
+    dv = SM.design_velocities(qubit, p0, target)
+    # The pads move apart by half the change in the gap, and their centers by half the
+    # change in their width.
+    @test dv.gap(140.0, 0.0, 0.0) ≈ [0.5, 0, 0] atol = 1e-9
+    @test dv.gap(-140.0, 0.0, 0.0) ≈ [-0.5, 0, 0] atol = 1e-9
+    @test dv.width(140.0, 0.0, 0.0) ≈ [0.5, 0, 0] atol = 1e-9
+    @test iszero(dv.gap(400.0, 0.0, 0.0))
+    # The profile ends at the substrate's bottom and the simulation box's top.
+    pf = only(dv.gap.planes)
+    @test pf.slab == (0.0, 0.0)
+    @test pf.support == (-525.0, 1000.0)
+    @test dv.gap(140.0, 0.0, -262.5) ≈ [0.25, 0, 0] atol = 1e-9
+    # zlimits within the technology's planes take precedence.
+    dz =
+        SM.design_velocities(qubit, p0, target; parameters=(:gap,), zlimits=(-150μm, 150μm))
+    @test only(dz.gap.planes).support == (-150.0, 150.0)
+end
+
+@testitem "Design velocities from a flip-chip SolidModelTarget" setup = [CommonTestSetup] begin
+    using .SchematicDrivenLayout
+    import .SchematicDrivenLayout.ExamplePDK
+    import .SchematicDrivenLayout.ExamplePDK: LayerVocabulary
+    const SM = DeviceLayout.SolidModels
+    # A bump from a pad on the bottom chip to a pad on the top chip of ExamplePDK's flip-chip
+    # target. `x` moves the bump, and `t` widens the top pad.
+    function chips(p)
+        g = SchematicGraph("flipchip")
+        floorplan = plan(g)
+        cs = floorplan.coordinate_system
+        render!(cs, centered(Rectangle(600μm, 400μm)), LayerVocabulary.METAL_NEGATIVE)
+        render!(cs, centered(Rectangle(100μm, 100μm)), LayerVocabulary.METAL_POSITIVE)
+        render!(
+            cs,
+            centered(Rectangle(600μm, 400μm)),
+            facing(LayerVocabulary.METAL_NEGATIVE)
+        )
+        render!(
+            cs,
+            centered(Rectangle(60μm + p.t, 60μm)),
+            facing(LayerVocabulary.METAL_POSITIVE)
+        )
+        render!(
+            cs,
+            Rectangle(Point(-20μm + p.x, -20μm), Point(20μm + p.x, 20μm)),
+            SemanticMeta(:bump)
+        )
+        area = centered(Rectangle(2mm, 2mm))
+        render!(cs, area, LayerVocabulary.SIMULATED_AREA)
+        for m in (LayerVocabulary.WRITEABLE_AREA, LayerVocabulary.CHIP_AREA)
+            render!(cs, area, m)
+            render!(cs, area, facing(m))
+        end
+        check!(floorplan)
+        return floorplan
+    end
+    target = ExamplePDK.flipchip_solidmodel_target()
+    dv = SM.design_velocities(chips, (x=0.0μm, t=0.0μm), target)
+    # The bump's planes are the bottom chip's at z = 0 and the top chip's at z = 80 μm.
+    @test [pf.slab for pf in dv.x.planes] == [(0.0, 0.0), (80.0, 80.0)]
+    @test only(dv.t.planes).slab == (80.0, 80.0)
+    for z in (0.0, 40.0, 80.0)
+        @test dv.x(20.0, 0.0, z) ≈ [1, 0, 0] atol = 1e-9
+        @test dv.t(20.0, 0.0, z) ≈ zeros(3) atol = 1e-9
+    end
+    @test dv.x(30.0, 0.0, 80.0) ≈ zeros(3) atol = 1e-9
+    @test dv.t(30.0, 0.0, 80.0) ≈ [0.5, 0, 0] atol = 1e-9
+    @test dv.x(50.0, 0.0, 0.0) ≈ zeros(3) atol = 1e-9
+end
+
+@testitem "Mesh morphing" setup = [CommonTestSetup, QuietGmshSetup, DesignVelocitySetup] begin
+    import .SolidModels.gmsh
+    # Mesh a box containing the pad, morph it in every supported Gmsh format, and read it
+    # back with Gmsh.
+    sm = SolidModel("morph_test"; overwrite=true)
+    cs = pad_in_cutout(PAD_P0)
+    zmap(m) = 0μm
+    render!(
+        sm,
+        cs;
+        zmap=zmap,
+        postrender_ops=[
+            ("above", SM.extrude_z!, ("cutout", 100μm)),
+            ("below", SM.extrude_z!, ("cutout", -100μm)),
+            ("domain", SM.union_geom!, ("above", "below", 3, 3))
+        ]
+    )
+    dv = SM.design_velocities(pad_in_cutout, PAD_P0; zlimits=(-100μm, 100μm))
+    δp = (x0=2μm, w=-5μm)
+    d = SM.design_displacement(dv, δp)
+    options = (
+        "Mesh.ElementOrder",
+        "Mesh.HighOrderOptimize",
+        "Mesh.Binary",
+        "Mesh.MshFileVersion"
+    )
+    with_gmsh_options(options...) do
+        for order in (1, 2)
+            SM.mesh_order(order)
+            gmsh.model.mesh.clear()
+            gmsh.model.mesh.generate(3)
+            for (ext, version) in (("msh2", 2.2), ("msh", 4.1)), binary in (0, 1)
+                SM.set_gmsh_option("Mesh.Binary", binary)
+                SM.set_gmsh_option("Mesh.MshFileVersion", version)
+                src = joinpath(tdir, "morph_o$(order)_$(binary).$ext")
+                dst = joinpath(tdir, "morph_o$(order)_$(binary)_morphed.$ext")
+                save(src, sm)
+                q = SM.morph_mesh(src, dst, dv, δp)
+                @test gmsh.model.get_current() == "morph_test"
+                @test q.num_inverted == 0
+                @test q.num_elements > 0
+                @test 0.5 < q.min_jacobian_ratio <= 1 <= q.max_jacobian_ratio < 2
+                binary == 1 && @test filesize(dst) == filesize(src)
+                groups() = [
+                    (d, t, gmsh.model.get_physical_name(d, t)) for
+                    (d, t) in gmsh.model.get_physical_groups()
+                ]
+                a = SM._with_mesh(m -> (m, groups()), src, version)
+                b = SM._with_mesh(m -> (m, groups()), dst, version)
+                @test a[2] == b[2]
+                version > 3 && @test a[1].tags == b[1].tags
+                X0, X1 = a[1].nodes, SM._corresponding_nodes(a[1], b[1], src, dst)
+                @test X1 ≈ X0 .+ d(X0) atol = 1e-12
+                @test q.max_displacement ≈ maximum(sqrt.(sum(abs2, X1 .- X0, dims=1)))
+                # Nodes on the pad's edges end up on the edges of the pad of the new design.
+                x0, w = 20.0, 240.0
+                x1, w1 = x0 + 2.0, w - 5.0
+                on(a, b) = abs(a - b) < 1e-9
+                for j in axes(X0, 2)
+                    on(X0[3, j], 0) || continue
+                    if (on(X0[1, j], x0) || on(X0[1, j], x0 + w)) && abs(X0[2, j]) <= 75
+                        @test on(X1[1, j], on(X0[1, j], x0) ? x1 : x1 + w1)
+                    elseif on(abs(X0[2, j]), 75) && x0 <= X0[1, j] <= x0 + w
+                        @test on(abs(X1[2, j]), 75) &&
+                              x1 - 1e-9 <= X1[1, j] <= x1 + w1 + 1e-9
+                    end
+                end
+            end
+        end
+    end
+
+    # A displacement that inverts elements is rejected, and nothing is written.
+    src = joinpath(tdir, "morph_o2_1.msh2")
+    bad = joinpath(tdir, "inverted.msh2")
+    @test_throws r"inverts" SM.morph_mesh(src, bad, X -> -2 .* X)
+    @test !isfile(bad)
+    q = SM.morph_mesh(src, bad, X -> -2 .* X; check=false)
+    @test q.num_inverted == q.num_elements
+    # The quality of a sequence of morphs, relative to the first mesh.
+    step = joinpath(tdir, "step.msh2")
+    SM.morph_mesh(src, step, d)
+    SM.morph_mesh(step, joinpath(tdir, "step2.msh2"), d)
+    q2 = SM.morph_quality(src, joinpath(tdir, "step2.msh2"))
+    @test q2.max_displacement ≈ 2 * SM.morph_quality(src, step).max_displacement rtol = 0.05
+    @test_throws r"does not have the elements" SM.morph_quality(
+        src,
+        joinpath(tdir, "morph_o1_1.msh2")
+    )
+    # The file's unit scales the displacement: a mesh in mm moves by d / 1000.
+    q1 = SM.morph_mesh(src, joinpath(tdir, "mm.msh2"), X -> ones(size(X)); unit=mm)
+    @test q1.max_displacement ≈ sqrt(3) / 1000
+end
+
+@testitem "Velocity tables" setup = [CommonTestSetup, QuietGmshSetup, DesignVelocitySetup] begin
+    import .SolidModels.gmsh
+    # The table of the velocities at the nodes of a mesh file, as a solver reads it.
+    sm = SolidModel("table_test"; overwrite=true)
+    render!(
+        sm,
+        pad_in_cutout(PAD_P0);
+        zmap=m -> 0μm,
+        postrender_ops=[
+            ("above", SM.extrude_z!, ("cutout", 100μm)),
+            ("below", SM.extrude_z!, ("cutout", -100μm)),
+            ("domain", SM.union_geom!, ("above", "below", 3, 3))
+        ]
+    )
+    dv = SM.design_velocities(pad_in_cutout, PAD_P0; zlimits=(-100μm, 100μm))
+    function read_table(path)
+        lines = readlines(path)
+        rows = [parse.(Float64, split(l, ",")) for l in lines[2:end]]
+        return strip.(split(lines[1], ",")), reduce(hcat, rows)
+    end
+    with_gmsh_options(
+        "Mesh.ElementOrder",
+        "Mesh.HighOrderOptimize",
+        "Mesh.MshFileVersion"
+    ) do
+        SM.mesh_order(2)
+        gmsh.model.mesh.generate(3)
+        for (ext, version) in (("msh2", 2.2), ("msh", 4.1))
+            SM.set_gmsh_option("Mesh.MshFileVersion", version)
+            src = joinpath(tdir, "table.$ext")
+            save(src, sm)
+            path = joinpath(tdir, "velocities_$ext.csv")
+            @test SM.write_velocities(path, src, dv) == path
+            header, T = read_table(path)
+            @test header == ["x", "y", "z", "x0.x", "x0.y", "x0.z", "w.x", "w.y", "w.z"]
+            # Each row is a node of the file, exactly, with its velocities; the nodes it
+            # does not list do not move.
+            X = SM._with_mesh(m -> m.nodes, src, version)
+            V = (dv.x0(X), dv.w(X))
+            index = Dict(Tuple(X[:, j]) => j for j in axes(X, 2))
+            listed = falses(size(X, 2))
+            for k in axes(T, 2)
+                j = index[Tuple(T[1:3, k])]
+                listed[j] = true
+                @test T[4:6, k] == V[1][:, j] && T[7:9, k] == V[2][:, j]
+            end
+            @test 0 < count(listed) < length(listed)
+            @test all(j -> iszero(V[1][:, j]) && iszero(V[2][:, j]), findall(!, listed))
+        end
+    end
+
+    # In a file in mm, the velocities are in mm per μm of the parameters.
+    src = joinpath(tdir, "table.msh2")
+    _, T = read_table(
+        SM.write_velocities(
+            joinpath(tdir, "mm.csv"),
+            src,
+            (; c=X -> ones(size(X)));
+            unit=mm
+        )
+    )
+    @test all(T[4:6, :] .== 1e-3)
+    @test sortslices(T[1:3, :]; dims=2) ==
+          sortslices(SM._with_mesh(m -> m.nodes, src, 2.2); dims=2)
+    @test_throws ArgumentError SM.write_velocities(joinpath(tdir, "none.csv"), src, (;))
+end
+
+@testsnippet MshSetup begin
+    # A unit hexahedron, and the text of an MSH 2.2 file with nodes (3 × N) and elements
+    # (lines of type, tags and nodes).
+    const HEX = [0 1 1 0 0 1 1 0; 0 0 1 1 0 0 1 1; 0 0 0 0 1 1 1 1]
+    msh(nodes, elements) = """
+    \$MeshFormat
+    2.2 0 8
+    \$EndMeshFormat
+    \$Nodes
+    $(size(nodes, 2))
+    $(join(("$j $(nodes[1, j]) $(nodes[2, j]) $(nodes[3, j])" for j in axes(nodes, 2)), "\n"))
+    \$EndNodes
+    \$Elements
+    $(length(elements))
+    $(join(("$e $(elements[e])" for e in eachindex(elements)), "\n"))
+    \$EndElements
+    """
+end
+
+@testitem "Morph quality of hexahedra, prisms and pyramids" setup =
+    [CommonTestSetup, QuietGmshSetup, MshSetup] begin
+    const SM = DeviceLayout.SolidModels
+    # A unit hexahedron, prism and pyramid, side by side.
+    prism = [0 1 0 0 1 0; 0 0 1 0 0 1; 0 0 0 1 1 1] .+ [2, 0, 0]
+    pyramid = [0 1 1 0 0; 0 0 1 1 0; 0 0 0 0 1] .+ [4, 0, 0]
+    X = hcat(HEX, prism, pyramid)
+    src = joinpath(tdir, "mixed.msh2")
+    write(
+        src,
+        msh(
+            X,
+            [
+                "5 2 1 1 $(join(1:8, ' '))",
+                "6 2 1 1 $(join(9:14, ' '))",
+                "7 2 1 1 $(join(15:19, ' '))"
+            ]
+        )
+    )
+    # A shear preserves the Jacobian determinant everywhere.
+    q = SM.morph_mesh(
+        src,
+        joinpath(tdir, "mixed_sheared.msh2"),
+        Y -> [0.5 .* Y[3:3, :]; zeros(2, size(Y, 2))]
+    )
+    @test q.num_elements == 3
+    @test q.num_inverted == 0
+    @test q.min_jacobian_ratio ≈ 1
+    @test q.max_jacobian_ratio ≈ 1
+    @test q.max_strain ≈ 0.5
+    # A reflection inverts every element.
+    @test_throws r"inverts 3 of 3" SM.morph_mesh(
+        src,
+        joinpath(tdir, "x.msh2"),
+        Y -> [zeros(2, size(Y, 2)); -2 .* Y[3:3, :]]
+    )
+    # Moving one corner of the hexahedron through the opposite face inverts the element at
+    # that corner, although its volume stays positive.
+    corner(Y) = (D = zeros(size(Y)); D[3, 7] = -1.5; D)
+    q = SM.morph_mesh(src, joinpath(tdir, "x.msh2"), corner; check=false)
+    @test q.num_inverted == 1
+    @test q.min_jacobian_ratio < 0
+    # A scaling of one hexahedron, through a sequence of two morphs.
+    src = joinpath(tdir, "hex.msh2")
+    write(src, msh(HEX, ["5 2 1 1 $(join(1:8, ' '))"]))
+    q = SM.morph_mesh(src, joinpath(tdir, "hex_morphed.msh2"), Y -> 0.1 .* Y)
+    @test q.num_elements == 1
+    @test q.min_jacobian_ratio ≈ 1.1^3
+    SM.morph_mesh(
+        joinpath(tdir, "hex_morphed.msh2"),
+        joinpath(tdir, "hex_2.msh2"),
+        Y -> 0.1 .* Y
+    )
+    @test SM.morph_quality(src, joinpath(tdir, "hex_2.msh2")).max_jacobian_ratio ≈ 1.21^3
+end
+
+@testitem "Morphing physical groups and file formats" setup =
+    [CommonTestSetup, QuietGmshSetup, MshSetup] begin
+    const SM = DeviceLayout.SolidModels
+    # MSH 2.2 repeats an element for each physical group it is in; a morph keeps it so.
+    quad = "3 2 2 7 $(join(1:4, ' '))"
+    src = joinpath(tdir, "groups.msh2")
+    write(
+        src,
+        msh(HEX, ["5 2 1 1 $(join(1:8, ' '))", quad, replace(quad, "2 2 7" => "2 3 7")])
+    )
+    dst = joinpath(tdir, "groups_morphed.msh2")
+    SM.morph_mesh(src, dst, Y -> 0.1 .* Y)
+    SM.morph_mesh(dst, dst, Y -> 0.1 .* Y)
+    count_elements(f) =
+        parse(Int, first(split(split(read(f, String), "\$Elements\n")[2], '\n')))
+    @test count_elements(dst) == 3
+    # Elements outside physical groups cannot be kept in MSH 2.2.
+    write(src, msh(HEX, ["5 2 1 1 $(join(1:8, ' '))", "3 2 0 7 $(join(1:4, ' '))"]))
+    @test_throws r"outside physical groups" SM.morph_mesh(src, dst, Y -> 0.1 .* Y)
+    # The destination keeps the source's format, which its extension must not change.
+    @test_throws r"use the extension .msh or .msh2" SM.morph_mesh(
+        src,
+        joinpath(tdir, "x.msh4"),
+        Y -> zeros(size(Y))
+    )
+    # Only Gmsh MSH 2.2 and 4.1 files.
+    write(joinpath(tdir, "not_a_mesh.mesh"), "MFEM mesh v1.0\n")
+    @test_throws r"Unsupported mesh format" SM.morph_mesh(
+        joinpath(tdir, "not_a_mesh.mesh"),
+        joinpath(tdir, "x.mesh"),
+        Y -> zeros(size(Y))
+    )
+end

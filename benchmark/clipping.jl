@@ -42,3 +42,28 @@ function offset_difference()
 end
 
 SUITE["clipping"]["difference2d_offset"] = @benchmarkable offset_difference()
+
+# Curve-preserving union of many curved entities
+rounded_grid = vec([
+    Rounded(2.0μm)(
+        Rectangle(
+            Point(20.0μm * i, 20.0μm * j),
+            Point(20.0μm * i + 10.0μm, 20.0μm * j + 10.0μm)
+        )
+    ) for i = 1:32, j = 1:32
+])
+SUITE["clipping"]["union2d_curved_1024_rounded"] =
+    @benchmarkable union2d_curved($rounded_grid)
+
+# The same with partial recovery, on rows of rounded rectangles whose neighbors overlap, so
+# that the union cuts every rounded corner between them
+rounded_rows = vec([
+    Rounded(2.0μm)(
+        Rectangle(
+            Point(9.0μm * i, 20.0μm * j),
+            Point(9.0μm * i + 10.0μm, 20.0μm * j + 10.0μm)
+        )
+    ) for i = 1:32, j = 1:32
+])
+SUITE["clipping"]["union2d_curved_1024_rounded_partial"] =
+    @benchmarkable union2d_curved($rounded_rows; partial=true)

@@ -22,7 +22,7 @@ The format of this changelog is based on
       + **`pathtopolys` returns `CurvilinearRegion`s for these nodes**, not `Polygon`s or `CurvilinearPolygon`s.
       + **A path that overlaps or touches itself isn't supported**, such as one that crosses itself, one whose rows touch, or a CPW on a B-spline that bends tighter than its extent. Its regions can cross or touch themselves, where the pieces used to overlap or touch.
       + `Rounded` on a path node rounds each region of its lowering without a union first.
-      + Nodes in other styles than `Trace` and `CPW` of constant or tapered width, turns no wider than their style, nodes with a step in width so large that a side's pieces don't meet, and nodes that close a ring, such as full turns, are unioned. They take longer to render, and so does their `bounds`, and curves that the union cuts, where a turn's laps coincide, become polylines within 1 nm of the curve, whatever the `atol`.
+      + Nodes in other styles than `Trace` and `CPW` of constant or tapered width, turns no wider than their style, nodes with a step in width so large that a side's pieces don't meet, and nodes that close a ring, such as full turns, are unioned. They take longer to render, and so does their `bounds`, and curves that the union cuts, where a turn's laps coincide, can become polylines within 1 nm of the curve, whatever the `atol`.
   - `CurvilinearPolygon{T}` now stores `curves` as a `Vector{Paths.Segment{T}}` rather than any `Vector{<:Paths.Segment}`, so curve coordinates always match the polygon's coordinate type (#262)
     - The constructor converts the curves to `Paths.Segment{T}`, throwing if a curve's coordinates can't be converted to `T`
     - The constructor no longer modifies the point, curve, and start-index vectors passed to it, including the points of a `Polygon` it converts; it normalizes copies instead
@@ -67,6 +67,140 @@ The format of this changelog is based on
     their points merge into a loop that bounds no area. OpenCASCADE couldn't render them.
 
 ## Unreleased
+
+## 1.25.0 (2026-12-28)
+
+### Added
+
+  - `SolidModels.import_solid!(sm, filename, transforms; ...)` reads a file once and places a
+    copy at each transform, instead of re-reading the file and synchronizing the model for
+    every placement. Physical groups from a `.xao` file are assigned to each copy, under one
+    shared name or per-copy names. `SolidModelComponent` instances that share a file and
+    `scale` are imported this way automatically.
+  - Experimental design velocities: the derivatives of a rendered solid model's geometry
+    with respect to layout parameters, for shape sensitivities and mesh morphing
+    ([#373](https://github.com/aws-cqc/DeviceLayout.jl/pull/373)).
+    `SolidModels.design_velocities` builds them; `write_velocities` writes them at the nodes
+    of a Gmsh mesh for solvers such as Palace
+    ([awslabs/palace#1127](https://github.com/awslabs/palace/pull/1127)); `design_gradient`
+    turns a solver's gradient at the nodes into derivatives with respect to the parameters;
+    and `morph_mesh` moves a mesh's nodes by a displacement without re-meshing. Adds
+    DelaunayTriangulation.jl and SparseArrays as dependencies.
+  - `SolidModels.import_solid!` takes `flip=true` to import a part upside down, for parts
+    mounted face down or authored with z reversed
+    ([#393](https://github.com/aws-cqc/DeviceLayout.jl/issues/393)). The flip is a half-turn
+    about the x axis, so analytic surfaces and volumes are kept, and a `.xao` file's physical
+    groups are assigned after it. The multi-placement form takes one value per copy.
+  - `SolidModels.fragment_near!` takes `dim`, the dimension of its object groups (3 by
+    default). With `dim=2` or `dim=1`, it imprints surfaces or curves, such as a port face,
+    into a model that is already conformal, and every group keeps its entities
+    ([#390](https://github.com/aws-cqc/DeviceLayout.jl/issues/390)).
+  - `render!` and `render_conformal!` of a `Schematic` take `only_nodes` and `ignore_nodes`
+    keywords that render part of a schematic, for example to simulate one qubit and its
+    readout, with each node where it is in the full layout. A target's `rendering_options`
+    can also give them ([#9](https://github.com/aws-cqc/DeviceLayout.jl/issues/9)).
+
+### Changed
+
+  - Curvature mesh sizing covers B-splines and their offsets, as it does arcs: points at
+    their centers of curvature, half a radius apart along the curve and sized by the radius,
+    keep mesh edges short at tight bends ([#421](https://github.com/aws-cqc/DeviceLayout.jl/pull/421#issuecomment-7900141641)).
+  - In `SolidModelsExperimental`, the error for a metal connected component with no
+    `Terminal` or `Ground` locator gives the number of surfaces and the bounding box of the
+    component, so you can find it in the model.
+
+  - The curve-preserving Booleans (`difference2d_curved` and so on) and `recover_curves` also
+    recover the pieces of curves that the operation cuts, each trimmed where it was cut,
+    instead of discretizing those curves
+    ([#405](https://github.com/aws-cqc/DeviceLayout.jl/issues/405)). Pass `partial=false` to
+    them for the previous behavior. `round_layer`, `Rounded` on paths and styled entities,
+    and the prerender operations of `render_conformal!` use them, so they recover the
+    pieces too.
+
+      + Where an edge cuts a curve, the vertex there moves along the edge onto the curve: by
+        about the discretization tolerance, or by up to about one discretization chord where
+        the edge meets the curve at a shallow angle.
+      + A result and another shape with the same curve, such as
+        `difference2d_curved(ground, circle)` and `circle`, meet along a cut curve within the
+        discretization tolerance, where they met vertex for vertex.
+      + A corner at a cut, where a piece meets the cutting edge or another piece, keeps its
+        curved sides, so `Rounded` fillets it as a line-arc or arc-arc corner where those
+        sides are arcs.
+      + Pieces are reported as `:partial`.
+
+  - Curve recovery is much faster on results with many curves, for example `union2d_curved` of
+    thousands of rounded rectangles.
+
+  - Polygon clipping and offsetting use
+    [Clipper2 3.0.0](https://github.com/PolyClipping/Clipper2/wiki/Changes#version-300),
+    through Clipper.jl 0.8, instead of 2.0.1. The DemoQPU17 example renders identically.
+    Some rare Clipper2 edge-case bugs (see 1.24.0) are fixed or much rarer, and again
+    most clipping operations are faster.
+  - `fragment_near!` no longer submits the whole boundary of every volume it fragments, so
+    its cost no longer grows with the features on a large enclosing volume far from the
+    parts ([#392](https://github.com/aws-cqc/DeviceLayout.jl/issues/392)). A part that
+    touches a face carrying those features costs as much as before. Physical groups on the
+    volume's boundary outside the region follow the new tags that the fragment gives them.
+
+  - Component construction and `parameters` resolve parameter names at compile time instead
+    of looking each one up dynamically, and a `@variant` component creates its base variant
+    once instead of on every call to `hooks`, `_geometry!`, or the rotation checks. Planning
+    and rendering schematics with many-parameter components or variants is several times
+    faster. Because the base variant is no longer recreated, fewer `uniquename` counters are
+    consumed, so automatically numbered coordinate system and cell names can differ from
+    earlier versions; geometry is unchanged.
+  - Saving a GDS file checks for duplicate cell names in linear rather than quadratic time.
+
+### Fixed
+
+  - `SolidModels.import_solid!` no longer slows down with the size of the model when it
+    moves a `.xao` part into place
+    ([#394](https://github.com/aws-cqc/DeviceLayout.jl/issues/394)). A `.xao` merge
+    synchronizes the part's entities, and moving synchronized entities makes the next
+    synchronize take time in proportion to the whole model. Such a part is now read and
+    placed in a temporary model and then merged into the `SolidModel` in place.
+  - `DeviceLayout.uparse`, and so a `ParameterSet` loaded from YAML, now works while another
+    package precompiles, for example in a `PrecompileTools` workload. Before, `Unitful.uparse`
+    called `eval` into `Unitful`, which Julia forbids during precompilation, and each unit
+    string such as `"400.0μm"` stayed a `String`.
+  - A curve-preserving Boolean of two regions that share a curve, such as a region and the
+    hole it fills, could return the curve as a polyline in one of them. One region holds the
+    curve and the other its `reverse`, and the two were discretized at different points: a
+    `Paths.BSpline` or an offset of one at different places along the curve, and a
+    `Paths.Turn` or a constant offset of one at points that differ in the last bits. They are
+    now discretized at the same points, or for a varying offset of a `BSpline`, such as a
+    taper's edge, at points within rounding error of each other. This holds for pieces of
+    `BSpline`s too, and for copies moved together before one of them was reversed. A
+    `BSpline` and its reverse that are transformed separately can still get different points.
+
+      + One long edge of every polygon of a B-spline trace, and about half of all other
+        `BSpline`s and their offsets, are now discretized starting from their other end, so
+        their polygons have different points along the curve.
+      + Other results with turns change in the last bits: the points of a discretized
+        `Turn`, and the results of `reverse`, `transform` and `convert` of a `Turn`, whose
+        start points move by up to about 1e-8 nm at coordinates of 10 mm. The heading of the
+        `reverse` of a right turn is 360° lower than before.
+
+  - `render!` and `render_conformal!` render `Paths.BSpline` curves exactly. These include
+    every segment of a `bspline_approximation`, so every offset curve, taper and other non-arc
+    curve. OpenCASCADE used to interpolate them with tangent magnitudes of its own:
+      + An edge could be microns off its curve, well outside the `atol` of the approximation,
+        and the two edges of a narrow gap could cross. B-spline edges move by up to that error.
+      + A part of a `Paths.BSpline`, as from `Paths.split`, could be far off: it was drawn with
+        the points and end tangents of the whole curve.
+      + A `Paths.BSpline` with interior points left a point in the model at each of them, and
+        `render!` split the edge there.
+  - `render_conformal!` could merge a two-point `Paths.BSpline` with a line or another
+    BSpline on the same end vertices, however far apart they were, so a face bounded by both
+    could have zero area. They now merge only if their midpoints are within
+    `vertex_merge_atol`.
+  - A schematic `render!` or `render_conformal!` no longer throws under `strict` because an
+    earlier render of the same schematic logged an error.
+
+### Deprecated
+
+  - `cell` is deprecated in favor of `structure`. Use `structure(ref)` to get the structure
+    that a reference points to.
 
 ## 1.24.0 (2026-12-01)
 

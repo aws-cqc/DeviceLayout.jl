@@ -287,8 +287,27 @@ function _select_ccs!(
         end
     end
     for (cc_name, sel) in zip(cc_names, selections)
-        isempty(sel.locators) && @error "Metal connected component '$cc_name' has no " *
-               "Terminal or Ground locator. Did you forget a Ground locator?"
+        isempty(sel.locators) || continue
+        extent = _cc_extent(sel.entity_tags, bbox_cache)
+        @error "Metal connected component '$cc_name' ($extent) has no Terminal or Ground " *
+               "locator. Place a Terminal or Ground locator inside it."
     end
     return selections
+end
+
+# Describe where a connected component is: its surface count and the union of the bounding
+# boxes of its surfaces, in the model length unit. The center of the box can be outside the
+# component, so the message gives the box and not a point.
+function _cc_extent(tags, bbox_cache::Dict{Int32, NTuple{6, Float64}})
+    boxes = [bbox_cache[tag] for tag in tags]
+    lo = ntuple(i -> minimum(b[i] for b in boxes), 3)
+    hi = ntuple(i -> maximum(b[i + 3] for b in boxes), 3)
+    # Round to 1 nm, which also hides the tolerance gmsh adds to bounding boxes.
+    # Adding 0.0 turns -0.0 into 0.0.
+    function fmt(i)
+        a, b = round(lo[i]; digits=3) + 0.0, round(hi[i]; digits=3) + 0.0
+        return a == b ? "$a" : "$a to $b"
+    end
+    n = length(tags)
+    return "$n surface$(n == 1 ? "" : "s"), x $(fmt(1)) um, y $(fmt(2)) um, z $(fmt(3)) um"
 end
