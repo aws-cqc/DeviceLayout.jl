@@ -95,7 +95,10 @@
     render!(c, pa2, GDSMeta(1)) # Runs without error
     @test length(c.refs) == 10 # Attachment appears in second segment
     # Note: Attachment will be duplicated if it's at the exact end and start of a segment!
-    @test length(c.elements) == 101 # 10 * (1 + 2 + 2 + 2 + 0 + 1 + 1 + 1) + 1
+    # The node renders as the union of its pieces, so each period's trace and the next
+    # period's CPW, which touch, are one polygon: the first CPW, 9 of those, the last trace,
+    # and the 2 μm node
+    @test length(c.elements) == 1 + 9 + 1 + 1
     @test split(pa2[1], 100μm)[2].sty.l0 == 100μm
     # Reverse
     rev_path = Path(reverse(reverse.(pa2.nodes)); metadata=GDSMeta(1))
@@ -234,9 +237,10 @@ end
     pa2 = Path(0nm, 0nm)
     straight!(pa2, pathlength(pa) - 2μm, Paths.PeriodicStyle(pa; l0=1μm))
     @test pathlength(pa2) ≈ pathlength(pa) - 2μm
-    # Entire termination polygons are still drawn on both sides
+    # Entire termination polygons are still drawn on both sides. With the CPW, they are one
+    # region around the trace.
     polys = vcat(to_polygons.(pa2)...)
-    @test length(polys) == 5
+    @test length(polys) == 1
     @test width(bounds(polys)) == pathlength(pa)
     @test lowerleft(bounds(polys)).x ≈ -1μm
     straight!(pa2, 2μm) # End of one termination and beginning of another
@@ -287,14 +291,14 @@ end
     render!(cf, pa4, GDSMeta())
     # Zero-length subsegments left around overlay terminations used to emit three
     # degenerate zero-area rectangles (35 elements); they now expand to nothing (#269).
-    @test length(flatten(cf).elements) == 32
+    @test length(flatten(cf).elements) == 26
     @test bounds(cf) == Rectangle{Float64}((-6.0, -16.0), (26.0, 16.0))
 
     pa5 = Path(0, 0)
     turn!(pa5, 90°, 32 * 3 / (pi / 2), Paths.PeriodicStyle(pa4))
     cf = Cell{Float64}("test")
     render!(cf, pa5, GDSMeta())
-    @test length(flatten(cf).elements) == 78 # PeriodicStyle actually does some simplification
+    @test length(flatten(cf).elements) == 46 # The periodic base path is one region
     terminate!(pa5, initial=true, overlay_index=1, rounding=0.5)
     @test pa5[1].sty.overlay[1] isa Paths.TraceTermination
 

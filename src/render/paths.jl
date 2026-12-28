@@ -27,7 +27,8 @@ end
 
 # Convert pathtopolys output to Polygon(s) for GDS rendering.
 # pathtopolys returns Polygon (linear), CurvilinearPolygon (curved),
-# or vectors of either (CPW styles produce two polygons).
+# CurvilinearRegion (nodes that lower in pieces, one per side), or vectors of these
+# (CPW styles produce one per side).
 # Uses runtime dispatch rather than type signatures because CurvilinearPolygon
 # is defined after this file in the include order.
 _pathtopolys_to_polygons(p::Polygon; kwargs...) = p

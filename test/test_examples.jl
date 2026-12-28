@@ -23,7 +23,7 @@ end
     # Check for changes to geometry
     # Mainly for flagging unintentional changes, so doesn't need to run on every version
     fingerprint = Cells.geometry_fingerprint(artwork)
-    expected = "a80f5676a8dbad9f535c669356cffb92cc5f20630262887947ef905af0d9e896"
+    expected = "1dd46b361c9cef5fce6aaf372275fc9bd3caf0bf850a30d3131304466ca47468"
     @test fingerprint == expected
     fingerprint != expected && println("""
         Expected QPU17 artwork fingerprint: $expected

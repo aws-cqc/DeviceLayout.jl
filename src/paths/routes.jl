@@ -108,7 +108,7 @@ StraightAnd45(r) = StraightAnd45(min_bend_radius=r, max_bend_radius=r)
 
 """
     Base.@kwdef struct BSplineRouting <: RouteRule
-        endpoints_speed = 2500μm
+        endpoints_speed = nothing
         auto_speed = false
         endpoints_curvature = nothing
         auto_curvature = false
@@ -121,6 +121,8 @@ the supplied keyword arguments.
 
 The `endpoints_speed` is "how fast" the interpolation leaves and enters its endpoints. Higher
 speed means that the start and end directions are maintained over a longer distance.
+By default (`endpoints_speed=nothing`), the speeds are estimated from the adjacent spans, as in
+[`Paths.bspline!`](@ref).
 
 If `auto_speed` is `true`, then `endpoints_speed` is ignored. Instead, the
 endpoint speeds are optimized to make curvature changes gradual as possible
@@ -140,40 +142,11 @@ does not have any previous segments.
 iterables to specify initial and final boundary conditions separately.
 """
 Base.@kwdef struct BSplineRouting <: RouteRule
-    endpoints_speed = 2500μm
+    endpoints_speed = nothing
     auto_speed = false
     endpoints_curvature = nothing
     auto_curvature = false
 end
-
-"""
-    CompoundRouteRule <: RouteRule
-    CompoundRouteRule(rules::Vector{RouteRule}, leg_lengths::Vector{Int}=ones(Int, length(rules)))
-
-Specifies a sequence of rules for routing from one point to another, where `rules[i]` is used
-to route through the next `leg_lengths[i]` waypoints and/or endpoint.
-
-!!! warning "Deprecated"
-
-    `CompoundRouteRule` is deprecated and will be removed in DeviceLayout.jl 2.0. Call
-    `route!` once per leg with that leg's rule and style, or use
-    [`Paths.SingleChannelRouting`](@ref) for different behavior on different legs.
-"""
-struct CompoundRouteRule <: RouteRule
-    rules::Vector{RouteRule}
-    leg_lengths::Vector{Int}
-    function CompoundRouteRule(rules, leg_lengths)
-        Base.depwarn(
-            "`CompoundRouteRule` is deprecated and will be removed in DeviceLayout.jl 2.0. " *
-            "Call `route!` once per leg with that leg's rule and style, or use " *
-            "`SingleChannelRouting` for different behavior on different legs.",
-            :CompoundRouteRule
-        )
-        return new(rules, leg_lengths)
-    end
-end
-CompoundRouteRule(rules::Vector{RouteRule}) =
-    CompoundRouteRule(rules, ones(Int, length(rules)))
 
 """
     mutable struct Route{S<:Coordinate, R <: RouteRule}
@@ -613,48 +586,6 @@ function _route!(
         endpoints_curvature=rule.endpoints_curvature,
         auto_curvature=rule.auto_curvature
     )
-end
-
-function route!(
-    path::Path{S},
-    p1::Point,
-    α1,
-    crr::CompoundRouteRule,
-    sty=fill(Paths.nextstyle(path), length(crr.rules));
-    waypoints=Point{S}[],
-    waydirs=Vector{typeof(1.0°)}(undef, length(waypoints))
-) where {S}
-    sum(crr.leg_lengths) == length(waypoints) + 1 ||
-        @error "CompoundRouteRule leg lengths must match the number of waypoints + endpoint" _group =
-            :route
-    length(waydirs) == length(waypoints) ||
-        @error "CompoundRouteRule requires a direction for each waypoint" _group = :route
-    leg_start = 1
-    for (idx, leg_rule) in enumerate(crr.rules)
-        if idx == length(crr.rules)
-            route!(
-                path,
-                p1,
-                α1,
-                leg_rule,
-                sty[idx],
-                waypoints=waypoints[leg_start:end],
-                waydirs=waydirs[leg_start:end]
-            )
-        else
-            leg_end = leg_start + crr.leg_lengths[idx] - 1
-            route!(
-                path,
-                waypoints[leg_end],
-                waydirs[leg_end],
-                leg_rule,
-                sty[idx],
-                waypoints=waypoints[leg_start:(leg_end - 1)],
-                waydirs=waydirs[leg_start:(leg_end - 1)]
-            )
-            leg_start = leg_end + 1
-        end
-    end
 end
 
 # A leftover straight length within rounding error of zero would exist or not

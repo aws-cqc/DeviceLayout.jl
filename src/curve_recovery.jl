@@ -423,7 +423,8 @@ end
 #
 # `report`, if given, collects (status::Symbol, curve, contour_index) tuples with
 # status ∈ (:recovered, :partial, :clipped), one :partial tuple per piece. :clipped runs
-# (no part recovered) carry contour_index 0.
+# (no part recovered, or only in a dropped contour) carry contour_index 0. Only contours in
+# the output are counted.
 function substitute_curves(
     clipped::ClippedPolygon{T},
     runs;
@@ -444,32 +445,55 @@ function substitute_curves(
     end
 
     used = falses(length(runs))
-    _place_whole_curves!(contours, runs, used, report)
-    partial_hit = falses(length(runs))
-    partial && _place_pieces!(contours, runs, used, partial_hit, report, T)
+    placements = Tuple{Symbol, Int, Int}[]       # (status, run index, contour index)
+    _place_whole_curves!(contours, runs, used, placements)
+    partial && _place_pieces!(contours, runs, used, placements, T)
 
     out = CurvilinearRegion{T}[]
+    output_index = zeros(Int, length(contours))  # 0 for dropped contours
+    noutput = 0
     ci = 1
     for (_, holes) in regions
+        region = ci:(ci + length(holes))
+        ci += length(holes) + 1
         # Clipper hole contours come out clockwise, already matching the constructor's
         # hole-winding convention, so they are used as-is.
-        cpolys =
-            CurvilinearPolygon{T}[_build_cpoly(contours[k]) for k = ci:(ci + length(holes))]
-        push!(out, CurvilinearRegion{T}(cpolys[1], cpolys[2:end]))
-        ci += length(holes) + 1
+        cpolys = CurvilinearPolygon{T}[_build_cpoly(contours[k]) for k in region]
+        # Where an edge overlaps itself or another input by a hair, Clipper emits contours
+        # whose points the `CurvilinearPolygon` constructor merges to one or two, or none.
+        # They bound no area, and OpenCASCADE can't make a wire from them, so they're
+        # dropped.
+        kept = bounds_area.(cpolys)
+        first(kept) || continue
+        for k in region[kept]
+            output_index[k] = (noutput += 1)
+        end
+        push!(out, CurvilinearRegion{T}(cpolys[1], cpolys[2:end][kept[2:end]]))
     end
     if !isnothing(report)
+        recovered = falses(length(runs))
+        for (status, ri, k) in placements
+            output_index[k] == 0 && continue
+            recovered[ri] = true
+            push!(report, (status, runs[ri].curve, output_index[k]))
+        end
         for (ri, pr) in enumerate(runs)
-            used[ri] || partial_hit[ri] || push!(report, (:clipped, pr.curve, 0))
+            recovered[ri] || push!(report, (:clipped, pr.curve, 0))
         end
     end
     return out
 end
 
+# Two vertices bound an area only when a curve joins them, as in a ring's loops.
+function bounds_area(p::CurvilinearPolygon)
+    n = length(points(p))
+    return n >= 3 || (n == 2 && !isempty(p.curves))
+end
+
 # Place each run whose whole discretization survived on some contour, at most once. Runs go
-# in run order, as do their reports. Identical runs (a curve unioned with a copy of itself)
-# cover the same span, and the last of them is placed there.
-function _place_whole_curves!(contours, runs, used, report)
+# in run order, as do their `placements`. Identical runs (a curve unioned with a copy of
+# itself) cover the same span, and the last of them is placed there.
+function _place_whole_curves!(contours, runs, used, placements)
     for (ci, contour) in enumerate(contours)
         placed_at = Dict{Tuple{Int, Int}, Int}()    # (start, len) => index in contour.placed
         for (ri, span) in sort(contour.spans; by=first)
@@ -489,14 +513,14 @@ function _place_whole_curves!(contours, runs, used, report)
                 contour.placed[k] = placed
             end
             used[ri] = true
-            !isnothing(report) && push!(report, (:recovered, pr.curve, ci))
+            push!(placements, (:recovered, ri, ci))
         end
     end
     return nothing
 end
 
 # The partial pass of `substitute_curves`: place the pieces of the runs not placed whole.
-function _place_pieces!(contours, runs, used, partial_hit, report, ::Type{T}) where {T}
+function _place_pieces!(contours, runs, used, placements, ::Type{T}) where {T}
     dup_atol = _endpoint_atol(T)
     grids = Dict{Int, Union{Nothing, Vector{Float64}}}()
     pieces = _choose_pieces!(contours, runs, used, grids, dup_atol, T)
@@ -514,8 +538,7 @@ function _place_pieces!(contours, runs, used, partial_hit, report, ::Type{T}) wh
         )
         placed || continue
         for ri in (piece.run, piece.twins...)
-            partial_hit[ri] = true
-            !isnothing(report) && push!(report, (:partial, runs[ri].curve, piece.contour))
+            push!(placements, (:partial, ri, piece.contour))
         end
     end
     return nothing
@@ -694,7 +717,8 @@ end
 # at the (reduced-list) start vertex.
 function _build_cpoly(contour::_Contour{T}) where {T}
     points, n = contour.points, length(contour.points)
-    isempty(contour.placed) && return CurvilinearPolygon{T}(points, Paths.Segment[], Int[])
+    isempty(contour.placed) &&
+        return CurvilinearPolygon{T}(points, Paths.Segment{T}[], Int[])
     # Mark interior positions to drop, and starts to tag.
     drop = falses(n)
     start_seg = Dict{Int, Paths.Segment}()
@@ -707,7 +731,7 @@ function _build_cpoly(contour::_Contour{T}) where {T}
     # Single ordered pass: build reduced point list and record curve starts at their index in
     # the reduced list. (Starts/ends are never dropped, so they survive.)
     reduced = Point{T}[]
-    curves = Paths.Segment[]
+    curves = Paths.Segment{T}[]
     csis = Int[]
     for i = 1:n
         drop[i] && continue
@@ -763,7 +787,8 @@ end
 Run a boolean operation `op` on `plus` and `minus`, then recover original curves from the
 discretized result wherever they survived the operation. Returns `Vector{CurvilinearRegion}`
 — one region per outer contour in the clipped result (each disjoint piece becomes a separate
-region).
+region). Contours so small that their points merge, which the clipper can leave where an edge
+overlaps another by a hair, are dropped.
 
 ## Positional arguments
 

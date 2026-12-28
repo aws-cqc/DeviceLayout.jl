@@ -12,7 +12,7 @@ Route(rule, hook0::PointHook, hook1::PointHook; kwargs...) =
         name::String
         r::Paths.Route{T, R}
         global_waypoints::Bool
-        sty::Vector{Paths.Style}
+        sty::Paths.Style
         meta::Meta
         _path::Path{T}
         _planned::Bool
@@ -23,28 +23,17 @@ Wraps a `Route` in a `Component` type for use with schematics.
 taken to be in a route-local coordinate system, with the origin at the route start
 and the x-axis in the route's initial direction. Otherwise, they will be relative to
 the parent `Schematic` global coordinate system.
-
-A `sty` vector with more than one style, applying `sty[i]` to the `i`th leg of a
-`CompoundRouteRule`, is deprecated along with `CompoundRouteRule` and will be removed in
-DeviceLayout.jl 2.0, when the field becomes a single style.
 """
 mutable struct RouteComponent{T, R <: Paths.RouteRule} <: AbstractComponent{T}
     name::String
     r::Paths.Route{T, R}
     global_waypoints::Bool
-    sty::Vector{Paths.Style}
+    sty::Paths.Style
     meta::Meta
     _path::Path{T}
     _planned::Bool
-    function RouteComponent{T, R}(n, r, g, s, m) where {T, R}
-        length(s) > 1 && Base.depwarn(
-            "A `RouteComponent` with a vector of styles is deprecated and will be removed " *
-            "in DeviceLayout.jl 2.0, along with `CompoundRouteRule`. Use one `route!` per " *
-            "leg, each with a single style.",
-            :RouteComponent
-        )
-        return new{T, R}(n, r, g, s, m, Path{T}(n), true)
-    end
+    RouteComponent{T, R}(n, r, g, s, m) where {T, R} =
+        new{T, R}(n, r, g, s, m, Path{T}(n), true)
 end
 RouteComponent(
     name::String,
@@ -52,7 +41,7 @@ RouteComponent(
     gw::Bool,
     sty::Paths.Style,
     meta::Meta
-) where {T, R} = RouteComponent{T, R}(name, r, gw, [sty], meta)
+) where {T, R} = RouteComponent{T, R}(name, r, gw, sty, meta)
 
 function hooks(rc::RouteComponent{T}) where {T}
     rc._planned ||
@@ -63,12 +52,12 @@ function hooks(rc::RouteComponent{T}) where {T}
     p0 = StyledHook(
         PointHook(rc.r.p0, rc.r.α0),
         built ? hook_style(p0_hook(rc._path)) :
-        Paths.nextstyle(reverse(_undec(rc.sty[1]), pathlength(rc._path))),
+        Paths.nextstyle(reverse(_undec(rc.sty), pathlength(rc._path))),
         rc.meta
     )
     p1 = StyledHook(
         PointHook(rc.r.p1, rc.r.α1 + 180°),
-        built ? hook_style(p1_hook(rc._path)) : Paths.nextstyle(_undec(rc.sty[end])),
+        built ? hook_style(p1_hook(rc._path)) : Paths.nextstyle(_undec(rc.sty)),
         rc.meta
     )
     return (; p0, p1)
@@ -104,29 +93,16 @@ function path(rc::RouteComponent)
     path.name = rc.name
     path.metadata = rc.meta
     # Routing can insert waypoints, so pass copies to leave the planned route unchanged
-    if length(rc.sty) == 1
-        route!(
-            path,
-            r.p1,
-            r.α1,
-            r.rule,
-            _undec(rc.sty[1]);
-            waypoints=copy(r.waypoints),
-            waydirs=copy(r.waydirs)
-        )
-        redecorate!(path, rc.sty[1]) # apply decorations
-    else # Vector of styles for each segment
-        route!(
-            path,
-            r.p1,
-            r.α1,
-            r.rule,
-            _undec.(rc.sty);
-            waypoints=copy(r.waypoints),
-            waydirs=copy(r.waydirs)
-        )
-        redecorate!.(Ref(path), rc.sty)
-    end
+    route!(
+        path,
+        r.p1,
+        r.α1,
+        r.rule,
+        _undec(rc.sty);
+        waypoints=copy(r.waypoints),
+        waydirs=copy(r.waydirs)
+    )
+    redecorate!(path, rc.sty) # apply decorations
 
     return rc._path
 end
@@ -195,7 +171,7 @@ route!(
     route!(g::SchematicGraph, rule::RouteRule,
         nodehook1::Pair{ComponentNode,Symbol}, nodehook2::Pair{ComponentNode,Symbol},
         sty, meta;
-        waypoints=[], waydirs=[], global_waypoints=false,
+        waypoints=[], waydirs=[], global_waypoints=true,
         name=uniquename("r_\$(component(nodehook1.first).name)_\$(component(nodehook2.first).name)"),
         kwargs...)
     route!(g::SchematicGraph, rule::RouteRule, node1::ComponentNode, nodehook2::Pair{ComponentNode,Symbol}, sty, meta; kwargs...)
@@ -212,9 +188,10 @@ If one or both hook symbols are not specified, then `matching_hook` or `matching
 will be used to attempt to automatically find the correct hook or hooks.
 
 The route will have start and endpoints at the origin until a method like `plan!` is called.
-`waypoints` and `waydirs` are in route-local coordinates where the origin is the route start
-and the x-axis is the route's initial direction (unless `global_waypoints` is `true`, in which
-case they are in global coordinates of the parent `Schematic`), and `rule` determines how they will be used.
+`waypoints` and `waydirs` are in global coordinates of the parent `Schematic` (unless
+`global_waypoints` is `false`, in which case they are in route-local coordinates where the
+origin is the route start and the x-axis is the route's initial direction),
+and `rule` determines how they will be used.
 
 Additional keyword arguments will become vertex properties for the `RouteComponent`'s node.
 
@@ -229,7 +206,7 @@ function route!(
     meta;
     waypoints=[],
     waydirs=[],
-    global_waypoints=false,
+    global_waypoints=true,
     name=uniquename(
         "r_$(component(nodehook1.first).name)_$(component(nodehook2.first).name)"
     ),
@@ -261,12 +238,11 @@ function attach!(
     r::RouteComponent,
     c::CoordSysRef,
     t::Coordinate;
-    location::Union{Symbol, Int}=:center,
+    location::Symbol=:center,
     mark_dirty=true
 )
     mark_dirty && empty!(r._path)
-    return r.sty[1] =
-        Paths.decorate(r.sty[1], eltype(r.r), t, Paths.attach_location(location), c)
+    return r.sty = Paths.decorate(r.sty, eltype(r.r), t, Paths.attach_location(location), c)
 end
 
 function attach!(r::RouteComponent, c::CoordSysRef, t; location=:center, mark_dirty=true)

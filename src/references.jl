@@ -40,10 +40,10 @@ Base.convert(::Type{StructureReference{S}}, x::StructureReference) where {S} =
     convert(GeometryReference{S}, x)
 
 """
-    StructureReference(x::GeometryStructure{S}; kwargs...) where {S <: Coordinate}
-    StructureReference(x::GeometryStructure{S}, origin::Point{T}; kwargs...) where
-        {S <: Coordinate, T <: Coordinate}
-    StructureReference(x, origin::Point{T}; kwargs...) where {T <: Coordinate}
+    StructureReference(x::GeometryStructure{S}, origin::Point{T}=zero(Point{S});
+        xrefl=false,
+        mag=1.0, 
+        rot=0.0) where {S <: Coordinate, T <: Coordinate}
 
 Convenience constructor for `StructureReference{float(T), typeof(x)}`.
 
@@ -52,9 +52,6 @@ Keyword arguments:
   - `xrefl`: `true` to reflect across the x-axis
   - `mag`: magnification factor
   - `rot`: rotation angle
-
-Other spellings of these keywords (such as `mirror`, `zoom`, or `angle`) are deprecated
-and will be removed in DeviceLayout.jl 2.0.
 """
 function StructureReference(
     x::GeometryStructure{S},
@@ -150,10 +147,14 @@ function Base.show(io::IO, x::ArrayReference)
 end
 
 """
-    ArrayReference(x::GeometryStructure{S}; kwargs...) where {S <: Coordinate}
-    ArrayReference(x::GeometryStructure{S}, origin::Point{T}; kwargs...) where
-        {S <: Coordinate, T <: Coordinate}
-    ArrayReference(x, origin::Point{T}; kwargs...) where {T <: Coordinate}
+    ArrayReference(x::GeometryStructure{S}, origin::Point{T}=zero(Point{S}); 
+        dc=zero(Point{T}),
+        dr=zero(Point{T}),
+        nc=1,
+        nr=1,
+        xrefl=false,
+        mag=1.0,
+        rot=0.0) where {S <: Coordinate, T <: Coordinate}
 
 Construct a `ArrayReference{float(T),typeof(x)}` object.
 
@@ -169,9 +170,6 @@ Keyword arguments:
   - `xrefl`: `true` to reflect across the x-axis
   - `mag`: magnification factor
   - `rot`: rotation angle
-
-Other spellings of these keywords (such as `mirror`, `zoom`, `angle`, `deltacol`, or `ncols`)
-are deprecated and will be removed in DeviceLayout.jl 2.0.
 """
 function ArrayReference(
     x::GeometryStructure{S},
@@ -432,7 +430,8 @@ flat_elements(geom_layer::Pair{<:Union{GeometryStructure, GeometryReference}}) =
 
 ### Creating references
 """
-    sref(x::GeometryStructure{T}, origin=zero(Point{T}); kwargs...)
+    sref(x::GeometryStructure{T}, origin=zero(Point{T}); xrefl=false, mag=1.0, rot=0.0)
+    sref(x::GeometryStructure{T}, f::Transformation; kwargs...)
 
 Convenience constructor for `StructureReference{float(T), typeof(x)}`.
 
@@ -442,17 +441,18 @@ Keyword arguments:
   - `mag`: magnification factor
   - `rot`: rotation angle
 
-Other spellings of these keywords (such as `mirror`, `zoom`, or `angle`) are deprecated
-and will be removed in DeviceLayout.jl 2.0.
+A reference can also be constructed with `origin, xrefl, mag, rot` defined by a
+transformation, with keyword arguments still available as optional overrides.
 """
 function sref(
     x::GeometryStructure{S},
     origin::Point{T}=zero(Point{S});
-    kwargs...
+    xrefl=false,
+    mag=1.0,
+    rot=0.0
 ) where {S, T}
     dimension(S) != dimension(T) && throw(Unitful.DimensionError(oneunit(S), oneunit(T)))
-    vals = sref_transform_values(origin; kwargs...)
-    return StructureReference{float(T), typeof(x)}(x, vals...)
+    return StructureReference{float(T), typeof(x)}(x, float(origin), xrefl, mag, rot)
 end
 sref(x::GeometryStructure{S}, f::Transformation; kwargs...) where {S} = sref(
     x,
@@ -463,53 +463,17 @@ sref(x::GeometryStructure{S}, f::Transformation; kwargs...) where {S} = sref(
     kwargs...
 )
 
-function sref_transform_values(origin::Point{T}; kwargs...) where {T <: Coordinate}
-    xrefl = _ref_keyword(kwargs, :xrefl, XREFL_SYNONYMS, false)
-    mag = _ref_keyword(kwargs, :mag, MAG_SYNONYMS, 1.0)
-    rot = _ref_keyword(kwargs, :rot, ROT_SYNONYMS, 0.0)
-    return float(origin), xrefl, mag, rot
-end
-
-# Deprecated keyword synonyms for reference constructors. If several spellings of one
-# keyword are given, the canonical one wins, then the first synonym listed.
-const XREFL_SYNONYMS = (:xreflection, :refl, :reflect, :xreflect, :xmirror, :mirror)
-const MAG_SYNONYMS = (:magnification, :magnify, :zoom, :scale)
-const ROT_SYNONYMS = (:rotation, :rotate, :angle)
-const DC_SYNONYMS = (
-    :deltacol,
-    :dcol,
-    :vcol,
-    :colv,
-    :colvec,
-    :colvector,
-    :columnv,
-    :columnvec,
-    :columnvector
-)
-const DR_SYNONYMS = (:deltarow, :drow, :vrow, :rv, :rowvec, :rowvector)
-const NC_SYNONYMS = (:numcols, :numcol, :ncols, :ncol, :col)
-const NR_SYNONYMS = (:numrows, :numrow, :nrows, :nrow, :row)
-
-# Reads `kwargs` directly rather than copying it into a `Dict`: references are constructed
-# this way every time one is transformed, including once per reference in `flatten`
-function _ref_keyword(kwargs, canonical, synonyms, default)
-    haskey(kwargs, canonical) && return kwargs[canonical]
-    for k in synonyms
-        if haskey(kwargs, k)
-            Base.depwarn(
-                "Reference keyword `$k` is deprecated and will be removed in " *
-                "DeviceLayout.jl 2.0. Use `$canonical` instead.",
-                :sref
-            )
-            return kwargs[k]
-        end
-    end
-    return default
-end
-
 """
-    aref(x::GeometryStructure{S}, origin::Point{T}=zero(Point{S}); kwargs...) where
-        {S <: Coordinate, T <: Coordinate}
+    aref(x::GeometryStructure{S}, origin::Point{T}=zero(Point{S});
+        dc=zero(Point{T}),
+        dr=zero(Point{T}),
+        nc=1,
+        nr=1,
+        xrefl=false,
+        mag=1.0,
+        rot=0.0
+    ) where {S <: Coordinate, T <: Coordinate}
+    aref(x, f::Transformation; kwargs...)
 
 Construct a `ArrayReference{float(T),typeof(x)}` object.
 
@@ -526,17 +490,22 @@ Keyword arguments:
   - `mag`: magnification factor
   - `rot`: rotation angle
 
-Other spellings of these keywords (such as `mirror`, `zoom`, `angle`, `deltacol`, or `ncols`)
-are deprecated and will be removed in DeviceLayout.jl 2.0.
+A reference can also be constructed with `origin, xrefl, mag, rot` defined by a
+transformation, with keyword arguments still available as optional overrides.
 """
 function aref(
     x::GeometryStructure{S},
     origin::Point{T}=zero(Point{S});
-    kwargs...
+    dc=zero(Point{T}),
+    dr=zero(Point{T}),
+    nc=1,
+    nr=1,
+    xrefl=false,
+    mag=1.0,
+    rot=0.0
 ) where {S, T}
     dimension(S) != dimension(T) && throw(Unitful.DimensionError(oneunit(S), oneunit(T)))
-    vals = aref_transform_values(origin; kwargs...)
-    return ArrayReference{float(T), typeof(x)}(x, vals...)
+    return ArrayReference{float(T), typeof(x)}(x, origin, dc, dr, nc, nr, xrefl, mag, rot)
 end
 aref(x::GeometryStructure{S}, f::Transformation; kwargs...) where {S} = aref(
     x,
@@ -548,11 +517,11 @@ aref(x::GeometryStructure{S}, f::Transformation; kwargs...) where {S} = aref(
 )
 
 """
-    aref(x, c::AbstractRange, r::AbstractRange; kwargs...)
+    aref(x, c::AbstractRange, r::AbstractRange; xrefl=false, mag=1.0, rot=0.0)
 
 Construct an `ArrayReference` based on ranges (probably `LinRange` or
 `StepRangeLen`). `c` specifies column coordinates and `r` for the rows. Pairs from
-`c` and `r` specify the origins of the repeated cells. The extrema of the ranges
+`c` and `r` specify the origins of the repeated structures. The extrema of the ranges
 therefore do not specify the extrema of the resulting `ArrayReference`'s bounding box;
 some care is required.
 
@@ -561,13 +530,9 @@ Keyword arguments:
   - `xrefl`: `true` to reflect across the x-axis
   - `mag`: magnification factor
   - `rot`: rotation angle
-
-Other spellings of these keywords (such as `mirror`, `zoom`, or `angle`) are deprecated
-and will be removed in DeviceLayout.jl 2.0.
 """
-function aref(x, c::AbstractRange, r::AbstractRange; kwargs...)
+function aref(x, c::AbstractRange, r::AbstractRange; xrefl=false, mag=1.0, rot=0.0)
     origin = Point(first(c), first(r))
-    _, xrefl, mag, rot = sref_transform_values(origin; kwargs...)
     T = promote_type(eltype(c), eltype(r))
     return ArrayReference{float(T), typeof(x)}(
         x,
@@ -580,15 +545,6 @@ function aref(x, c::AbstractRange, r::AbstractRange; kwargs...)
         mag,
         rot
     )
-end
-
-function aref_transform_values(origin::Point{T}; kwargs...) where {T <: Coordinate}
-    _, xrefl, mag, rot = sref_transform_values(origin; kwargs...)
-    dc = _ref_keyword(kwargs, :dc, DC_SYNONYMS, Point(zero(T), zero(T)))
-    dr = _ref_keyword(kwargs, :dr, DR_SYNONYMS, Point(zero(T), zero(T)))
-    c = _ref_keyword(kwargs, :nc, NC_SYNONYMS, 1)
-    r = _ref_keyword(kwargs, :nr, NR_SYNONYMS, 1)
-    return (origin, dc, dr, c, r, xrefl, mag, rot)
 end
 
 #################

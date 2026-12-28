@@ -3,9 +3,16 @@ function coarse_and_fine_autofill()
     cs = CoordinateSystem("autofill_bench", nm)
     pa = Path(nm)
     pa.metadata = SemanticMeta(:metal_negative)
-    bspline!(pa, [Point(1000μm, 1000μm)], 90°, Paths.SimpleCPW(10μm, 6μm))
+    # The 1.x default speed, so that comparisons with `main` measure the same geometry
+    bspline!(
+        pa,
+        [Point(1000μm, 1000μm)],
+        90°,
+        Paths.SimpleCPW(10μm, 6μm);
+        endpoints_speed=2500μm
+    )
     meander!(pa, 6000μm, 500μm, 200μm, -180°)
-    bspline!(pa, [Point(4000μm, 0μm)], 0°)
+    bspline!(pa, [Point(4000μm, 0μm)], 0°; endpoints_speed=2500μm)
     # Place two copies of paths, one rotated
     addref!(cs, pa)
     addref!(cs, pa, Point(-500μm, 0μm), rot=90°)

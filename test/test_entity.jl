@@ -211,13 +211,14 @@
                       outer_delta * Point(cos(final_direction), sin(final_direction))
 
                 termination_halo_polys = pathtopolys(termination_halo_node)
-                halo_curves = reduce(
-                    vcat,
-                    [
-                        poly.curves for
-                        poly in termination_halo_polys if hasproperty(poly, :curves)
-                    ]
-                )
+                # The node can lower to regions (a compound of the end segment and the
+                # termination), whose loops carry the curves
+                halo_loops = [
+                    loop for poly in vcat(termination_halo_polys) for loop in
+                    (poly isa CurvilinearRegion ? [poly.exterior; poly.holes] : [poly]) if
+                    hasproperty(loop, :curves)
+                ]
+                halo_curves = reduce(vcat, [loop.curves for loop in halo_loops])
                 @test !isempty(halo_curves)
                 @test all(curve -> curve isa Paths.ConstantOffset, halo_curves)
                 @test !any(curve -> curve isa Paths.GeneralOffset, halo_curves)

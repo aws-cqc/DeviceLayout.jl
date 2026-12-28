@@ -24,9 +24,6 @@ Optional pieces:
 - **Revise** in your default environment (`] add Revise`), which can be imported before
   a package under development to automatically reload changed code without restarting Julia.
 - **VS Code Julia extension** if you want the Testing sidebar (see below).
-- **Python + ezdxf** for the deprecated DXF export and its test: `pip install -r requirements.txt`.
-  The test calls `python3` from `PATH`; without ezdxf, the "DXF export" testset in the
-  "Deprecations" test item fails. Everything else works without Python.
 
 Reviewers who just want to try a branch can `] add DeviceLayout#branch-name` for a branch on
 the main repository, or `] add https://github.com/<user>/DeviceLayout.jl#branch-name` for a
@@ -100,9 +97,10 @@ operations: they check laws such as "`union2d` is commutative" on inputs generat
 [Supposition.jl](https://github.com/Seelengrab/Supposition.jl). In the regular suite they run
 at a fixed seed with 50 inputs per check, so they are deterministic; the environment variables
 `GEOMLAWS_SEED` and `GEOMLAWS_EXAMPLES` change that, and a weekly workflow runs them with fresh
-seeds and 2000 inputs per check. If you change clipping, offsetting, keyhole cuts, or halos,
-run them with `filter=ti -> :geomlaws in ti.tags`. `test/laws/README.md` describes every law,
-what a pass does and doesn't establish, the known failures, and how to reproduce a failure.
+seeds and 2000 inputs per check. If you change clipping, offsetting, keyhole cuts, halos, or
+how `pathtopolys` lowers path nodes, run them with `filter=ti -> :geomlaws in ti.tags`.
+`test/laws/README.md` describes every law, what a pass does and doesn't establish, the known
+failures, and how to reproduce a failure.
 
 ### [Writing tests](@id dev-writing-tests)
 

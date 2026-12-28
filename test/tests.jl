@@ -876,6 +876,8 @@ end
 
 @testitem "Backends" setup = [CommonTestSetup] begin
     @testset "GDS format" begin
+        @test GDSWriterOptions().rename_duplicates
+
         s1 = Cell("sub1", nm)
         render!(s1, Rectangle(10μm, 10μm), GDSMeta(1, 0))
         s2 = Cell("sub2", nm)
@@ -903,11 +905,19 @@ end
         @test length(elements(cells["main"])) == 1
         rm(path, force=true)
 
-        # Warns for duplicate cell names
+        # Duplicate cell names are auto-renamed by default
         dup = Cell("top", nm)
         push!(dup.refs, sref(main))
         push!(dup.refs, sref(Cell("main", nm)))
-        @test_logs (:warn, r"Duplicate cell name") save(joinpath(tdir, "dup.gds"), dup)
+        @test_logs (:info, r"Renamed duplicate cell") save(joinpath(tdir, "dup.gds"), dup)
+
+        # With rename_duplicates=false, warns for duplicate cell names
+        no_rename_opts = GDSWriterOptions(rename_duplicates=false)
+        @test_logs (:warn, r"Duplicate cell name") save(
+            joinpath(tdir, "dup.gds"),
+            dup;
+            options=no_rename_opts
+        )
         # Even if the duplicate is buried in a path attachment
         dup_cs = CoordinateSystem("top", nm)
         push!(dup_cs.refs, sref(CoordinateSystem("dup", nm)))
@@ -918,12 +928,20 @@ end
         attach!(p_dup, sref(att_cs), 50μm)
         render!(dup_cs, p_dup, GDSMeta(0))
         dup = Cell(dup_cs, nm)
-        @test_logs (:warn, r"Duplicate cell name") save(joinpath(tdir, "dup.gds"), dup)
+        @test_logs (:warn, r"Duplicate cell name") save(
+            joinpath(tdir, "dup.gds"),
+            dup;
+            options=no_rename_opts
+        )
         # Case insensitive
         dup = Cell("top", nm)
         push!(dup.refs, sref(main))
         push!(dup.refs, sref(Cell("Main", nm)))
-        @test_logs (:warn, r"Duplicate cell name") save(joinpath(tdir, "dup.gds"), dup)
+        @test_logs (:warn, r"Duplicate cell name") save(
+            joinpath(tdir, "dup.gds"),
+            dup;
+            options=no_rename_opts
+        )
 
         # rename_duplicates=true: auto-rename exact duplicates
         rename_opts = GDSWriterOptions(rename_duplicates=true)

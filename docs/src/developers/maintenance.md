@@ -68,7 +68,7 @@ Workflows live in `.github/workflows/`.
 
 | Workflow | Trigger | What it does |
 |---|---|---|
-| `CI.yml` | push to `main`, tags, PRs, manual | `julia-format` job runs `scripts/format.jl check`; then a `test` matrix over Julia versions and test shards (see `test/shards.jl`) runs `Pkg.test()` with `DL_TEST_SHARD` set to the shard, and uploads each shard's coverage to Codecov. Pull requests run only the oldest supported version and the latest release. Installs Python + `requirements.txt` for the DXF test. `pre` entries in the matrix are `continue-on-error`. |
+| `CI.yml` | push to `main`, tags, PRs, manual | `julia-format` job runs `scripts/format.jl check`; then a `test` matrix over Julia versions and test shards (see `test/shards.jl`) runs `Pkg.test()` with `DL_TEST_SHARD` set to the shard, and uploads each shard's coverage to Codecov. Pull requests run only the oldest supported version and the latest release. `pre` entries in the matrix are `continue-on-error`. |
 | `Documentation.yml` | push to `main`, tags, PRs | Builds docs with Julia 1.10 and deploys via `deploydocs` (`push_preview=true` for PR previews). Uploads `docs/build/` as an artifact for 7 days. |
 | `Docs-Cleanup.yml` | PR closed | Removes `previews/PR<n>` from the `gh-pages` branch and squashes its history. |
 | `TagBot.yml` | comment by `JuliaTagBot`, manual | Creates the GitHub release after a version is registered in General. |
