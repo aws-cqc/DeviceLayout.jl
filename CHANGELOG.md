@@ -6,6 +6,8 @@ The format of this changelog is based on
 
 ## Unreleased
 
+## 1.25.0 (2026-12-28)
+
 ### Added
 
   - `SolidModels.import_solid!(sm, filename, transforms; ...)` reads a file once and places a
