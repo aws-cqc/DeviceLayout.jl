@@ -37,6 +37,7 @@ The format of this changelog is based on
   - `rounded` keyword for rendering `Ellipse` to `SolidModel` (deprecated in 1.6.0 in favor of `Δθ`)
   - `cliptree` (deprecated in 1.13.0 in favor of `clip(...).tree`)
   - `circle` (deprecated in 1.6.0 in favor of `Circle` or `circle_polygon`)
+  - `cell` (deprecated in 1.25.0 in favor of `structure`)
   - `layers` (deprecated in favor of `gdslayers`)
   - `ExamplePDK.filter_params` (use `SchematicDrivenLayout.filter_parameters`)
   - DXF export (`save("file.dxf", c, python)`) (deprecated in favor of saving to GDS and converting with an external tool such as KLayout)
