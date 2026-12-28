@@ -6,7 +6,8 @@
 # loudly here and prompts an update. Generated inputs are synthetic by construction;
 # nothing here derives from a design corpus.
 
-@testitem "GeomLaws ledger" setup = [CommonTestSetup, LawsSetup] tags = [:geomlaws] begin
+@testitem "GeomLaws ledger" setup = [CommonTestSetup, LawsSetup, CurvedLawsSetup] tags =
+    [:geomlaws] begin
     # L1 — Integer-lattice polygon vanishes under the identity union.
     # Found by: B3 self-union (Clipper1); O1 zero offset (Clipper2).
     # Class: kernel finding. A valid counterclockwise triangle of area 2 is dropped
@@ -861,5 +862,208 @@
         outline = Polygon(only(u.tree.children).contour)
         cp2 = difference2d(outline, pieces)
         @test first(region_within(cp2, difference2d(outline, u), 1))
+    end
+
+    # L21 — A curve piece was dropped when the other curve at its cut was cut through one of
+    # its discretization points.
+    # Found by: C3 on random circle pairs. Class: curve recovery, a missed recovery (the
+    # result was right, as a polyline). Circle B is centered on a diagonal of circle A, so
+    # the circles cross exactly at the 45° discretization point of one of B's quarter arcs.
+    # That point is outside A's discretization, so the kernel keeps it, and its cut vertex
+    # is 0.9 nm along B's next chord, where the chord crosses A's. B's piece reaches the
+    # crossing first, at its own point, and absorbs the cut vertex. A's piece then ends at
+    # the same place, and `_place_piece!` checked it against the vertex before it, which is
+    # that point, inside B's piece: within the constructor's 1 pm, so A's piece was rejected
+    # as a sliver. The same happened on the other side, and the quarter arc of A that runs
+    # through B stayed polyline in `union2d_curved`, though both its pieces outside B are
+    # clear of B. `difference2d_curved` recovered them. Fixed: `_place_piece!` checks a
+    # piece's anchors against their neighbors in the contour as built, without the vertices
+    # inside curves placed already, and a piece rejected before the other piece at its cut
+    # is placed is tried again; kept as a regression.
+    @testset "> L21 piece dropped beside a cut through a discretization point (fixed)" begin
+        A = DeviceLayout.Circle(Point(0.5, -0.5), 2.25)
+        B = DeviceLayout.Circle(Point(2.0, -2.0), 0.75)
+        report = Tuple[]
+        DeviceLayout.union2d_curved(A, B; report)
+        # Only B's arc inside A is gone; A's arc through B comes back in two pieces.
+        @test count(e -> e[1] === :clipped, report) == 1
+        @test count(e -> e[1] === :partial, report) == 4
+        report = Tuple[]
+        DeviceLayout.difference2d_curved(A, B; report)
+        @test count(e -> e[1] === :clipped, report) == 1
+    end
+
+    # L22 — Where two circles touch, inside or outside each other, recovering the pieces of
+    # both can make the result cross itself.
+    # Found by: C7's crossing check on tangent circle pairs. Class: curve
+    # recovery, an invalid result (the plain result is valid, and the region is right to
+    # within recovery's band), accepted as a known limit; C7 skips its crossing check where
+    # arcs touch (`curves_touch`). B lies inside A and touches it at T, at the bottom. The
+    # discretizations of A and B cross twice near T, 0.9 nm apart.
+    # Recovery extends the pieces at one crossing to the true tangent point T, beyond the
+    # other crossing, where A's other piece starts at its last surviving point, so the two
+    # pieces of A overlap for 21 nm and the straight edge between them crosses them.
+    @testset "> L22 result crosses itself where circles touch" begin
+        A = curved_operand(DeviceLayout.Circle(Point(0.0, -0.75), 4.5))
+        B = curved_operand(
+            DeviceLayout.Circle(Point(-0.24414765810443953, -4.241474175909385), 1.0)
+        )
+        plain = togrid(curved_plain(difference2d, A, B))
+        @test all(v -> is_simple_exact(v; weak=true), plain)
+        regions = DeviceLayout.difference2d_curved(A, B)
+        @test first(region_within(curved_grid(regions), plain, CURVE_ATOL + 2))
+        @test_broken all(v -> is_simple_exact(v; weak=true), curved_grid(regions))
+        @test !curved_result_simple(regions)
+        @test valid_curved_result(regions)
+        @test valid_curved_result(DeviceLayout.difference2d_curved(A, B; partial=false))
+        @test curves_touch(A, B)
+        # Circles that overlap by 1 nm from outside cross the same way.
+        A = curved_operand(DeviceLayout.Circle(Point(-1.75, 1.5), 4.0))
+        B = curved_operand(
+            DeviceLayout.Circle(Point(2.9924916605494705, 1.2514565438022598), 0.75)
+        )
+        @test !curved_result_simple(DeviceLayout.union2d_curved(A, B))
+        @test curves_touch(A, B)
+        # 10 nm apart, they don't touch.
+        B = curved_operand(DeviceLayout.Circle(Point(-1.75 + 4.76, 1.5), 0.75))
+        @test !curves_touch(A, B)
+        # A sliver whose loop crosses itself, here a bowtie of four points, has no winding,
+        # so where arcs touch C7 checks neither its crossing nor its winding.
+        c = Point(-1.1855513579690378, 0.8110710307457385)
+        A = curved_operand(DeviceLayout.Circle(c, 0.7001947561154885))
+        u = Point(cos(5.970950426703363), sin(5.970950426703363))
+        B = curved_operand(
+            DeviceLayout.Circle(c + 0.6827353764426434 * u, 0.018228538740126678)
+        )
+        regions = DeviceLayout.xor2d_curved(A, B)
+        @test !curved_result_simple(regions)
+        @test valid_curved_result(regions)
+        @test curves_touch(A, B)
+    end
+
+    # L23 — A sliver of the plain result narrower than 1 pm came back as a loop of two
+    # points, or of none, which bounds no area.
+    # Found by: C7, as L22. Class: curve recovery, an invalid result. Where two circles
+    # touch inside each other, `xor2d` returns three slivers along the tangent point, one of
+    # them a triangle with edges of 0.9 to 2.4 pm. The CurvilinearPolygon constructor merges
+    # vertices within 1 pm, so that triangle became two points, with or without `partial`; a
+    # smaller triangle could become an empty loop, the `NoRender` sentinel. `to_polygons`
+    # then gave a two-point polygon, and OpenCASCADE can't make a wire from it. Fixed: such
+    # a loop is left out of the result; kept as a regression.
+    @testset "> L23 two-point loop from a pm sliver (fixed)" begin
+        A = curved_operand(DeviceLayout.Circle(Point(0.25, 0.75), 5.0))
+        B = curved_operand(
+            DeviceLayout.Circle(Point(-1.8211359202679902, 1.6291450391008668), 2.75)
+        )
+        @test count(v -> length(v) == 3, togrid(curved_plain(xor2d, A, B))) == 3
+        for partial in (true, false)
+            regions = DeviceLayout.xor2d_curved(A, B; partial)
+            @test all(r -> length(r.exterior.p) >= 3, regions)
+        end
+        A = curved_operand(DeviceLayout.Circle(Point(-2.0, -0.75), 1.25))
+        B = curved_operand(
+            DeviceLayout.Circle(Point(-1.8454915028125263, -1.2255282581475768), 0.75)
+        )
+        for partial in (true, false)
+            regions = DeviceLayout.xor2d_curved(A, B; partial)
+            @test all(r -> !isempty(r.exterior.p), regions)
+        end
+    end
+
+    # L24 — A recovered piece too flat to discretize to more than its ends could leave a loop
+    # of two vertices, whose polygon has two points.
+    # Found by: review, on circles of radius 75 and 150 nm; C7 rejects the loop, whose
+    # discretization has two points. Class: curve recovery, an invalid result.
+    # B touches A from inside, and one region of `xor2d` is a sliver 23.6 nm long. Recovery
+    # replaced three of its four vertices by a piece of B's arc with a sagitta of 0.93 nm,
+    # under the 1 nm tolerance, so the loop was two vertices and the piece, and `to_polygons`
+    # gave a two-point polygon. Fixed: such a piece ends at its last surviving point, or stays
+    # polyline where that too would leave two vertices and curves that discretize to their
+    # ends alone; kept as a regression.
+    @testset "> L24 two-point polygon from a flat piece (fixed)" begin
+        A = curved_operand(DeviceLayout.Circle(Point(0.175, 0.0), 0.15))
+        B = curved_operand(
+            DeviceLayout.Circle(Point(0.12114052766776084, -0.05219345974442358), 0.075)
+        )
+        report = Tuple[]
+        regions = DeviceLayout.xor2d_curved(A, B; report)
+        @test valid_curved_result(regions)
+        @test curves_complete(xor2d, A, B, regions, report)
+        # Exactly tangent circles, where the piece ends at its last surviving point.
+        A = curved_operand(DeviceLayout.Circle(Point(-0.75, 2.0), 4.75))
+        B = curved_operand(
+            DeviceLayout.Circle(Point(-0.75, 2.0) + 2.5 * Point(cosd(75), sind(75)), 2.25)
+        )
+        report = Tuple[]
+        regions = DeviceLayout.xor2d_curved(A, B; report)
+        @test valid_curved_result(regions)
+        @test curves_complete(xor2d, A, B, regions, report)
+        # The loop recovery made, which C7 rejects.
+        arc = Paths.Turn(18.1°, 0.075; p0=Point(0.0, 0.0), α0=0.0°)
+        loop = CurvilinearPolygon([Paths.p0(arc), Paths.p1(arc)], [arc], [1])
+        @test length(to_polygons(loop).p) == 2
+        @test !valid_curved_result([CurvilinearRegion(loop)])
+    end
+
+    # L25 — Where two cut curves cross within 1 pm of a discretization point of each, but not
+    # at it, neither piece that ends at the crossing is recovered.
+    # Found by: review, on equal circles mirrored about a discretization point; C3 fails on
+    # them. Class: curve recovery, a missed recovery (the result is right, as a polyline).
+    # Each piece's end is within the constructor's 1 pm of the other curve's point beside
+    # the cut vertex, which is inside the other piece only once that piece is placed. So
+    # `_place_piece!` rejects both, in any order, and all four cut arcs stay polyline.
+    @testset "> L25 pieces that each see the other's point as a sliver" begin
+        A = curved_operand(DeviceLayout.Circle(Point(1.5, 0.0), 4.0))
+        B = curved_operand(DeviceLayout.Circle(Point(4.236162146605351, 0.0), 4.0))
+        report = Tuple[]
+        regions = DeviceLayout.union2d_curved(A, B; report)
+        @test_broken count(e -> e[1] === :partial, report) == 4
+        @test !curves_complete(union2d, A, B, regions, report)
+        @test curved_region_agrees(union2d, A, B, regions)
+    end
+
+    # L26 — A piece extended to its cut could end within 1 pm of the next vertex, and was
+    # then dropped whole.
+    # Found by: C3 at exact internal tangency (`:tangent_in`, k = 0), about 1 draw in 2,000.
+    # Class: curve recovery, a missed recovery (the result was right, as a polyline). Where
+    # two circles touch, the cuts on either side of the tangent point are close together,
+    # and the extended end of one of B's pieces landed 0.07 pm from the vertex after it, so
+    # `_sliver_free` rejected the piece, and 9 chords of B's arc stayed straight. Fixed: a
+    # piece rejected with its extensions is tried once more without them, ending at its last
+    # surviving point. The regression test is "a piece whose cut lands beside the next
+    # vertex" in test_curve_recovery.jl.
+    @testset "> L26 piece dropped where its cut lands beside the next vertex (fixed)" begin
+        A = curved_operand(DeviceLayout.Circle(Point(-0.25, 1.5), 4.0))
+        B = curved_operand(
+            DeviceLayout.Circle(
+                Point(-0.25, 1.5) + 2.25 * Point(cosd(310), sind(310)),
+                1.75
+            )
+        )
+        report = Tuple[]
+        regions = DeviceLayout.intersect2d_curved(A, B; report)
+        @test curves_complete(intersect2d, A, B, regions, report)
+    end
+
+    # L27 — Copies of a circle 1 pm apart give a union whose `to_polygons` throws.
+    # Found by: review, with both `partial` values. Class: curve recovery, an invalid result.
+    # The two circles' quarter arcs alternate around the union, each whole, and their ends
+    # are 1 pm apart, at the constructor's merge distance. The constructor merges some of
+    # them, and a curve then ends 1 pm from the vertex it is anchored to, so `to_polygons`
+    # fails its assertion that each curve ends at its vertex. Whole curves are placed with
+    # no check of their anchors' neighbors, unlike pieces (`_sliver_free`). No generator
+    # draws copies this close: `:copy` is exact and `:shifted` moves by 1 nm or more.
+    @testset "> L27 union of circles 1 pm apart can't be discretized" begin
+        A = curved_operand(DeviceLayout.Circle(Point(0.25, -0.5), 1.0))
+        B = curved_operand(DeviceLayout.Circle(Point(0.25 + 1e-6, -0.5), 1.0))
+        for partial in (true, false)
+            regions = DeviceLayout.union2d_curved(A, B; partial)
+            @test_broken try
+                to_polygons(only(regions))
+                true
+            catch
+                false
+            end
+        end
     end
 end
