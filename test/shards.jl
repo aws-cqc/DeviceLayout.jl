@@ -16,8 +16,9 @@
 # suite with `Pkg.test()`: the summary lists the time of each file.
 const TEST_FILE_SECONDS = Dict(
     "laws/test_boolean.jl" => 84,
+    "laws/test_curved.jl" => 65,
     "laws/test_fixtures.jl" => 15,
-    "laws/test_ledger.jl" => 9,
+    "laws/test_ledger.jl" => 16,
     "laws/test_offset.jl" => 46,
     "laws/test_oracle_regressions.jl" => 6,
     "laws/test_transform.jl" => 26,

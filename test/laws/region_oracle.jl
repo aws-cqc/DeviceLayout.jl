@@ -109,6 +109,17 @@ function box_gap2((a, b, _), pts)
     return gap
 end
 
+# Float64 bounding box (xmin, xmax, ymin, ymax) of a segment or a cell. Converting the
+# rational coordinates rounds them, by far less than the slack `apart` is given.
+function float_box(pts)
+    xs, ys = (Float64(p[1]) for p in pts), (Float64(p[2]) for p in pts)
+    return (minimum(xs), maximum(xs), minimum(ys), maximum(ys))
+end
+# Boxes more than `slack` apart in x or in y: then their exact gap exceeds `slack` too,
+# so with `slack` at least the tolerance, `box_gap2` would reject the edge anyway.
+apart(e, c, slack) =
+    e[1] - c[2] > slack || c[1] - e[2] > slack || e[3] - c[4] > slack || c[3] - e[4] > slack
+
 # A capsule (segment plus a closed radius-r disk) is convex. If it contains every
 # vertex of a convex cell, it contains the entire cell. Different capsules covering
 # different vertices do NOT suffice; subdivision either proves coverage, finds a
@@ -165,6 +176,11 @@ function region_certificate(
     end
     edges, xs = arrangement
     r² = BigInt(tol)^2
+    # A cell needs only the edges near it as capsules. The exact bounding-box test below
+    # finds them, but costs a few dozen rational operations per edge for every cell, so
+    # a Float64 box test discards the far edges first.
+    boxes = [float_box((a, b)) for (a, b, _) in edges]
+    slack = tol + 1 + 1e-9 * maximum(b -> maximum(abs, b), boxes; init=0.0)
     for i = 1:(length(xs) - 1)
         spend!(remaining, 1 + length(edges)) || return (false, :inconclusive)
         lo, hi = xs[i], xs[i + 1]
@@ -184,7 +200,12 @@ function region_certificate(
             # Only edges within tol of the cell can cover any part of it; the
             # bounding-box gap is a lower bound on the distance, so this keeps a
             # superset of the candidates and leaves the verdict unchanged.
-            near = filter(g -> box_gap2(g, (a, b, c, d)) <= r², edges)
+            cell = (a, b, c, d)
+            cell_box = float_box(cell)
+            near = [
+                g for (g, box) in zip(edges, boxes) if
+                !apart(box, cell_box, slack) && box_gap2(g, cell) <= r²
+            ]
             # Bisect across the narrow direction first: on the fm lattice a rounding
             # sliver can be 1e11 times longer than it is wide. Longest-edge recursion
             # alone spends its depth budget before separating the two boundary bands.
