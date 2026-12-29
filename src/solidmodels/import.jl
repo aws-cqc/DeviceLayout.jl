@@ -564,9 +564,12 @@ end
 
 # Where an entity is and how big: the center of mass and the mass (length, area, or volume),
 # or a vertex's coordinates and zero.
-_entity_signature((d, t)) =
-    d == 0 ? (gmsh.model.getValue(0, t, Float64[]), 0.0) :
-    (gmsh.model.occ.getCenterOfMass(d, t), gmsh.model.occ.getMass(d, t))
+_entity_signature((d, t))::Tuple{NTuple{3, Float64}, Float64} =
+    d == 0 ? (Tuple(gmsh.model.getValue(0, t, Float64[])), 0.0) :
+    (Tuple(gmsh.model.occ.getCenterOfMass(d, t)), gmsh.model.occ.getMass(d, t))
+# Whether two signatures describe the same geometry. Centers agree within `tol`; masses within
+# √eps, relative but at least √eps absolute, so that zero-size entities compare equal up to
+# noise.
 _same_signature((c1, m1), (c2, m2), tol) =
     maximum(abs.(c1 .- c2)) <= tol && abs(m1 - m2) <= sqrt(eps()) * (1 + abs(m2))
 

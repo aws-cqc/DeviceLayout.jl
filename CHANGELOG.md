@@ -83,6 +83,9 @@ The format of this changelog is based on
   - Planning a schematic more than once no longer moves a route with route-local waypoints.
   - Splitting a segment at an attachment on one of its overlays no longer duplicates the
     attachment.
+  - `fragment_near!` keeps the physical groups of the pieces of a split B-spline face on the
+    boundary of a fragmented volume, outside the region. They could be dropped from their
+    groups with a warning.
 
 ## 1.25.0 (2026-12-28)
 
