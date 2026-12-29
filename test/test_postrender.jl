@@ -1299,6 +1299,41 @@ end
         @test length(split_pinches([ru])) == 2
         @test length(split_pinches([ru]; atol=0.5nm)) == 1
     end
+
+    @testset "renest_holes gives a hole to the region that contains it" begin
+        # As Clipper can return it: the hole inside `big` attached to `small`, beside it
+        big = region([(0, 0), (100, 0), (100, 100), (0, 100)])
+        hole = contour([(40, 40), (40, 60), (60, 60), (60, 40)])
+        small =
+            CurvilinearRegion(contour([(200, 0), (210, 0), (210, 10), (200, 10)]), [hole])
+        regions = [big, small]
+        out = DeviceLayout.renest_holes(regions)
+        @test regions[2] === small
+        @test only(out[1].holes) === hole
+        @test isempty(out[2].holes)
+        @test material_area(out) ≈ 100^2 - 20^2 + 10^2
+        # Holes inside their exteriors stay
+        nested = CurvilinearRegion(big.exterior, [hole])
+        @test only(DeviceLayout.renest_holes([nested])) === nested
+        # A hole outside every region is reported without naming `split_pinches`
+        lost = CurvilinearRegion(
+            small.exterior,
+            [contour([(300, 0), (300, 10), (310, 10), (310, 0)])]
+        )
+        err = try
+            DeviceLayout.renest_holes([lost])
+        catch e
+            e
+        end
+        @test err isa ArgumentError && startswith(err.msg, "A hole at")
+        # A hole without points, as curve recovery can leave one, encloses nothing
+        empty_hole =
+            CurvilinearRegion(big.exterior, [hole, CurvilinearPolygon(empty(points(hole)))])
+        @test only(only(DeviceLayout.renest_holes([empty_hole])).holes) === hole
+        # So can a region without points, whose holes go to the region containing them
+        empty_region = CurvilinearRegion(CurvilinearPolygon(empty(points(hole))), [hole])
+        @test only(DeviceLayout.renest_holes([big, empty_region])).holes == [hole]
+    end
 end
 
 @testitem "SemanticMeta ordering" setup = [CommonTestSetup] begin

@@ -132,8 +132,8 @@ end
     @test count("`target_sm_typo`", read(joinpath(dir, "kwargs_sm_sch.log"), String)) == 1
     @test count(is_unknown(:target_sm_typo), logs) == 1
 
-    # Each conformal schematic render warns in its own log, and not about the target's
-    # options that `render!` declares
+    # Each conformal schematic render warns in its own log, and not about the options of
+    # `render!` that it takes too or documents as having no effect
     for name in ("kwargs_conformal_sch", "kwargs_conformal_sch_2")
         conformal_logs, _ = Test.collect_test_logs() do
             sch = plan(SchematicGraph(name); log_dir=dir)
@@ -150,6 +150,21 @@ end
         @test count("`conformal_sch_typo`", read(joinpath(dir, "$name.log"), String)) == 1
         @test count(log -> log.level == Logging.Warn, conformal_logs) == 1
     end
+    # but about those it ignores
+    conformal_logs, _ = Test.collect_test_logs() do
+        sch = plan(SchematicGraph("kwargs_conformal_ignored"); log_dir=nothing)
+        place!(sch.coordinate_system, Rectangle(1μm, 1μm), :base)
+        check!(sch)
+        return SolidModels.render_conformal!(
+            SolidModel("kwargs_conformal_ignored"; overwrite=true),
+            sch,
+            SolidModelTarget(tech);
+            postrender_ops=[],
+            zmap=_ -> 5μm
+        )
+    end
+    @test count(is_unknown(:postrender_ops), conformal_logs) == 1
+    @test count(is_unknown(:zmap), conformal_logs) == 1
 
     # Same for the experimental schematic render, which also opens its own log
     exp_target = SolidModelsExperimental.SolidModelTarget(
