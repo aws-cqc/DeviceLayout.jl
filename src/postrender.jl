@@ -979,20 +979,57 @@ function _innermost_container(hole::_PinchPiece, pieces, atol_nm)
 end
 
 # Clipper can attach a hole to an outer contour that doesn't contain it. Give each such hole
-# of a split region to the innermost region of `regions` whose exterior does.
-function _adopt_orphans!(regions::Vector{CurvilinearRegion{T}}, orphans, atol_nm) where {T}
+# of a split region to the innermost region of `regions` whose exterior does. The error is
+# prefixed with `caller`, the function the user called, unless it is `nothing`.
+function _adopt_orphans!(
+    regions::Vector{CurvilinearRegion{T}},
+    orphans,
+    atol_nm;
+    caller="split_pinches"
+) where {T}
     exteriors = [_PinchPiece(r.exterior) for r in regions]
     for h in orphans
         k = _innermost_container(h, exteriors, atol_nm)
         k == 0 && throw(
             ArgumentError(
-                "split_pinches: the hole at $(first(points(h.contour))) lies outside every " *
-                "region; a contour may cross itself"
+                (isnothing(caller) ? "A" : "$caller: the") *
+                " hole at $(first(points(h.contour))) lies outside every region; a " *
+                "contour may cross itself"
             )
         )
         regions[k] =
             CurvilinearRegion{T}(regions[k].exterior, vcat(regions[k].holes, [h.contour]))
     end
+end
+
+# Clipper can attach a hole to an outer contour that doesn't contain it, so each hole of a
+# region of `regions`, the output of one boolean operation, whose exterior doesn't contain
+# it is given to the innermost region that does, as `split_pinches` does for the regions it
+# splits.
+function renest_holes(
+    regions::AbstractVector{<:CurvilinearRegion};
+    atol=2 * onenanometer(coordinatetype(regions))
+)
+    T = coordinatetype(regions)
+    out = collect(CurvilinearRegion{T}, regions)
+    atol_nm = _nm(atol)
+    orphans = _PinchPiece{T}[]
+    for (i, r) in enumerate(out)
+        isempty(r.holes) && continue
+        # Curve recovery can leave a hole without points, which encloses nothing
+        nonempty = filter(h -> !isempty(points(h)), r.holes)
+        exterior = _PinchPiece(r.exterior)
+        holes = _PinchPiece.(nonempty)
+        inside = [_piece_inside(h, exterior, atol_nm) for h in holes]
+        all(inside) && length(nonempty) == length(r.holes) && continue
+        append!(orphans, holes[.!inside])
+        out[i] = CurvilinearRegion{T}(r.exterior, nonempty[inside])
+    end
+    # Curve recovery can leave an exterior without points too, which contains no hole, so
+    # the holes of its region are orphans
+    filter!(r -> !isempty(points(r.exterior)), out)
+    isempty(orphans) || _adopt_orphans!(out, orphans, atol_nm; caller=nothing)
+    return out
 end
 
 """

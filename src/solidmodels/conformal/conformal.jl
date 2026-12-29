@@ -80,6 +80,19 @@ import DeviceLayout.Polygons: center, r1, r2, angle, iscircle
 import Unitful: ustrip, Length, @u_str, °
 import SpatialIndexing
 import SpatialIndexing: RTree
+import DeviceLayout:
+    bounds,
+    difference2d,
+    difference2d_curved,
+    intersect2d,
+    intersect2d_curved,
+    onemicron,
+    renest_holes,
+    split_pinches,
+    split_t_junctions!,
+    to_polygons,
+    union2d_curved
+using ..SolidModels: PointsCache
 
 export render_conformal!, ConformalRenderContext, add_conformal_loop!
 
@@ -981,5 +994,7 @@ function render_conformal!(
         kwargs...
     )
 end
+
+include("slabs.jl")
 
 end # module ConformalRender

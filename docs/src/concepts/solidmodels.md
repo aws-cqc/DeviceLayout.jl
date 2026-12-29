@@ -110,27 +110,50 @@ render_conformal!(sm, schematic, target)
 ```
 
 !!! warning "Experimental API"
-    The schematic-level method, the target's `prerender_ops` and their operations are experimental and may change in minor versions, for example as 3D construction is added and as they are harmonized with the [experimental solid-model pipeline](solidmodels_experimental.md). Current limitations:
+    The schematic-level method, the target's `prerender_ops` and their operations are experimental and may change in minor versions, for example as they are harmonized with the [experimental solid-model pipeline](solidmodels_experimental.md). Current limitations:
 
-      - Only 2D geometry is rendered: the target's `retained_physical_groups` of dimension 2, such as the metal, ports and lumped elements, each in the plane at its layer's height.
-      - `postrender_ops`, `post_fragment_ops` and the target's 3D operations (extrusions, `bounding_layers` intersections, bridges) are not run.
+      - Each emitted 2D group of regions and the inputs of each 2D prerender operation lie in one plane, at their layer's height. The boundary of a 3D group lies in several planes, so it is a group of its own, which the 2D operations don't take.
+      - `postrender_ops` and bridges are not run.
       - 1D elements such as wave ports are skipped.
       - `SolidModelComponent` parts are not imported.
       - A curve that a prerender operation cuts, or that an overlapping element of its group crosses, comes out in pieces, each ending where it was cut. A piece that [`recover_curves`](@ref) can't recover, such as one with fewer than two surviving discretization points, comes out as a polyline, where `render!` keeps it a curve. Where two groups share a cut, such as a ground formed by a difference and the union of the shapes it was cut by, each can place the cut vertex differently, up to about one discretization chord apart (see [`recover_curves`](@ref)), which leaves a short edge between them.
-      - The emitted groups must not overlap, as the geometry-level method requires.
 
-The schematic-level method uses the [`SolidModelTarget`](@ref SchematicDrivenLayout.SolidModelTarget)'s layers, levels, indices, rendering options and physical-group names as `render!` does, and converts elements with `to_primitives` as `render!` does. Because each group is emitted once, through the edge cache, the 2D groups are formed before emission, by the target's **`prerender_ops`** rather than its `postrender_ops`:
+The schematic-level method uses the [`SolidModelTarget`](@ref SchematicDrivenLayout.SolidModelTarget)'s layers, levels, indices, technology, rendering options and physical-group names as `render!` does, and converts elements with `to_primitives` as `render!` does. Because each group is emitted once, through the edge cache, the groups are formed before emission, by the target's **`prerender_ops`** rather than its `postrender_ops`. The `ExamplePDK` single-chip target forms its metal, substrate and vacuum with these operations, shown here without the default arguments that the target spells out, or the `remove_object` and `remove_tool` options that drop its intermediate groups:
 
 ```julia
 prerender_ops = [
     ("metal_negative", union_geom2d!, ("metal_negative",)),
     ("metal", difference_geom2d!, ("writeable_area", "metal_negative")),
     ("metal", union_geom2d!, ("metal", "metal_positive")),
-    ("metal", difference_geom2d!, ("metal", "port"))
+    ("metal", difference_geom2d!, ("metal", "port")),
+    ("substrate", combine_groups, ("chip_area_extrusion", 3)),
+    ("vacuum", SolidModels.exclude_groups, ("simulated_area_extrusion", ["substrate"], 3))
 ]
 ```
 
-These operations, [`union_geom2d!`](@ref SchematicDrivenLayout.union_geom2d!) and [`difference_geom2d!`](@ref SchematicDrivenLayout.difference_geom2d!), are authored like the `union_geom!` and `difference_geom!` postrender operations, with the same dimension arguments, vectors of group names, and `remove_object` / `remove_tool` options, but act on 2D region groups, with Clipper booleans that recover the curves, and the pieces of those they cut ([`recover_curves`](@ref)). After them, shared boundaries are noded with [`split_t_junctions!`](@ref), self-touching contours are split with [`split_pinches`](@ref), both at the edge cache's vertex merge tolerance, and the groups are emitted through the geometry-level `render_conformal!`. Mesh sizes are sampled from all the original elements, as `render!` does without `skip_unused_layers`, and the mesh-size callback is installed.
+The operations and the groups they act on, before emission:
+
+  - The 2D operations, [`union_geom2d!`](@ref SchematicDrivenLayout.union_geom2d!) and [`difference_geom2d!`](@ref SchematicDrivenLayout.difference_geom2d!), are authored like the `union_geom!` and `difference_geom!` postrender operations, with the same dimension arguments, vectors of group names, and `remove_object` / `remove_tool` options. They use Clipper booleans that recover the curves, and the pieces of those they cut ([`recover_curves`](@ref)).
+  - Each group that the technology gives a thickness is available as a 3D group `"<group>_extrusion"`, as `render!` names its extrusions, extruded from the plane of each of its elements.
+  - `SolidModels.extrude_z!` as a prerender operation, `("metal_extrusion", SolidModels.extrude_z!, ("metal", 2μm))`, extrudes any 2D group, including one that operations form, such as the metal. It extrudes the group from the plane of each of its elements to a 3D group named after the destination, as `extrude_z!` does in `postrender_ops`.
+  - A 3D group is a set of the pieces into which the model is cut, described below, so the 3D operations form no geometry: `combine_groups` takes the pieces in any of its groups, and [`SolidModels.exclude_groups`](@ref) removes the pieces of other groups, as it removes entities after the fragment pass of `render!`. So [`SolidModels.apply_precedence`](@ref) gives prerender operations too.
+  - `SolidModels.get_boundary` as a prerender operation, `("bump_surface", SolidModels.get_boundary, ("bump_extrusion", 3))`, gives the boundary of a 3D group as a 2D group, as it does in `postrender_ops`: the faces and walls between the group's pieces and the other pieces or the outside of the domain, where they bound a volume. So the surface of a conductor left empty, such as a bump between the chips of a flipchip, can be a group, for a boundary condition.
+
+The model is built from the 3D and 2D groups without 3D Booleans:
+
+  - The domain is the union of the extrusions of the target's `bounding_layers`, or of the extrusions the emitted 3D groups are made of if there are none. It is cut into slabs at the heights of the 2D groups and wherever the domain or an extrusion that an emitted 3D group or boundary refers to starts, ends or changes cross-section, and each slab into pieces by the cross-sections of those extrusions. Each emitted 3D group is the set of pieces its operations choose.
+  - In each plane between slabs, the pieces below and above and the 2D groups in that plane divide the plane into faces, which are emitted through the edge cache. Shared boundaries are noded with [`split_t_junctions!`](@ref), and self-touching contours are split with [`split_pinches`](@ref), both at the edge cache's vertex merge tolerance.
+  - Each wall between two pieces of a slab is a plane, or a ruled surface over a curve, built on the curves that the faces at its bottom and top already have, so a vertex on a wall in one of those planes is added to the other too. Each piece's volume is bounded by the faces and walls it shares with its neighbors.
+
+Which parts of the model are emitted:
+
+  - A piece in no emitted 3D group is left empty if it lies in an extrusion that an emitted 3D group refers to, other than those of the bounding layers, such as a conductor excluded from the vacuum; the faces and walls around it bound its neighbors only, and are in a group only where a 2D group covers them or the boundary of a 3D group, such as the conductor's, includes them. Any other piece in no emitted 3D group, such as one of a vacuum that no operation forms, is an error, unless no 3D group is emitted.
+  - With `bounding_layers`, the 2D groups are clipped to the domain, as `render!` restricts the model to the rendered volume, so a 2D group outside the domain is not emitted. Without them, a 2D group may extend outside the domain, as faces that bound no volume.
+  - The 3D groups may overlap, and so may the 2D groups in one plane. A 2D and a 3D group may have the same name, as physical groups of different dimensions may in `render!`.
+  - With `bounding_layers`, the faces on the boundary of the domain form `"exterior_boundary"` and the domain forms `"rendered_volume"` if they are emitted, as in `render!`.
+  - The model is conformal as built, so `post_fragment_ops` run on it as `render!` runs them after its fragment pass. Use them to make the retained groups disjoint before meshing, with [`SolidModels.exclude_groups`](@ref) or [`SolidModels.apply_precedence`](@ref) on 2D groups, such as the surface of the bumps and the metal it touches. The 2D groups they read are emitted too. Then the groups not retained are removed, and retained groups that still share entities are reported with a warning, as in `render!`.
+
+Mesh sizes are sampled from all the original elements, as `render!` does without `skip_unused_layers`, repeated along the extrusions of the technology and of `extrude_z!` as `render!` does, and the mesh-size callback is installed.
 
 See the [conformal rendering API](@ref api-solidmodels) for the full set of functions and preconditions.
 
