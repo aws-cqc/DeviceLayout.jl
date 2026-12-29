@@ -1509,3 +1509,94 @@ end
         @test all(x -> x[1] == :recovered, report)
     end
 end
+
+@testitem "Curve recovery — partial, a cut through the other curve's discretization point" setup =
+    [CommonTestSetup] begin
+    using DeviceLayout: union2d_curved, difference2d_curved
+    statuses(report) =
+        [count(e -> e[1] === s, report) for s in (:recovered, :partial, :clipped)]
+    # B is centered on a diagonal of A, so the circles cross exactly at the 45°
+    # discretization point of one of B's quarter arcs. B's piece reaches the cut vertex past
+    # that point, and A's piece ends at the same vertex, which the point is within the
+    # duplicate tolerance of, but inside B's piece. A's arc through B comes back in its two
+    # pieces outside B, and only B's arc inside A is lost.
+    A = Circle(Point(0.5, -0.5), 2.25)
+    B = Circle(Point(2.0, -2.0), 0.75)
+    report = []
+    union2d_curved(A, B; report)
+    @test statuses(report) == [4, 4, 1]
+    # Here the piece that ends at such a cut is placed first, before the point beside it is
+    # inside the other piece, and it is placed on a second try.
+    A = Circle(Point(-1.0, -1.5), 4.25)
+    B = Circle(Point(1.5, 0.25), 1.75)
+    report = []
+    regions = difference2d_curved(A, B; report)
+    @test statuses(report) == [4, 4, 1]
+    @test all(e -> e[1] === :clipped || e[3] == 1, report)
+    @test length(only(regions).exterior.curves) == 8
+end
+
+@testitem "Curve recovery — a contour narrower than the duplicate tolerance" setup =
+    [CommonTestSetup] begin
+    using DeviceLayout: xor2d_curved, xor2d
+    using DeviceLayout.Curvilinear: discretize_with_provenance, _normalize_curved_clip_arg
+    # B touches A from inside, and `xor2d` of their discretizations returns three slivers
+    # along the tangent point, one of them a triangle with pm edges. The CurvilinearPolygon
+    # constructor would merge its vertices into a loop of two points, so it is left out. The
+    # far circle comes after it in the clipped result, and the report's contour index for
+    # its arcs follows it.
+    A = Circle(Point(0.25, 0.75), 5.0)
+    far = Circle(Point(-20.0, 0.0), 1.0)
+    B = Circle(Point(-1.8211359202679902, 1.6291450391008668), 2.75)
+    plus = [A, far]
+    discretized(x) =
+        first(discretize_with_provenance(_normalize_curved_clip_arg(x), Float64))
+    @test length(to_polygons(xor2d(discretized(plus), discretized(B)))) == 5
+    for partial in (true, false)
+        report = []
+        regions = xor2d_curved(plus, B; report, partial)
+        @test length(regions) == 4
+        @test all(r -> length(r.exterior.p) >= 3, regions)
+        contours = [c for r in regions for c in (r.exterior, r.holes...)]
+        k = only(findall(c -> length(c.curves) == 4 && c.curves[1].r == 1.0, contours))
+        @test count(e -> e[1] === :recovered && e[3] == k, report) == 4
+    end
+    # A smaller sliver would come back as an empty loop, the `NoRender` sentinel.
+    A = Circle(Point(-2.0, -0.75), 1.25)
+    B = Circle(Point(-1.8454915028125263, -1.2255282581475768), 0.75)
+    for partial in (true, false)
+        @test all(r -> length(r.exterior.p) >= 3, xor2d_curved(A, B; partial))
+    end
+end
+
+@testitem "Curve recovery — a piece too flat to leave a loop of two vertices" setup =
+    [CommonTestSetup] begin
+    using DeviceLayout: xor2d_curved
+    # B touches A from inside, and one region of the result is a sliver 23.6 nm long. A
+    # piece of B's arc could replace three of its four vertices, but the piece's sagitta is
+    # under the 1 nm tolerance, so the loop would discretize to two points. The piece stays
+    # polyline, as without `partial`.
+    A = Circle(Point(0.175, 0.0), 0.15)
+    B = Circle(Point(0.12114052766776084, -0.05219345974442358), 0.075)
+    for partial in (true, false)
+        regions = xor2d_curved(A, B; partial)
+        @test length(regions) == 2
+        @test all(r -> length(only(to_polygons(r)).p) >= 3, regions)
+    end
+end
+
+@testitem "Curve recovery — a piece whose cut lands beside the next vertex" setup =
+    [CommonTestSetup] begin
+    using DeviceLayout: intersect2d_curved
+    statuses(report) =
+        [count(e -> e[1] === s, report) for s in (:recovered, :partial, :clipped)]
+    # B touches A from inside. One piece of B's arc, extended to its cut, would end 0.07 pm
+    # from the next vertex, which the CurvilinearPolygon constructor would merge with it. The
+    # piece ends at its last surviving point instead, so B's arc comes back in both pieces.
+    A = Circle(Point(-0.25, 1.5), 4.0)
+    B = Circle(Point(-0.25, 1.5) + 2.25 * Point(cosd(310), sind(310)), 1.75)
+    report = []
+    regions = intersect2d_curved(A, B; report)
+    @test statuses(report) == [3, 2, 4]
+    @test length(only(regions).exterior.curves) == 5
+end

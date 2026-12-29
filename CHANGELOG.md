@@ -47,6 +47,8 @@ The format of this changelog is based on
     its width, such as a `BSpline` with a sharp hairpin, instead of failing with "Could not
     create wire": the holes without points that curve recovery leaves in its union are
     dropped.
+  - A curve-preserving Boolean could return a region whose exterior has two points or none,
+    such as a sliver where two circles touch. Such regions are now left out.
 
 ## 1.25.0 (2026-12-28)
 
@@ -106,6 +108,8 @@ The format of this changelog is based on
       + A corner at a cut, where a piece meets the cutting edge or another piece, keeps its
         curved sides, so `Rounded` fillets it as a line-arc or arc-arc corner where those
         sides are arcs.
+      + Where two curves touch, as tangent circles do, the result's discretization can cross
+        itself, by less than the discretization tolerance.
       + Pieces are reported as `:partial`.
 
   - Curve recovery is much faster on results with many curves, for example `union2d_curved` of

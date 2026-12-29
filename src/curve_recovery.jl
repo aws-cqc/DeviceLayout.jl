@@ -354,8 +354,9 @@ end
 
 # One output contour during recovery: its vertices, also on the integer grid, the spans of
 # runs found on it as (run index, span), and the curves placed on it. `inner` and `ends` mark
-# the vertices placed curves take (see `_conflicts`), and `moved` holds the vertices moved
-# onto the end of a piece.
+# the vertices placed curves take (see `_conflicts`), `moved` holds the vertices moved onto
+# the end of a piece, and `dropped` marks the vertices inside placed curves, which
+# `_build_cpoly` drops.
 struct _Contour{T, P}
     points::Vector{Point{T}}
     snapped::Vector{P}
@@ -364,6 +365,7 @@ struct _Contour{T, P}
     moved::Dict{Int, Point{T}}
     inner::BitVector
     ends::BitVector
+    dropped::BitVector
 end
 function _Contour(points::Vector{Point{T}}, snapped, spans) where {T}
     n = length(points)
@@ -374,8 +376,20 @@ function _Contour(points::Vector{Point{T}}, snapped, spans) where {T}
         _Placed[],
         Dict{Int, Point{T}}(),
         falses(n),
+        falses(n),
         falses(n)
     )
+end
+
+# Records a placed curve, and marks the vertices inside it, which the contour as built leaves
+# out.
+function _place!(contour::_Contour, c::_Placed)
+    push!(contour.placed, c)
+    n = length(contour.dropped)
+    for k = 1:(c.len - 2)
+        contour.dropped[mod1(c.start + k, n)] = true
+    end
+    return nothing
 end
 
 # A piece of run `run` found on contour `contour`, before it is trimmed. `twins` are the
@@ -444,27 +458,47 @@ function substitute_curves(
     end
 
     used = falses(length(runs))
+    first_entry = isnothing(report) ? 1 : length(report) + 1
     _place_whole_curves!(contours, runs, used, report)
     partial_hit = falses(length(runs))
     partial && _place_pieces!(contours, runs, used, partial_hit, report, T)
 
     out = CurvilinearRegion{T}[]
-    ci = 1
+    # The constructor merges vertices within `_endpoint_atol`, so a sliver of the clipped
+    # result narrower than that can come back as a loop of two points, or of none, and no
+    # curve, which bounds no area (OpenCASCADE can't make a wire of it). Such a loop is left
+    # out, and a region with it as its exterior, so the report's contour indices are
+    # renumbered.
+    renumber = zeros(Int, length(contours))
+    ci, kept = 1, 0
     for (_, holes) in regions
         # Clipper hole contours come out clockwise, already matching the constructor's
         # hole-winding convention, so they are used as-is.
         cpolys =
             CurvilinearPolygon{T}[_build_cpoly(contours[k]) for k = ci:(ci + length(holes))]
-        push!(out, CurvilinearRegion{T}(cpolys[1], cpolys[2:end]))
+        if _bounds_area(cpolys[1])
+            renumber[ci] = (kept += 1)
+            keep = filter(k -> _bounds_area(cpolys[k]), 2:length(cpolys))
+            for k in keep
+                renumber[ci + k - 1] = (kept += 1)
+            end
+            push!(out, CurvilinearRegion{T}(cpolys[1], cpolys[keep]))
+        end
         ci += length(holes) + 1
     end
     if !isnothing(report)
+        for i = first_entry:length(report)
+            status, curve, k = report[i]
+            report[i] = (status, curve, renumber[k])
+        end
         for (ri, pr) in enumerate(runs)
             used[ri] || partial_hit[ri] || push!(report, (:clipped, pr.curve, 0))
         end
     end
     return out
 end
+
+_bounds_area(cp::CurvilinearPolygon) = length(cp.p) >= 3 || !isempty(cp.curves)
 
 # Place each run whose whole discretization survived on some contour, at most once. Runs go
 # in run order, as do their reports. Identical runs (a curve unioned with a copy of itself)
@@ -483,7 +517,7 @@ function _place_whole_curves!(contours, runs, used, report)
             if k == 0
                 _conflicts(contour.inner, contour.ends, span.start, span.len) && continue
                 _claim!(contour.inner, contour.ends, span.start, span.len)
-                push!(contour.placed, placed)
+                _place!(contour, placed)
                 placed_at[(span.start, span.len)] = length(contour.placed)
             else
                 contour.placed[k] = placed
@@ -502,21 +536,42 @@ function _place_pieces!(contours, runs, used, partial_hit, report, ::Type{T}) wh
     pieces = _choose_pieces!(contours, runs, used, grids, dup_atol, T)
     claims = _cut_claims(contours, runs, pieces)
     reach = _cut_reach(contours, runs, grids, pieces, claims, dup_atol)
-    for (k, piece) in enumerate(pieces)
-        placed = _place_piece!(
+    # Places piece `k`, extended to its cut at `lo` and `hi` where they aren't `nothing`, and
+    # reports it and its twins. Returns whether it was placed.
+    function try_place!(k, lo, hi)
+        piece = pieces[k]
+        _place_piece!(
             contours[piece.contour],
             runs[piece.run],
             grids[piece.run],
             piece.span,
-            get(reach, (k, :lo), nothing),
-            get(reach, (k, :hi), nothing),
+            lo,
+            hi,
             dup_atol
-        )
-        placed || continue
+        ) || return false
         for ri in (piece.run, piece.twins...)
             partial_hit[ri] = true
             !isnothing(report) && push!(report, (:partial, runs[ri].curve, piece.contour))
         end
+        return true
+    end
+    # A piece tried before the other piece at its cut can see that piece's point beside the
+    # cut vertex as a sliver neighbor, which the other piece then takes inside it (see
+    # `_place_piece!`). So the pieces left over are tried again until a round places none.
+    pending = collect(eachindex(pieces))
+    while !isempty(pending)
+        left = filter(pending) do k
+            return !try_place!(k, get(reach, (k, :lo), nothing), get(reach, (k, :hi), nothing))
+        end
+        length(left) == length(pending) && break
+        pending = left
+    end
+    # Extended to its cut, a piece can end within `dup_atol` of the next vertex, as where two
+    # curves touch, or leave a loop that bounds no area. Such a piece ends at its last
+    # surviving point instead.
+    for k in pending
+        (haskey(reach, (k, :lo)) || haskey(reach, (k, :hi))) &&
+            try_place!(k, nothing, nothing)
     end
     return nothing
 end
@@ -668,11 +723,16 @@ function _place_piece!(
     stop = mod1(start + len - 1, n)
     # Where each vertex ends up: a cut vertex that another piece moved first stays there.
     vertex_position(i) = get(contour.moved, i, get(on_piece, i, contour.points[i]))
+    # The anchors' neighbors in the built contour leave out the vertices inside curves
+    # already placed. Where a cut passes through a discretization point of the other curve
+    # at the cut, that curve's piece reaches the cut vertex, and the point it passes on the
+    # way, within the duplicate tolerance of the vertex, is inside it.
+    before, after = _built_neighbors(contour, start, stop)
     _sliver_free(
-        vertex_position(mod1(start - 1, n)),
+        vertex_position(before),
         vertex_position(start),
         vertex_position(stop),
-        vertex_position(mod1(stop + 1, n)),
+        vertex_position(after),
         dup_atol
     ) || return false
     placed = span.reversed ? reverse(seg) : seg
@@ -682,11 +742,36 @@ function _place_piece!(
         isapprox(_grid_point(placed, 0.0), vertex_position(start); atol=dup_atol) &&
         isapprox(_grid_point(placed, 1.0), vertex_position(stop); atol=dup_atol)
     ) || return false
+    # A contour left with two vertices bounds an area only if one of its curves discretizes
+    # to more than its ends; otherwise `to_polygons` would make it a two-point polygon.
+    n - count(contour.dropped) - (len - 2) >= 3 ||
+        _bulges(placed, T) ||
+        any(c -> _bulges(c.seg, T), contour.placed) ||
+        return false
     for (i, p) in on_piece
         get!(contour.moved, i, p)
     end
-    push!(contour.placed, _Placed(start, len, placed))
+    _place!(contour, _Placed(start, len, placed))
     return true
+end
+
+function _bulges(seg, ::Type{T}) where {T}
+    points = DeviceLayout.discretize_curve(seg, DeviceLayout.onenanometer(T); rtol=nothing)
+    return length(points) > 2
+end
+
+# The vertices before `start` and after `stop` in the contour that `_build_cpoly` makes of
+# the curves placed so far.
+function _built_neighbors(contour::_Contour, start, stop)
+    n = length(contour.points)
+    before, after = mod1(start - 1, n), mod1(stop + 1, n)
+    while contour.dropped[before] && before != stop
+        before = mod1(before - 1, n)
+    end
+    while contour.dropped[after] && after != start
+        after = mod1(after + 1, n)
+    end
+    return before, after
 end
 
 # The CurvilinearPolygon of a contour with its placed curves. A curve replaces its span: keep
@@ -695,14 +780,9 @@ end
 function _build_cpoly(contour::_Contour{T}) where {T}
     points, n = contour.points, length(contour.points)
     isempty(contour.placed) && return CurvilinearPolygon{T}(points, Paths.Segment[], Int[])
-    # Mark interior positions to drop, and starts to tag.
-    drop = falses(n)
     start_seg = Dict{Int, Paths.Segment}()
     for c in contour.placed
         start_seg[c.start] = c.seg
-        for k = 1:(c.len - 2)                # strictly-interior positions, cyclic
-            drop[mod1(c.start + k, n)] = true
-        end
     end
     # Single ordered pass: build reduced point list and record curve starts at their index in
     # the reduced list. (Starts/ends are never dropped, so they survive.)
@@ -710,7 +790,7 @@ function _build_cpoly(contour::_Contour{T}) where {T}
     curves = Paths.Segment[]
     csis = Int[]
     for i = 1:n
-        drop[i] && continue
+        contour.dropped[i] && continue
         push!(reduced, get(contour.moved, i, points[i]))
         if haskey(start_seg, i)
             push!(curves, start_seg[i])
@@ -806,7 +886,9 @@ overlapping circles, both pieces end at their crossing point.
 Returns `Vector{CurvilinearRegion}` (one region per outer contour). This differs from
 `difference2d` and similar functions, which return a single `ClippedPolygon`. Callers
 migrating from `difference2d(a, b)` to `recover_curves(difference2d, a, b)` must handle a
-vector result.
+vector result. A contour of the clipped result is left out where merging its vertices within
+1 pm of each other, as the `CurvilinearPolygon` constructor does, leaves fewer than three
+vertices and no curve.
 
 ## Limitations
 
@@ -820,8 +902,18 @@ integer grid that clipping works on) survive the operation unchanged and consecu
   - A piece of a curve with fewer than two surviving discretization points stays polyline.
   - Where the cut can't be placed on the curve, a piece ends at its last surviving point, and
     the rest of the way to the cut stays polyline. This happens where the vertex after that
-    point is not on the curve's next chord, or where two cut curves meet nearly tangent to
-    each other.
+    point is not on the curve's next chord, where two cut curves meet nearly tangent to
+    each other, or where the piece extended to the cut would end within 1 pm of the next
+    vertex, as where two curves touch.
+  - Where two curves touch, as circles tangent to each other do, inside or outside, their
+    discretizations cross twice close together, and the pieces recovered at the two
+    crossings can overlap there. The result's discretization then crosses itself, by less
+    than the discretization tolerance.
+  - Where two cut curves cross within 1 pm of a discretization point of each, but not at
+    it, the pieces that end at the crossing stay polyline.
+  - A piece that would leave a loop whose discretization bounds no area (two vertices,
+    joined by curves that discretize to their ends alone) ends at its last surviving point
+    instead, or stays polyline where that too would leave such a loop.
   - A cut vertex moves only in a result that recovers a piece ending there. So two results
     that share a cut, such as `difference2d_curved(ground, shapes)` and
     `union2d_curved(shapes)`, or two regions of one `xor2d_curved` result that touch at a
