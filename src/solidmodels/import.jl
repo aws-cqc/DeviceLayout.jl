@@ -567,11 +567,11 @@ end
 _entity_signature((d, t))::Tuple{NTuple{3, Float64}, Float64} =
     d == 0 ? (Tuple(gmsh.model.getValue(0, t, Float64[])), 0.0) :
     (Tuple(gmsh.model.occ.getCenterOfMass(d, t)), gmsh.model.occ.getMass(d, t))
-# Centers within `tol`; masses within `rtol`, relative but at least `rtol` absolute, so that
-# zero-size entities compare equal up to noise. The default `rtol` suits an exact copy; an
-# entity that OCC has rebuilt needs a looser one.
-_same_signature((c1, m1), (c2, m2), tol; rtol=sqrt(eps())) =
-    maximum(abs.(c1 .- c2)) <= tol && abs(m1 - m2) <= rtol * (1 + abs(m2))
+# Whether two signatures describe the same geometry. Centers agree within `tol`; masses within
+# √eps, relative but at least √eps absolute, so that zero-size entities compare equal up to
+# noise.
+_same_signature((c1, m1), (c2, m2), tol) =
+    maximum(abs.(c1 .- c2)) <= tol && abs(m1 - m2) <= sqrt(eps()) * (1 + abs(m2))
 
 """
     _merge_xao!(sm, filename) -> (new_dimtags, file_groups, own_groups)

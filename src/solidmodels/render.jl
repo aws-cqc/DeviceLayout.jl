@@ -1471,7 +1471,8 @@ _bystanders(::SolidModel, ::Nothing, ::Nothing) = nothing   # the global pass ha
 
 Signatures and boxes of the group members on the boundary of `operands` but outside `region`,
 with that boundary and a center tolerance. gmsh can retag such members when it rebuilds an
-operand, so `_retagged_bystanders` finds them again by signature.
+operand, so `_retagged_bystanders` finds them again by signature. Unlike a bounding box, which
+OCC takes from a B-spline face's untrimmed surface, it tells apart the pieces of a split face.
 """
 function _bystanders(sm::SolidModel, operands, region)
     gmsh.model.set_current(name(sm))
@@ -1501,11 +1502,6 @@ function _bystanders(sm::SolidModel, operands, region)
     end
     return (; shapes, boxes, closure, tol)
 end
-
-# Whether two signatures describe the same rebuilt entity. Unlike a bounding box, which OCC
-# takes from a B-spline face's untrimmed surface, a signature tells apart the pieces of a
-# split face.
-_same_shape(a, b, tol) = _same_signature(a, b, tol; rtol=1e-6)
 
 # Boxes of the same geometry can differ slightly, since OCC pads them by about 1e-7 (see
 # `bounds3d`). `atol` absorbs that padding while staying far below any feature size.
@@ -1932,7 +1928,8 @@ function _retagged_bystanders(sm::SolidModel, bystanders, ents_before, entmap)
     # A surviving tag is checked as well, in case gmsh reused it for other geometry. Its box
     # can't settle that: pieces of one B-spline surface share a box.
     lost = sort!([
-        dt for (dt, s) in shapes if !(dt in exists) || !_same_shape(s, signature(dt), tol)
+        dt for
+        (dt, s) in shapes if !(dt in exists) || !_same_signature(s, signature(dt), tol)
     ])
     isempty(lost) && return moved
     mapped = Set{Tuple{Int32, Int32}}(vcat(entmap...))
@@ -1944,8 +1941,9 @@ function _retagged_bystanders(sm::SolidModel, bystanders, ents_before, entmap)
     # Each entity is claimed at most once, so two bystanders cannot move onto it.
     claimed = Set{Tuple{Int32, Int32}}()
     matches(dt, pool) = [
-        c for c in pool if
-        c[1] == dt[1] && !(c in claimed) && _same_shape(shapes[dt], signature(c), tol)
+        c for c in pool if c[1] == dt[1] &&
+        !(c in claimed) &&
+        _same_signature(shapes[dt], signature(c), tol)
     ]
     for dt in lost
         cands = matches(dt, fresh)
