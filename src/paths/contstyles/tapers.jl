@@ -179,17 +179,22 @@ function handle_generic_tapers!(p, inds::UnitRange=firstindex(p):lastindex(p))
         inds ∩ findall(x -> isa(without_attachments(style(x)), Paths.Taper), nodes(p))
     original_styles = [i => style(p[i]) for i in generic_taper_inds]
     for i in generic_taper_inds
-        tapernode = p[i]
-        prevnode = previous(tapernode)
-        nextnode = next(tapernode)
-        if (prevnode === tapernode) || (nextnode === tapernode)
-            error("A generic taper cannot start or finish a path")
-        end
-        taper_style = get_taper_style(prevnode, nextnode)
-        setstyle!(tapernode, _with_taper(style(tapernode), taper_style))
+        setstyle!(p[i], resolve_generic_taper(p[i]))
     end
 
     return original_styles
+end
+
+# The style of `tapernode` with its generic taper replaced by the concrete one between its
+# neighbors
+function resolve_generic_taper(tapernode)
+    prevnode = previous(tapernode)
+    nextnode = next(tapernode)
+    if (prevnode === tapernode) || (nextnode === tapernode)
+        error("A generic taper cannot start or finish a path")
+    end
+    taper_style = _withlength!(get_taper_style(prevnode, nextnode), pathlength(tapernode))
+    return _with_taper(style(tapernode), taper_style)
 end
 
 _with_taper(::Taper, taper_style) = taper_style
@@ -208,11 +213,11 @@ function get_taper_style(prevnode, nextnode)
     if nextstyle isa Paths.AbstractCompoundStyle
         nextstyle, beginof_next = nextstyle(beginof_next)
     end
-    return _taper_between(prevstyle, endof_prev, nextstyle, beginof_next)
+    return taper_between(prevstyle, endof_prev, nextstyle, beginof_next)
 end
 
 # The concrete taper from `prevstyle` at `endof_prev` to `nextstyle` at `beginof_next`
-function _taper_between(prevstyle, endof_prev, nextstyle, beginof_next)
+function taper_between(prevstyle, endof_prev, nextstyle, beginof_next)
     if (
         (prevstyle isa Paths.CPW || prevstyle isa Paths.Trace) &&
         (nextstyle isa Paths.CPW || nextstyle isa Paths.Trace)

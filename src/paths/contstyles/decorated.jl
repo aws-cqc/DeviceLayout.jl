@@ -167,15 +167,14 @@ cycle_locations(location) = Iterators.cycle(location)
 function transformation(p::Path, c::GeometryReference)
     x = false
     for node in p.nodes
-        if node.sty isa DecoratedStyle
-            for (idx, ref) in enumerate(node.sty.refs)
-                a = transformation(
-                    node.seg,
-                    node.sty.ts[idx],
-                    ref,
-                    node.sty,
-                    node.sty.dirs[idx]
-                )
+        sty = node.sty
+        if sty isa DecoratedStyle
+            # Side attachments need the extent, which a generic taper gets from its neighbors
+            if sty.s isa Taper && any(!iszero, sty.dirs)
+                sty = resolve_generic_taper(node)
+            end
+            for (idx, ref) in enumerate(sty.refs)
+                a = transformation(node.seg, sty.ts[idx], ref, sty, sty.dirs[idx])
                 if ref === c
                     return a
                 end
@@ -322,7 +321,11 @@ function change_handedness!(s::OverlayStyle)
     change_handedness!(s.s)
     return change_handedness!.(s.overlay)
 end
-undecorate!(sty::OverlayStyle, t) = undecorate!(sty.s, t)
+function undecorate!(sty::OverlayStyle, t)
+    undecorate!(sty.s, t)
+    undecorate!.(sty.overlay, t)
+    return sty
+end
 
 """
     overlay!(path::Path, oversty::Style, metadata::DeviceLayout.Meta; i::Int=length(path))

@@ -27,6 +27,10 @@ taken to be in a route-local coordinate system, with the origin at the route sta
 and the x-axis in the route's initial direction. Otherwise, they will be relative to
 the parent `Schematic` global coordinate system.
 
+Planning a schematic replaces route-local `r.waypoints` and `r.waydirs` with global ones. If
+either is changed afterwards, by assignment or in place, all of its values are taken to be
+route-local again the next time the schematic is planned.
+
 A `sty` vector with more than one style, applying `sty[i]` to the `i`th leg of a
 `CompoundRouteRule`, is deprecated along with `CompoundRouteRule` and will be removed in
 DeviceLayout.jl 2.0, when the field becomes a single style.
@@ -43,7 +47,7 @@ mutable struct RouteComponent{T, R <: Paths.RouteRule} <: AbstractComponent{T}
     _taper_ends::Union{Nothing, Tuple{Paths.Style, Paths.Style}}
     # Route-local waypoints and waydirs as given, which each `plan` transforms to global ones
     _local_waypoints::Union{Nothing, Tuple{Vector{Point{T}}, Vector{typeof(1.0°)}}}
-    # The global ones the last `plan` set on `r`, to tell them from ones assigned since
+    # Copies of the global ones the last `plan` set on `r`, to tell if they were changed since
     _planned_waypoints::Union{Nothing, Tuple{Vector{Point{T}}, Vector{typeof(1.0°)}}}
     function RouteComponent{T, R}(n, r, g, s, m) where {T, R}
         length(s) > 1 && Base.depwarn(
@@ -68,11 +72,12 @@ _has_generic_taper(rc::RouteComponent) =
 
 _has_taper_ends(rc::RouteComponent) = _has_generic_taper(rc) && !isnothing(rc._taper_ends)
 
-# The styles the route is drawn with: a generic taper is replaced by the one resolved at `plan`
-function _route_styles(rc::RouteComponent{T}) where {T}
-    _has_taper_ends(rc) || return rc.sty
+# The style a route with one style is drawn with, without attachments: a generic taper is
+# replaced by the one resolved at `plan`
+function _route_style(rc::RouteComponent{T}) where {T}
+    _has_taper_ends(rc) || return _undec(only(rc.sty))
     sty0, sty1 = rc._taper_ends
-    return [Paths._taper_between(sty0, zero(T), sty1, zero(T))]
+    return Paths.taper_between(sty0, zero(T), sty1, zero(T))
 end
 
 function hooks(rc::RouteComponent{T}) where {T}
@@ -93,13 +98,47 @@ function hooks(rc::RouteComponent{T}) where {T}
     return (; p0, p1)
 end
 
-function _resolve_taper!(rc::RouteComponent, h0, h1, hook0::Pair, hook1::Pair)
+# Set the global waypoints and waydirs of a planned route from its route-local ones
+function globalize_waypoints!(rc::RouteComponent)
+    rc.global_waypoints && return nothing
+    waypoints, waydirs = something(rc._local_waypoints, (nothing, nothing))
+    planned_waypoints, planned_waydirs =
+        something(rc._planned_waypoints, (nothing, nothing))
+    # Ones that differ from what the last plan set were changed since, and are route-local
+    rc.r.waypoints == planned_waypoints || (waypoints = copy(rc.r.waypoints))
+    rc.r.waydirs == planned_waydirs || (waydirs = copy(rc.r.waydirs))
+    rc._local_waypoints = (waypoints, waydirs)
+    rc.r.waypoints = Rotation(rc.r.α0).(waypoints) .+ Ref(rc.r.p0)
+    rc.r.waydirs = waydirs .+ rc.r.α0
+    rc._planned_waypoints = (copy(rc.r.waypoints), copy(rc.r.waydirs))
+    return nothing
+end
+
+# Discard a route's path so that it is drawn again. The path itself is left as it is, since a
+# schematic built from an earlier plan refers to it.
+function _discard_path!(rc::RouteComponent{T}) where {T}
+    isempty(rc._path) && return nothing
+    path = Path{T}(rc.name)
+    _move_track!(rc.r.rule, rc._path, path)
+    rc._path = path
+    return nothing
+end
+
+# `SingleChannelRouting` looks up a route's track by its path
+_move_track!(::RouteRule, from::Path, to::Path) = nothing
+function _move_track!(rule::Paths.SingleChannelRouting, from::Path, to::Path)
+    haskey(rule.segment_tracks, from) || return nothing
+    Paths.set_track!(rule, to, pop!(rule.segment_tracks, from))
+    return nothing
+end
+
+function resolve_taper!(rc::RouteComponent, h0, h1, hook0::Pair, hook1::Pair)
     if _has_generic_taper(rc)
-        empty!(rc._path) # drawn with the hook styles of an earlier plan
+        _discard_path!(rc) # drawn with the hook styles of an earlier plan
         rc._taper_ends = nothing
         rc._taper_ends = (_taper_end_style(rc, h0, hook0), _taper_end_style(rc, h1, hook1))
     elseif !isnothing(rc._taper_ends)
-        empty!(rc._path) # drawn with the taper of an earlier plan
+        _discard_path!(rc) # drawn with the taper of an earlier plan
         rc._taper_ends = nothing
     end
     return nothing
@@ -157,7 +196,7 @@ function path(rc::RouteComponent)
             r.p1,
             r.α1,
             r.rule,
-            _undec(only(_route_styles(rc)));
+            _route_style(rc);
             waypoints=copy(r.waypoints),
             waydirs=copy(r.waydirs)
         )

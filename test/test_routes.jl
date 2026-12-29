@@ -356,15 +356,37 @@ end
         waypoints=[Point(10.0, 0.0)μm]
     )
     @test pathlength(pa[2]) == 0μm
+    @test style(pa[2]) == Paths.CPW(10.0μm, 6.0μm)
     @test last(last(trace_ends(pa))) ≈ 20μm
     c = Cell("zero", nm)
     render!(c, pa, GDSMeta())
     @test length(elements(c)) == 4
+    # Between other nodes or at the end, they have the cross-section there
+    pa = Path(0.0μm, 0.0μm)
+    route!(
+        pa,
+        Point(500.0, 0.0)μm,
+        0°,
+        Paths.StraightAnd90(50μm),
+        taper;
+        waypoints=[Point(200.0, 0.0)μm, Point(200.0, 0.0)μm, Point(500.0, 0.0)μm]
+    )
+    @test [iszero(pathlength(n)) for n in pa] == [false, true, false, true]
+    @test Paths.trace(style(pa[2]), 0μm) ≈ 14μm
+    @test Paths.gap(style(pa[2]), 0μm) ≈ 8.4μm
+    @test style(pa[4]) == Paths.CPW(20.0μm, 12.0μm)
     # A route of zero length
     pa = Path(0.0μm, 0.0μm)
     straight!(pa, 10μm, Paths.CPW(10μm, 6μm))
     route!(pa, Point(10.0, 0.0)μm, 0°, Paths.StraightAnd90(50μm), taper)
     @test pathlength(pa) == 10μm
+
+    # Routes end at exactly the end width, though the path and style have different units
+    for y = 200.0:7.0:400.0, rule in (Paths.StraightAnd90(50μm), Paths.BSplineRouting())
+        local pa = Path(0.0μm, 0.0μm)
+        route!(pa, Point(500.0, y)μm, 90°, rule, Paths.TaperTrace(10μm, 20μm))
+        @test Paths.nextstyle(pa) == Paths.Trace(20.0μm)
+    end
 
     # Tapers in an overlay
     for sty in (
@@ -435,6 +457,28 @@ end
     render!(c, pa, GDSMeta())
     @test count(==(GDSMeta(2)), element_metadata(flatten(c))) == 1
 
+    # Attachments where two nodes meet are placed once, on the style or on an overlay
+    dots(sty) = foldl(
+        (sty, t) -> Paths.decorate(sty, typeof(1.0μm), t, 0, sref(cs)),
+        (0.0μm):(100.0μm):(700.0μm);
+        init=sty
+    )
+    for sty in (
+        dots(taper),
+        Paths.OverlayStyle(
+            taper,
+            Paths.Style[dots(Paths.TaperTrace(30μm, 60μm))],
+            [GDSMeta(3)]
+        )
+    )
+        local pa = Path(0.0μm, 0.0μm)
+        route!(pa, Point(500.0, 300.0)μm, 0°, Paths.StraightAnd90(50μm), sty)
+        @test pathlength(pa[1]) == 200μm
+        local c = Cell("dots", nm)
+        render!(c, pa, GDSMeta())
+        @test count(==(GDSMeta(2)), element_metadata(flatten(c))) == 8
+    end
+
     # A generic taper renders like one set on the simplified route by hand
     function taper_between_cpws(pa)
         straight!(pa, 10μm, Paths.CPW(10μm, 6μm))
@@ -474,6 +518,17 @@ end
     @test points.(elements(flat)[element_metadata(flat) .== GDSMeta()]) ==
           points.(elements(c_by_hand))
     @test style(pa[2]) === decorated_taper
+    # An attachment on the side is offset by the extent of the resolved taper
+    side_ref = sref(cs)
+    side_taper = Paths.decorate(Paths.Taper(), typeof(1.0μm), 20μm, 1, side_ref)
+    pa = Path(0.0μm, 0.0μm)
+    straight!(pa, 10μm, Paths.CPW(10μm, 6μm))
+    route!(pa, Point(110.0, 0.0)μm, 0°, Paths.StraightAnd90(50μm), side_taper)
+    # Extent goes from 11μm to 22μm over 100μm
+    @test_throws "cannot start or finish" transformation(pa, side_ref)
+    straight!(pa, 10μm, Paths.CPW(20μm, 12μm))
+    @test origin(transformation(pa, side_ref)) ≈ Point(30.0, -13.2)μm
+    @test style(pa[2]) === side_taper
     # A route with one segment stays as it is
     pa = Path(0.0μm, 0.0μm)
     straight!(pa, 10μm, Paths.CPW(10μm, 6μm))
@@ -483,28 +538,30 @@ end
     @test style(pa[2]) isa Paths.Taper
 end
 
-@testitem "Schematic route with generic taper" setup = [CommonTestSetup] begin
+@testsnippet RouteBetweenPathsSetup begin
     using .SchematicDrivenLayout
-    function taper_graph(sty0, sty1; waypoints=[], route_sty=Paths.Taper())
+    # A route from path "a" to path "b", with the styles `sty0` and `sty1`
+    function route_graph(
+        sty0,
+        sty1;
+        waypoints=[],
+        route_sty=Paths.Taper(),
+        rule=Paths.StraightAnd90(50μm)
+    )
         a = Path(0.0μm, 0.0μm; name="a")
         straight!(a, 100μm, sty0)
         b = Path(500.0μm, 300.0μm; name="b")
         straight!(b, 100μm, sty1)
-        g = SchematicGraph("taper")
+        g = SchematicGraph("route")
         na, nb = add_node!(g, a), add_node!(g, b)
-        rn = route!(
-            g,
-            Paths.StraightAnd90(50μm),
-            na => :p1,
-            nb => :p0,
-            route_sty,
-            GDSMeta();
-            waypoints
-        )
+        rn = route!(g, rule, na => :p1, nb => :p0, route_sty, GDSMeta(); waypoints)
         return g, b, component(rn)
     end
+end
 
-    g, b, rc = taper_graph(Paths.CPW(10μm, 6μm), Paths.CPW(20μm, 12μm))
+@testitem "Schematic route with generic taper" setup =
+    [CommonTestSetup, RouteBetweenPathsSetup] begin
+    g, b, rc = route_graph(Paths.CPW(10μm, 6μm), Paths.CPW(20μm, 12μm))
     plan(g; log_dir=nothing)
     pa = SchematicDrivenLayout.path(rc)
     @test only(rc.sty) isa Paths.Taper
@@ -523,40 +580,8 @@ end
     plan(g; log_dir=nothing)
     pa = SchematicDrivenLayout.path(rc)
     @test Paths.trace(style(pa[end]), pathlength(pa[end])) ≈ 30μm
-    # Planning again draws the same centerline, with or without route-local waypoints
-    for waypoints in ([], [Point(200.0, 100.0)μm])
-        gw, _, rcw = taper_graph(Paths.CPW(10μm, 6μm), Paths.CPW(20μm, 12μm); waypoints)
-        plan(gw; log_dir=nothing)
-        ends = [p1(n.seg) for n in SchematicDrivenLayout.path(rcw)]
-        plan(gw; log_dir=nothing)
-        @test [p1(n.seg) for n in SchematicDrivenLayout.path(rcw)] == ends
-        @test isempty(waypoints) || Point(300.0, 100.0)μm in ends
-    end
-    # A plain route planned twice and drawn once goes through its route-local waypoint
-    gw, _, rcw = taper_graph(
-        Paths.CPW(10μm, 6μm),
-        Paths.CPW(10μm, 6μm);
-        waypoints=[Point(200.0, 100.0)μm],
-        route_sty=Paths.CPW(10μm, 6μm)
-    )
-    plan(gw; log_dir=nothing)
-    plan(gw; log_dir=nothing)
-    @test Point(300.0, 100.0)μm in [p1(n.seg) for n in SchematicDrivenLayout.path(rcw)]
-    # Waypoints assigned after a plan are route-local at the next plan
-    gw, _, rcw = taper_graph(
-        Paths.CPW(10μm, 6μm),
-        Paths.CPW(10μm, 6μm);
-        waypoints=[Point(200.0, 100.0)μm],
-        route_sty=Paths.CPW(10μm, 6μm)
-    )
-    plan(gw; log_dir=nothing)
-    rcw.r.waypoints = [Point(150.0, 200.0)μm]
-    plan(gw; log_dir=nothing)
-    ends = [p1(n.seg) for n in SchematicDrivenLayout.path(rcw)]
-    @test Point(250.0, 200.0)μm in ends
-    @test Point(300.0, 100.0)μm ∉ ends
     # A route whose style is no longer a generic taper drops the resolved one
-    g, _, rc = taper_graph(Paths.CPW(10μm, 6μm), Paths.CPW(20μm, 12μm))
+    g, _, rc = route_graph(Paths.CPW(10μm, 6μm), Paths.CPW(20μm, 12μm))
     plan(g; log_dir=nothing)
     rc.sty[1] = Paths.CPW(10μm, 6μm)
     @test hook_style(hooks(rc).p1) == rc.sty[1]
@@ -564,7 +589,7 @@ end
     @test all(style(n) == rc.sty[1] for n in SchematicDrivenLayout.path(rc))
 
     # The route renders through `build!`
-    g, _, rc = taper_graph(Paths.CPW(10μm, 6μm), Paths.CPW(20μm, 12μm))
+    g, _, rc = route_graph(Paths.CPW(10μm, 6μm), Paths.CPW(20μm, 12μm))
     sch = plan(g; log_dir=nothing)
     check!(sch)
     build!(sch)
@@ -573,7 +598,7 @@ end
     @test length(elements(flatten(c))) == 2 + 2 * length(SchematicDrivenLayout.path(rc)) + 2
 
     # Trace to CPW
-    g, _, rc = taper_graph(Paths.Trace(4μm), Paths.CPW(20μm, 12μm))
+    g, _, rc = route_graph(Paths.Trace(4μm), Paths.CPW(20μm, 12μm))
     plan(g; log_dir=nothing)
     pa = SchematicDrivenLayout.path(rc)
     @test Paths.trace(style(pa[1]), 0μm) ≈ 0μm
@@ -583,7 +608,7 @@ end
     @test hook_style(hooks(rc).p0) == Paths.Trace(4μm)
 
     # Attachments on the taper are kept
-    g, _, rc = taper_graph(Paths.CPW(10μm, 6μm), Paths.CPW(20μm, 12μm))
+    g, _, rc = route_graph(Paths.CPW(10μm, 6μm), Paths.CPW(20μm, 12μm))
     cs = CoordinateSystem("dot", nm)
     place!(cs, centered(Rectangle(2μm, 2μm)), GDSMeta(2))
     attach!(rc, sref(cs), 300μm)
@@ -619,12 +644,12 @@ end
 
     # A path's hook has the cross section at its end, so a variable-width trace resolves from
     # its width there
-    g, b, rc = taper_graph(Paths.Trace(t -> 10μm + t / 10), Paths.CPW(20μm, 12μm))
+    g, b, rc = route_graph(Paths.Trace(t -> 10μm + t / 10), Paths.CPW(20μm, 12μm))
     plan(g; log_dir=nothing)
     pa = SchematicDrivenLayout.path(rc)
     @test Paths.trace(style(pa[1]), 0μm) + 2 * Paths.gap(style(pa[1]), 0μm) ≈ 20μm
     # A hook style that is neither a `Trace` nor a `CPW`
-    g, b, rc = taper_graph(Paths.Strands(2μm, 2μm, 2μm, 3), Paths.CPW(20μm, 12μm))
+    g, b, rc = route_graph(Paths.Strands(2μm, 2μm, 2μm, 3), Paths.CPW(20μm, 12μm))
     logger = Test.TestLogger()
     with_logger(logger) do
         return plan(g; log_dir=nothing, strict=:no)
@@ -642,7 +667,7 @@ end
         na => :p1
     )
     # A plan that can't resolve the taper drops the one from an earlier plan
-    g, b, rc = taper_graph(Paths.CPW(10μm, 6μm), Paths.CPW(20μm, 12μm))
+    g, b, rc = route_graph(Paths.CPW(10μm, 6μm), Paths.CPW(20μm, 12μm))
     plan(g; log_dir=nothing)
     SchematicDrivenLayout.path(rc)
     setstyle!(b[1], Paths.Strands(2μm, 2μm, 2μm, 3))
@@ -651,4 +676,90 @@ end
     end
     @test isnothing(rc._taper_ends)
     @test isempty(rc._path)
+end
+
+@testitem "Planning routes again" setup = [CommonTestSetup, RouteBetweenPathsSetup] begin
+    # Planning again draws the same centerline, with or without route-local waypoints
+    for waypoints in ([], [Point(200.0, 100.0)μm])
+        gw, _, rcw = route_graph(Paths.CPW(10μm, 6μm), Paths.CPW(20μm, 12μm); waypoints)
+        plan(gw; log_dir=nothing)
+        ends = [p1(n.seg) for n in SchematicDrivenLayout.path(rcw)]
+        plan(gw; log_dir=nothing)
+        @test [p1(n.seg) for n in SchematicDrivenLayout.path(rcw)] == ends
+        @test isempty(waypoints) || Point(300.0, 100.0)μm in ends
+    end
+    # A plain route planned twice and drawn once goes through its route-local waypoint
+    gw, _, rcw = route_graph(
+        Paths.CPW(10μm, 6μm),
+        Paths.CPW(10μm, 6μm);
+        waypoints=[Point(200.0, 100.0)μm],
+        route_sty=Paths.CPW(10μm, 6μm)
+    )
+    plan(gw; log_dir=nothing)
+    plan(gw; log_dir=nothing)
+    @test Point(300.0, 100.0)μm in [p1(n.seg) for n in SchematicDrivenLayout.path(rcw)]
+    # Waypoints assigned after a plan are route-local at the next plan
+    gw, _, rcw = route_graph(
+        Paths.CPW(10μm, 6μm),
+        Paths.CPW(10μm, 6μm);
+        waypoints=[Point(200.0, 100.0)μm],
+        route_sty=Paths.CPW(10μm, 6μm)
+    )
+    plan(gw; log_dir=nothing)
+    rcw.r.waypoints = [Point(150.0, 200.0)μm]
+    plan(gw; log_dir=nothing)
+    ends = [p1(n.seg) for n in SchematicDrivenLayout.path(rcw)]
+    @test Point(250.0, 200.0)μm in ends
+    @test Point(300.0, 100.0)μm ∉ ends
+    # So are ones changed in place
+    function ends_after_edit(edit!)
+        g, _, rc = route_graph(
+            Paths.CPW(10μm, 6μm),
+            Paths.CPW(10μm, 6μm);
+            waypoints=[Point(200.0, 100.0)μm],
+            route_sty=Paths.CPW(10μm, 6μm)
+        )
+        plan(g; log_dir=nothing)
+        edit!(rc.r.waypoints)
+        plan(g; log_dir=nothing)
+        return rc.r.waypoints, [p1(n.seg) for n in SchematicDrivenLayout.path(rc)]
+    end
+    waypoints, ends = ends_after_edit(empty!)
+    @test isempty(waypoints)
+    @test Point(300.0, 100.0)μm ∉ ends
+    waypoints, ends = ends_after_edit(w -> w[1] = Point(150.0, 200.0)μm)
+    @test waypoints == [Point(250.0, 200.0)μm]
+    @test Point(250.0, 200.0)μm in ends
+
+    # A route with a generic taper is drawn again, but a schematic that was already built keeps
+    # the route it was built with
+    g, b, rc = route_graph(Paths.CPW(10μm, 6μm), Paths.CPW(20μm, 12μm))
+    sch = plan(g; log_dir=nothing)
+    check!(sch)
+    build!(sch)
+    function rendered_polygons()
+        c = Cell("built", nm)
+        render!(c, sch.coordinate_system; map_meta=_ -> GDSMeta())
+        return points.(elements(flatten(c)))
+    end
+    before = rendered_polygons()
+    b.p0 = Point(600.0, 400.0)μm
+    plan(g; log_dir=nothing)
+    @test length(rendered_polygons()) == length(before)
+    @test p1(SchematicDrivenLayout.path(rc)) ≈ Point(600.0, 400.0)μm
+
+    # and keeps its track in a channel
+    channel = Path(200.0μm, 200.0μm)
+    straight!(channel, 200μm, Paths.Trace(40μm))
+    rule = Paths.SingleChannelRouting(
+        Paths.RouteChannel(channel),
+        Paths.StraightAnd90(20μm),
+        20μm
+    )
+    g, b, rc = route_graph(Paths.CPW(4μm, 2μm), Paths.CPW(8μm, 4μm); rule)
+    plan(g; log_dir=nothing)
+    ends = [p1(n.seg) for n in SchematicDrivenLayout.path(rc)]
+    plan(g; log_dir=nothing)
+    @test [p1(n.seg) for n in SchematicDrivenLayout.path(rc)] == ends
+    @test collect(values(rule.segment_tracks)) == [1]
 end

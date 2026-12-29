@@ -28,7 +28,9 @@ point in `r.waypoints` in order, and then ends at `r.p1`. Alternatively,
 
 For a route with a generic [`Paths.Taper`](@ref) style, the rule receives
 `Paths.NoRenderContinuous()` as `sty`, and `route!` then combines the new segments into one
-node with the taper.
+node with the taper. With a style that contains any other taper, such as a
+[`Paths.TaperCPW`](@ref), `route!` sets the style of every node the rule adds, so any other
+style that the rule gives a node is lost.
 """
 abstract type RouteRule end
 
@@ -603,39 +605,35 @@ function _style_route!(path::Path, inds, sty)
         length(inds) > 1 && simplify!(path, inds)
         setstyle!(path[first(inds)], sty)
     elseif _needs_length(sty)
-        _pin_over_route!(path, inds, sty)
+        _split_over_route!(path, inds, sty)
     end
     return nothing
 end
 
-# Rules give each leg its own copy of a taper, so the taper is pinned again over the whole route
-function _pin_over_route!(path::Path, inds, sty)
-    route_length = sum(pathlength, nodes(path)[inds])
-    iszero(route_length) && return nothing
-    route_sty = _withlength!(copy(sty), route_length)
-    start = zero(route_length)
-    for i in inds
-        stop = start + pathlength(path[i])
-        if stop > start
-            setstyle!(path[i], pin(route_sty; start, stop))
+# Rules give each leg its own copy of a taper, so one taper over the whole route is split
+# between the nodes instead
+function _split_over_route!(path::Path, inds, sty)
+    lengths = [pathlength(path[i]) for i in inds]
+    last_drawn = findlast(!iszero, lengths)
+    isnothing(last_drawn) && return nothing
+    rest = _withlength!(copy(sty), sum(lengths))
+    for (n, (i, l)) in enumerate(zip(inds, lengths))
+        if iszero(l)
+            # The widths of a zero-length taper are undefined. The cross-section has no
+            # attachments, which would be placed again here.
+            setstyle!(path[i], cross_section_at(rest, l, true))
+        elseif n < last_drawn
+            node_sty, rest = split(rest, l)
+            setstyle!(path[i], node_sty)
         else
-            # `pin` needs `stop > start`. The node renders nothing, but it would place the
-            # attachments again.
-            setstyle!(path[i], _remove_attachments(style(path[i])))
+            # Without a `stop`, the route ends at exactly the end widths of `sty`. `pin` also
+            # copies the overlays, which `copy(sty)` shares with `sty`.
+            setstyle!(path[i], pin(rest))
+            rest = cross_section_at(rest, l, false)
         end
-        start = stop
     end
     return nothing
 end
-
-# Unlike `without_attachments`, also removes attachments on overlays
-_remove_attachments(sty::Style) = sty
-_remove_attachments(sty::DecoratedStyle) = _remove_attachments(sty.s)
-_remove_attachments(sty::OverlayStyle) = OverlayStyle(
-    _remove_attachments(sty.s),
-    Style[_remove_attachments(o) for o in sty.overlay],
-    copy(sty.overlay_metadata)
-)
 
 """
     function _route!(path::Path, p_end::Point, α_end, rule::RouteRule, sty, waypoints, waydirs)
