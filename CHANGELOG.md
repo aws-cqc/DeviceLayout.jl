@@ -6,10 +6,25 @@ The format of this changelog is based on
 
 ## Unreleased
 
+### Added
+
+  - `BasicCompositeComponent` takes a `hook_map` keyword, a `Dict` like the one `map_hooks`
+    returns for other composite components, so a subcomponent hook can be exposed as
+    `:readout` instead of `:_2_readout`. (#19)
+
 ### Fixed
 
   - A curve-preserving Boolean could return a region whose exterior has two points or none,
     such as a sliver where two circles touch. Such regions are now left out.
+  - `flatten` resolves more hooks of composite components. Previously, planning the flattened
+    graph logged "does not have hook" and left the node at the origin, or `flatten` threw, for
+    a node fused or routed to:
+      + an additional hook of the composite's first subcomponent, when the composite's node
+        also had additional hooks;
+      + any hook of a composite component with a single subcomponent;
+      + an additional hook of the composite's node, as `fuse!(g, node => hook, ...)` adds;
+      + on composite types other than `BasicCompositeComponent`, an element `name_k` of a hook
+        array, or an additional hook of a subcomponent.
 
 ## 1.25.0 (2026-12-28)
 

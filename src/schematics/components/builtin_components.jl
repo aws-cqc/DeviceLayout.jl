@@ -185,13 +185,20 @@ geometry(c::BasicComponent) = c.geometry
 
 """
     struct BasicCompositeComponent{T} <: AbstractCompositeComponent{T}
+    BasicCompositeComponent(g::SchematicGraph; coordtype=typeof(1.0UPREFERRED),
+        hook_map=Dict{Pair{Int, Symbol}, Symbol}())
 
 A simple `AbstractCompositeComponent` that acts as a lightweight wrapper for a `SchematicGraph`.
 
-The component `scc = BasicCompositeComponent(g::SchematicGraph)` copies `g` and generates
+The component `scc = BasicCompositeComponent(g)` copies `g` and generates
 its geometry as `plan(g).coordinate_system`.
 
 `hooks(scc)` returns a `NamedTuple` with the hook `h` of the `i`th subcomponent as `_i_h`.
+An entry `(i => h) => name` in `hook_map` makes that hook available as `name` instead,
+as in [`map_hooks`](@ref). For example,
+`BasicCompositeComponent(g; hook_map=Dict((2 => :readout) => :readout))` exposes the
+`readout` hook of node 2 as `:readout` rather than `:_2_readout`. Names in `hook_map` must
+be unique and must not have the form `_i_h`, other than the hook's own `_i_h` name.
 
 Parameters are set indirectly by the internal `SchematicGraph`:
 
@@ -215,20 +222,62 @@ Argument `param_sets` is a tuple of `NamedTuple`s containing each subcomponent's
 If it is not empty, it must have a `NamedTuple`s for each subcomponent, even an empty one.
 
 Keyword arguments are `_i_param` for a parameter named `param` in subcomponent `i`.
-Default values are provided by the components in `g`.
+Default values are provided by the components in `g`. The new component keeps the `hook_map`
+of `cc`.
 """
 struct BasicCompositeComponent{T} <: AbstractCompositeComponent{T}
     graph::SchematicGraph
     _schematic::Schematic{T}
     _hooks::Dict{Symbol, Union{Hook, Vector{<:Hook}}}
-    function BasicCompositeComponent(g::SchematicGraph; coordtype=typeof(1.0UPREFERRED))
+    hook_map::Dict{Pair{Int, Symbol}, Symbol}
+    function BasicCompositeComponent(
+        g::SchematicGraph;
+        coordtype=typeof(1.0UPREFERRED),
+        hook_map=Dict{Pair{Int, Symbol}, Symbol}()
+    )
+        hook_map = Dict{Pair{Int, Symbol}, Symbol}(hook_map)
+        _check_unique_hook_names(hook_map)
+        _check_unreserved_hook_names(hook_map)
         newg = SchematicGraph(g.name, g.parameter_set)
         add_graph!(newg, g; id_prefix="")
         sch = Schematic{coordtype}(newg; log_dir=nothing)
         sch.coordinate_system.name = uniquename(name(g))
-        return new{coordtype}(newg, sch, Dict{Symbol, Union{Hook, Vector{<:Hook}}}())
+        return new{coordtype}(
+            newg,
+            sch,
+            Dict{Symbol, Union{Hook, Vector{<:Hook}}}(),
+            hook_map
+        )
     end
 end
+
+function _check_unique_hook_names(hook_map::Dict{Pair{Int, Symbol}, Symbol})
+    mapped_names = collect(values(hook_map))
+    repeated = unique(n for n in mapped_names if count(==(n), mapped_names) > 1)
+    isempty(repeated) || throw(
+        ArgumentError(
+            "`hook_map` gives more than one hook the name $(join(repeated, ", "))"
+        )
+    )
+    return nothing
+end
+
+# A mapped name of the form `_i_h` could be read as another subcomponent's hook in `flatten`
+function _check_unreserved_hook_names(hook_map::Dict{Pair{Int, Symbol}, Symbol})
+    reserved = [
+        mapped for (subcomponent_hook, mapped) in hook_map if
+        something(_tryparse_generated_hookname(mapped), subcomponent_hook) !=
+        subcomponent_hook
+    ]
+    isempty(reserved) || throw(
+        ArgumentError(
+            "`hook_map` gives hooks the names $(join(reserved, ", ")) of the form `_i_h`, \
+             which are kept for the hooks' own `_i_h` names; choose other names"
+        )
+    )
+    return nothing
+end
+
 name(c::BasicCompositeComponent) = c.graph.name
 coordsys_name(c::BasicCompositeComponent) = c._schematic.coordinate_system.name
 
@@ -240,7 +289,7 @@ function (cc::BasicCompositeComponent)(
     length(param_sets) == 0 && (param_sets = Tuple(repeat([(;)], length(components(cc)))))
     idx_param_values = [(decompose_basic_composite(k)..., v) for (k, v) in kwargs]
     new_g = SchematicGraph(compname, cc.graph.parameter_set)
-    cc2 = BasicCompositeComponent(new_g; coordtype=coordinatetype(cc))
+    cc2 = BasicCompositeComponent(new_g; coordtype=coordinatetype(cc), hook_map=cc.hook_map)
     g2 = graph(cc2)
     add_graph!(g2, cc.graph; id_prefix="")
     for (idx, p) in enumerate(param_sets)
@@ -276,11 +325,50 @@ parameters(cc::BasicCompositeComponent) =
 
 default_parameters(cc::BasicCompositeComponent) = parameters(cc)
 
-compose_hookname(::BasicCompositeComponent, i::Int, h::Symbol) = Symbol("_$(i)_$h")
+map_hooks(cc::BasicCompositeComponent) = cc.hook_map
 
-function decompose_hookname(::BasicCompositeComponent, s::Symbol)
-    (_, idx, sym) = split(String(s), "_", limit=3)
-    n_idx = parse(Int, idx)
-    return n_idx => Symbol(sym)
+# Hooks are resolved from their names alone. Looking through the hooks of each subcomponent
+# would plan nested composites and take milliseconds per lookup in `flatten`.
+function decompose_hookname(cc::BasicCompositeComponent, s::Symbol)
+    hook_map = map_hooks(cc)
+    for (subcomponent_hook, mapped) in hook_map
+        mapped == s && return subcomponent_hook
+    end
+    array_element = split_array_index(s)
+    if !isnothing(array_element)
+        (stem, k) = array_element
+        for ((i, h), mapped) in hook_map
+            mapped == stem && return i => Symbol(h, "_", k)
+        end
+    end
+    subcomponent_hook = _tryparse_generated_hookname(s)
+    # `_1_foo_2` is element 2 of a mapped hook array `foo`, or a scalar hook `foo_2`. Only
+    # `hooks(cc)`, which plans, can tell, so it's checked last.
+    if isnothing(subcomponent_hook) ||
+       (_is_mapped_hook(hook_map, subcomponent_hook) && !haskey(hooks(cc), s))
+        error("No hook $s found in composite component $(name(cc)). \
+               Available hooks: $(keys(hooks(cc))).")
+    end
+    return subcomponent_hook
+end
+
+# `i => h` for a name `_i_h`, otherwise `nothing`
+function _tryparse_generated_hookname(s::Symbol)
+    parts = split(String(s), "_"; limit=3)
+    (length(parts) == 3 && isempty(parts[1]) && !isempty(parts[3])) || return nothing
+    i = tryparse(Int, parts[2])
+    return isnothing(i) ? nothing : i => Symbol(parts[3])
+end
+
+# Whether `h` of subcomponent `i` is mapped, alone or as an element of a mapped hook array
+function _is_mapped_hook(
+    hook_map::Dict{Pair{Int, Symbol}, Symbol},
+    (i, h)::Pair{Int, Symbol}
+)
+    haskey(hook_map, i => h) && return true
+    array_element = split_array_index(h)
+    isnothing(array_element) && return false
+    (stem, _) = array_element
+    return haskey(hook_map, i => stem)
 end
 graph(c::BasicCompositeComponent) = c.graph
