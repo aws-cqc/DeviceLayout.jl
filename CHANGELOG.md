@@ -31,6 +31,12 @@ The format of this changelog is based on
       + The `ExamplePDK` single-chip target's `prerender_ops` form its substrate and vacuum;
         see `examples/DemoQPU17/solidmodel_conformal.jl`.
 
+  - A generic `Paths.Taper()` style works on `route!`
+    ([#12](https://github.com/aws-cqc/DeviceLayout.jl/issues/12)). On a `Path`, the new
+    segments are combined into one node that tapers between its neighbors. On a
+    `SchematicGraph`, the taper is resolved from the `StyledHook`s at the route's ends when
+    the graph is planned.
+
 ### Changed
 
   - `render_conformal!(sm, sch, target)` builds a model with only 2D groups the same way as
@@ -49,6 +55,22 @@ The format of this changelog is based on
     dropped.
   - A curve-preserving Boolean could return a region whose exterior has two points or none,
     such as a sliver where two circles touch. Such regions are now left out.
+
+  - `route!` with a `TaperTrace` or `TaperCPW` tapers once over the whole route
+    ([#12](https://github.com/aws-cqc/DeviceLayout.jl/issues/12)).
+
+      + A route with more than one leg, including one with waypoints or one where
+        `StraightAnd90` or `StraightAnd45` adds a leg, previously tapered each leg from the
+        start width to the end width, so the width jumped back to the start width at each
+        leg.
+      + Tapers wrapped in a `DecoratedStyle` or `OverlayStyle`, including a taper overlay on
+        a plain style, work with `StraightAnd90` and `StraightAnd45`; they threw an error
+        before. A decorated taper places its attachments once along the route, where other
+        decorated styles place them on each leg.
+  - A generic `Paths.Taper()` node with attachments renders; it threw a `MethodError`.
+  - Planning a schematic more than once no longer moves a route with route-local waypoints.
+  - Splitting a segment at an attachment on one of its overlays no longer duplicates the
+    attachment.
 
 ## 1.25.0 (2026-12-28)
 

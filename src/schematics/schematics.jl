@@ -1332,21 +1332,16 @@ function _plan_route!(
     filter!(n -> !(skips_edge(graph, node, n)), nbrs) # Filter out from nbrs any nodes that have PLAN_SKIPS_EDGE=>true
     n0, n1 = (get_prop(graph, node, nbrs[1], node) == :p0) ? nbrs : reverse(nbrs)
     # Get hooks in global coordinates, using cache for hook lookup
-    h0 = transformation(sch, n0)(
-        _hook(graph, n0, get_prop(graph, n0, node, n0), hooks_fn, hooks_cache)
-    )
-    h1 = transformation(sch, n1)(
-        _hook(graph, n1, get_prop(graph, node, n1, n1), hooks_fn, hooks_cache)
-    )
+    hsym0 = get_prop(graph, n0, node, n0)
+    hsym1 = get_prop(graph, node, n1, n1)
+    h0 = transformation(sch, n0)(_hook(graph, n0, hsym0, hooks_fn, hooks_cache))
+    h1 = transformation(sch, n1)(_hook(graph, n1, hsym1, hooks_fn, hooks_cache))
+    resolve_taper!(comp1, h0, h1, n0 => hsym0, n1 => hsym1)
     comp1.r.p0 = h0.p
     comp1.r.p1 = h1.p
     comp1.r.α0 = out_direction(h0)
     comp1.r.α1 = in_direction(h1)
-    rot = Rotation(comp1.r.α0)
-    if !comp1.global_waypoints
-        comp1.r.waypoints = rot.(comp1.r.waypoints) .+ Ref(comp1.r.p0)
-        comp1.r.waydirs = comp1.r.waydirs .+ comp1.r.α0
-    end
+    globalize_waypoints!(comp1)
     # The endpoints are set, so rules can read the route's hooks in `_update_with_plan!`
     comp1._planned = true
     _update_with_plan!(comp1.r.rule, node, sch)
