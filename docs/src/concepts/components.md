@@ -87,7 +87,7 @@ A "composite" component is one that's made up of other components. Nothing stops
 
 DeviceLayout provides `abstract type AbstractCompositeComponent <: AbstractComponent` for components that are fully defined by their own `SchematicGraph`. Schematic methods like [`SchematicDrivenLayout.find_nodes`](@ref) are able to search within composite components in a graph (optionally restricted to a recursive depth controlled by keyword argument).
 
-`SchematicDrivenLayout` provides one built-in composite component: `BasicCompositeComponent`, which is simply a graph defined by the user and wrapped in a `Component`. It maps parameters and hook names exposed by the composite component by prefixing their names with `_i_`, where `i` is the index of the subcomponent node in `graph(mycomposite)`.
+`SchematicDrivenLayout` provides one built-in composite component: `BasicCompositeComponent`, which is simply a graph defined by the user and wrapped in a `Component`. It maps parameters and hook names exposed by the composite component by prefixing their names with `_i_`, where `i` is the index of the subcomponent node in `graph(mycomposite)`. Its `hook_map` keyword gives chosen hooks their own names instead, like [`SchematicDrivenLayout.map_hooks`](@ref) for other composite components.
 
 You may define your own `CompositeComponent` when you want to reparameterize the subcomponents in terms of higher-level parameters or to expose hooks of the internal graph externally. This is done by implementing `_build_subcomponents`, `_graph!`, and `map_hooks` methods, with a minimal implementation that looks like this:
 

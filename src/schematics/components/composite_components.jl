@@ -127,17 +127,34 @@ compose_hookname(cc::AbstractCompositeComponent, i::Int, h::Symbol) =
     get(map_hooks(cc), (i => h), Symbol("_$(i)_$h"))
 
 function decompose_hookname(cc::AbstractCompositeComponent, comp_h::Symbol)
-    for (i, c) in enumerate(components(cc))
+    g = graph(cc)
+    array_element = split_array_index(comp_h)
+    element_hook = nothing
+    for (i, node) in enumerate(nodes(g))
+        c = component(node)
         # Only names are needed, and `hooks` of an unplanned route warns
         hooknames = c isa RouteComponent ? (:p0, :p1) : keys(hooks(c))
-        for h in hooknames
-            if compose_hookname(cc, i, h) == comp_h
-                return i => h
+        for h in Iterators.flatten((hooknames, keys(additional_hooks(g, node))))
+            composed = compose_hookname(cc, i, h)
+            composed == comp_h && return i => h
+            # A hook's own name comes before an element of a hook array with that name
+            if isnothing(element_hook) && !isnothing(array_element)
+                (stem, k) = array_element
+                composed == stem && (element_hook = i => Symbol(h, "_", k))
             end
         end
     end
+    !isnothing(element_hook) && return element_hook
     return error("No hook $comp_h found in composite component $(name(cc)). \
                Available hooks: $(keys(hooks(cc))).")
+end
+
+# `name => k` for a name `name_k`, element `k` of a hook array `name`, otherwise `nothing`
+function split_array_index(s::Symbol)
+    stem_k = rsplit(String(s), "_"; limit=2)
+    length(stem_k) == 2 || return nothing
+    k = tryparse(Int, stem_k[2])
+    return isnothing(k) ? nothing : Symbol(stem_k[1]) => k
 end
 
 """
@@ -285,6 +302,7 @@ function _flatten(g::SchematicGraph, depth)
     end
     # For each original node, add the node or subgraph
     nodemap = Dict{Int, UnitRange{Int}}() # Map original index to new index range
+    replaced = Set{Int}() # Original indices of composite nodes replaced by their graphs
     for (idx, node) in enumerate(nodes(g))
         comp = component(node)
         if depth != 0 && comp isa AbstractCompositeComponent
@@ -294,11 +312,19 @@ function _flatten(g::SchematicGraph, depth)
             # So we get the raw subgraph and flatten iteratively outside this loop
             subg = graph(comp)
             nodemap[idx] = (nv0 + 1):(nv0 + length(nodes(subg)))
+            push!(replaced, idx)
             add_graph!(g2, subg; id_prefix=(node.id * "."))
             # vertex properties are lost, except for additional_hooks, which get assigned to root
+            # alongside the root's own
             add_hooks = additional_hooks(g, node)
-            !isempty(add_hooks) &&
-                set_props!(g2.graph, nv0 + 1, Dict(:additional_hooks => add_hooks))
+            !isempty(add_hooks) && set_props!(
+                g2.graph,
+                nv0 + 1,
+                Dict(
+                    :additional_hooks =>
+                        merge(additional_hooks(g2, g2[nv0 + 1]), add_hooks)
+                )
+            )
         else
             g2.node_dict[Symbol(node.id)] = node
             push!(g2.nodes, node)
@@ -313,18 +339,19 @@ function _flatten(g::SchematicGraph, depth)
         s, d = Tuple(edge)
         hsym_s = get_prop(g, g[s], g[d], g[s])
         hsym_d = get_prop(g, g[s], g[d], g[d])
-        # Indices and hook symbols in flattened graph
-        s2, hsym_s2 = if length(nodemap[s]) > 1
+        # Indices and hook symbols in flattened graph. An additional hook of a replaced node
+        # stays on the root of its graph, where it was moved above.
+        s2, hsym_s2 = if s in replaced && !haskey(additional_hooks(g, g[s]), hsym_s)
             n_idx, h_c = decompose_hookname(component(g[s]), hsym_s)
             nodemap[s][n_idx], h_c
         else
-            only(nodemap[s]), hsym_s
+            first(nodemap[s]), hsym_s
         end
-        d2, hsym_d2 = if length(nodemap[d]) > 1
+        d2, hsym_d2 = if d in replaced && !haskey(additional_hooks(g, g[d]), hsym_d)
             n_idx, h_c = decompose_hookname(component(g[d]), hsym_d)
             nodemap[d][n_idx], h_c
         else
-            only(nodemap[d]), hsym_d
+            first(nodemap[d]), hsym_d
         end
         eprops[:nodehooks] =
             Dict{ComponentNode, Symbol}(g2[s2] => hsym_s2, g2[d2] => hsym_d2)

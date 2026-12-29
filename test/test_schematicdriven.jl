@@ -2078,6 +2078,230 @@ end
     @test isempty(component(rn)._path)
 end
 
+@testitem "BasicCompositeComponent hook_map" setup = [CommonTestSetup] begin
+    using .SchematicDrivenLayout
+    import .SchematicDrivenLayout: route!, decompose_hookname, map_hooks
+
+    g = SchematicGraph("spacers")
+    n1 = add_node!(g, Spacer(name="first", p1=Point(10μm, 0μm)))
+    fuse!(g, n1 => :p1_east, Spacer(name="second", p1=Point(10μm, 0μm)) => :p0_west)
+    hook_map = Dict((1 => :p0_west) => :input, (2 => :p1_east) => :output)
+    mapped = BasicCompositeComponent(g; hook_map)
+    unmapped = BasicCompositeComponent(g)
+
+    @test map_hooks(mapped) == hook_map
+    @test isempty(map_hooks(unmapped))
+    h = hooks(mapped)
+    @test h.input == hooks(unmapped)._1_p0_west
+    @test h.output == hooks(unmapped)._2_p1_east
+    @test !haskey(h, :_1_p0_west) && !haskey(h, :_2_p1_east)
+    @test h._2_p0_west == hooks(unmapped)._2_p0_west
+    @test length(h) == length(hooks(unmapped))
+    @test hooks(mapped, 2, :p1_east) == h.output
+    @test decompose_hookname(mapped, :output) == (2 => :p1_east)
+    @test decompose_hookname(mapped, :_2_p0_west) == (2 => :p0_west)
+    @test_throws "No hook _2_p1_east" decompose_hookname(mapped, :_2_p1_east)
+
+    # A reparameterized copy keeps the map
+    mapped2 = mapped("spacers2", ((;), (; p1=Point(20μm, 0μm))))
+    @test map_hooks(mapped2) == hook_map
+    @test hooks(mapped2).output.p ≈ Point(30μm, 0μm)
+
+    # Fusing and routing to mapped hooks place everything as the `_i_h` names do,
+    # before and after flattening
+    function outer(cc, input, output)
+        g = SchematicGraph("outer")
+        n0 = add_node!(g, Spacer(name="start", p1=Point(0μm, 10μm)))
+        ccn = fuse!(g, n0 => :p1_north, cc => input)
+        n_end =
+            fuse!(g, n0 => :p0_south, Spacer(name="end", p1=Point(10μm, 0μm)) => :p1_west)
+        route!(
+            g,
+            Paths.StraightAnd90(5μm),
+            ccn => output,
+            n_end => :p0_east,
+            Paths.Trace(1μm),
+            GDSMeta()
+        )
+        return g
+    end
+    g_mapped = outer(mapped, :input, :output)
+    g_unmapped = outer(unmapped, :_1_p0_west, :_2_p1_east)
+    for (gm, gu) in (
+        (g_mapped, g_unmapped),
+        (
+            SchematicDrivenLayout.flatten(g_mapped),
+            SchematicDrivenLayout.flatten(g_unmapped)
+        )
+    )
+        fm = plan(gm; log_dir=nothing)
+        fu = plan(gu; log_dir=nothing)
+        @test length(nodes(gm)) == length(nodes(gu))
+        @test all(origin(fm, m) ≈ origin(fu, u) for (m, u) in zip(nodes(gm), nodes(gu)))
+        route_m = only(find_components(RouteComponent, gm))
+        route_u = only(find_components(RouteComponent, gu))
+        path_m = SchematicDrivenLayout.path(component(gm[route_m]))
+        path_u = SchematicDrivenLayout.path(component(gu[route_u]))
+        @test p0(path_m) ≈ p0(path_u) && p1(path_m) ≈ p1(path_u)
+        @test pathlength(path_m) ≈ pathlength(path_u)
+    end
+
+    # Hooks that aren't plain `_i_h` names (elements of hook arrays, additional hooks) resolve
+    # in `flatten` whether they are mapped or not
+    g_arr = SchematicGraph("arrays")
+    n_sp = add_node!(g_arr, Spacer(name="spacer", p1=Point(10μm, 0μm)))
+    arr_hooks = (;
+        arr=[PointHook(0μm, 0μm, 0°), PointHook(5μm, 0μm, 180°)],
+        solo=PointHook(1μm, 1μm, 90°)
+    )
+    fuse!(
+        g_arr,
+        n_sp => :p1_east,
+        BasicComponent(CoordinateSystem("arr", nm), arr_hooks) => :solo
+    )
+    SchematicDrivenLayout.set_props!(
+        g_arr.graph,
+        1,
+        Dict(:additional_hooks => Dict{Symbol, Hook}(:extra => PointHook(3μm, 3μm, 0°)))
+    )
+    function start_origins(cc, h)
+        g = SchematicGraph("outer")
+        ccn = add_node!(g, cc)
+        fuse!(g, ccn => h, Spacer(name="start", p1=Point(0μm, 10μm)) => :p0_south)
+        gf = SchematicDrivenLayout.flatten(g)
+        return map((g, gf)) do g
+            start = only(filter(n -> name(component(n)) == "start", nodes(g)))
+            return origin(plan(g; log_dir=nothing), start)
+        end
+    end
+    for (hook_map, h, expected) in (
+        (Dict(), :_2_arr_2, Point(11μm, 4μm)),
+        (Dict((1 => :p0_west) => :input), :_2_arr_2, Point(11μm, 4μm)),
+        (Dict((2 => :arr) => :ports), :ports_2, Point(11μm, 4μm)),
+        (Dict(), :_1_extra, Point(3μm, 3μm)),
+        (Dict((1 => :p0_west) => :input), :_1_extra, Point(3μm, 3μm)),
+        (Dict((1 => :extra) => :port), :port, Point(3μm, 3μm))
+    )
+        cc = BasicCompositeComponent(g_arr; hook_map)
+        @test all(≈(expected), start_origins(cc, h))
+    end
+    # The `_i_h` name of an element of a mapped hook array isn't a hook
+    @test_throws "No hook _2_arr_2" decompose_hookname(
+        BasicCompositeComponent(g_arr; hook_map=Dict((2 => :arr) => :ports)),
+        :_2_arr_2
+    )
+    @test_throws "No hook x_1_p0_west" decompose_hookname(unmapped, :x_1_p0_west)
+
+    # A composite with one subcomponent flattens, mapped or not
+    g_one = SchematicGraph("one")
+    add_node!(g_one, Spacer(name="spacer", p1=Point(10μm, 0μm)))
+    for (hook_map, h) in
+        ((Dict((1 => :p1_east) => :output), :output), (Dict(), :_1_p1_east))
+        cc = BasicCompositeComponent(g_one; hook_map)
+        @test all(≈(Point(10μm, 0μm)), start_origins(cc, h))
+    end
+
+    # An additional hook on a composite's node stays on the root of its graph in `flatten`
+    for (g_cc, hook_map) in (
+        (g_one, Dict()),
+        (g_one, Dict((1 => :p1_east) => :output)),
+        (g, Dict()),
+        (g, hook_map)
+    )
+        cc = BasicCompositeComponent(g_cc; hook_map)
+        @test all(≈(Point(5μm, 5μm)), start_origins(cc, PointHook(5μm, 5μm, 0°)))
+    end
+    # A scalar hook named like an element of a mapped hook array is still a hook
+    g_foo = SchematicGraph("foo")
+    foo_hooks = (; foo=PointHook(1μm, 0μm, 0°), foo_2=PointHook(2μm, 0μm, 0°))
+    add_node!(g_foo, BasicComponent(CoordinateSystem("foo", nm), foo_hooks))
+    cc_foo = BasicCompositeComponent(g_foo; hook_map=Dict((1 => :foo) => :bar))
+    @test all(≈(Point(2μm, 0μm)), start_origins(cc_foo, :_1_foo_2))
+    @test all(≈(Point(1μm, 0μm)), start_origins(cc_foo, :bar))
+
+    # Other composite types with one subcomponent flatten too: hook array elements,
+    # additional hooks inside the composite and on its node
+    @compdef struct OneNodeComposite <: CompositeComponent
+        name = "onenode"
+    end
+    function SchematicDrivenLayout._build_subcomponents(::OneNodeComposite)
+        arr = [PointHook(0μm, 5μm, 90°), PointHook(0μm, 10μm, 90°)]
+        return (BasicComponent(CoordinateSystem("arr", nm), (; arr)),)
+    end
+    function SchematicDrivenLayout._graph!(
+        g::SchematicGraph,
+        ::OneNodeComposite,
+        subcomps::NamedTuple
+    )
+        n = add_node!(g, only(subcomps))
+        SchematicDrivenLayout.set_props!(
+            g.graph,
+            1,
+            Dict(
+                :additional_hooks => Dict{Symbol, Hook}(:extra => PointHook(3μm, 3μm, 0°))
+            )
+        )
+        return n
+    end
+    SchematicDrivenLayout.map_hooks(::Type{OneNodeComposite}) = Dict((1 => :arr) => :arr)
+    for (h, expected) in (
+        (:arr_2, Point(0μm, 10μm)),
+        (:_1_extra, Point(3μm, 3μm)),
+        (PointHook(5μm, 5μm, 0°), Point(5μm, 5μm))
+    )
+        @test all(≈(expected), start_origins(OneNodeComposite(), h))
+    end
+    # The node's additional hooks join those of the root rather than replacing them
+    g_both = SchematicGraph("both")
+    n_both = add_node!(g_both, OneNodeComposite())
+    fuse!(
+        g_both,
+        n_both => PointHook(5μm, 5μm, 0°),
+        Spacer(name="start", p1=Point(0μm, 10μm)) => :p0_south
+    )
+    fuse!(
+        g_both,
+        n_both => :_1_extra,
+        Spacer(name="start2", p1=Point(0μm, 10μm)) => :p0_south
+    )
+    for gb in (g_both, SchematicDrivenLayout.flatten(g_both))
+        fp = plan(gb; log_dir=nothing)
+        start2 = only(filter(n -> name(component(n)) == "start2", nodes(gb)))
+        @test origin(fp, start2) ≈ Point(3μm, 3μm)
+    end
+
+    # A mapped composite nested in another composite flattens fully
+    inner = BasicCompositeComponent(g; hook_map)
+    g_nest = SchematicGraph("nest")
+    n_in = add_node!(g_nest, inner)
+    fuse!(g_nest, n_in => :output, Spacer(name="third", p1=Point(10μm, 0μm)) => :p0_west)
+    nested = BasicCompositeComponent(g_nest; hook_map=Dict((2 => :p1_east) => :output))
+    @test all(≈(Point(30μm, 0μm)), start_origins(nested, :output))
+    @test all(≈(Point(20μm, 0μm)), start_origins(nested, :_1_output))
+    @test length(nodes(SchematicDrivenLayout.flatten(graph(nested)))) == 3
+
+    @test_throws "No hook inptu found" decompose_hookname(mapped, :inptu)
+    @test_throws "more than one hook the name port" BasicCompositeComponent(
+        g;
+        hook_map=Dict((1 => :p0_west) => :port, (2 => :p1_east) => :port)
+    )
+    @test_throws "more than one hook the name port" BasicCompositeComponent(
+        g;
+        hook_map=[(1 => :p0_west) => :port, (2 => :p1_east) => :port]
+    )
+    # Names of the form `_i_h` are kept for unmapped hooks, except a hook's own
+    @test_throws "names _2_p1_east of the form `_i_h`" BasicCompositeComponent(
+        g;
+        hook_map=Dict((1 => :p0_west) => :_2_p1_east)
+    )
+    @test_throws "names _1_p1 of the form `_i_h`" BasicCompositeComponent(
+        g_arr;
+        hook_map=Dict((2 => :arr) => :_1_p1)
+    )
+    own = BasicCompositeComponent(g; hook_map=Dict((1 => :p0_west) => :_1_p0_west))
+    @test decompose_hookname(own, :_1_p0_west) == (1 => :p0_west)
+end
+
 @testitem "Schematic rule checking: Hook styles in composite components" setup =
     [CommonTestSetup] begin
     using .SchematicDrivenLayout

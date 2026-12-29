@@ -8,6 +8,9 @@ The format of this changelog is based on
 
 ### Added
 
+  - `BasicCompositeComponent` takes a `hook_map` keyword, a `Dict` like the one `map_hooks`
+    returns for other composite components, so a subcomponent hook can be exposed as
+    `:readout` instead of `:_2_readout`. (#19)
   - `render_conformal!(sm, sch, target::SolidModelTarget)` renders the target's 3D groups,
     conformal by construction: volumes share their faces, without a fragment pass. Like the
     rest of the schematic-level `render_conformal!`, this is experimental.
@@ -55,6 +58,15 @@ The format of this changelog is based on
     dropped.
   - A curve-preserving Boolean could return a region whose exterior has two points or none,
     such as a sliver where two circles touch. Such regions are now left out.
+  - `flatten` resolves more hooks of composite components. Previously, planning the flattened
+    graph logged "does not have hook" and left the node at the origin, or `flatten` threw, for
+    a node fused or routed to:
+      + an additional hook of the composite's first subcomponent, when the composite's node
+        also had additional hooks;
+      + any hook of a composite component with a single subcomponent;
+      + an additional hook of the composite's node, as `fuse!(g, node => hook, ...)` adds;
+      + on composite types other than `BasicCompositeComponent`, an element `name_k` of a hook
+        array, or an additional hook of a subcomponent.
 
   - `route!` with a `TaperTrace` or `TaperCPW` tapers once over the whole route
     ([#12](https://github.com/aws-cqc/DeviceLayout.jl/issues/12)).
