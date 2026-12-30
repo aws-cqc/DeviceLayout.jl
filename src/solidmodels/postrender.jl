@@ -347,7 +347,7 @@ function translate!(group, dx, dy, dz; copy=true)
     left = _shared_with_stationary(before)
     k.translate(dt, shift...)
     _synchronize!(sm)
-    _follow_moved!(sm, held, before, _boundary_closure(dt), boxes, shift)
+    _follow_moved!(sm, held, before, _boundary_closure(dt), boxes, shift, left)
     isempty(left) || _warn_left_behind(left, held)
     return dt
 end
@@ -418,31 +418,26 @@ _group_is_live(sm::SolidModel, nm, d) =
 
 # Re-register `groups` on the moved entities. A translation keeps the topology, so the
 # boundary walks `before` and `after` the move pair up by position. `boxes` holds the
-# bounding boxes of the groups' members before the move.
-function _follow_moved!(sm::SolidModel, groups, before, after, boxes, shift)
+# bounding boxes of the groups' members before the move. `left` holds the boundary entities
+# shared with an entity that stays: gmsh leaves them under their tags, where they were, and
+# gives the moved entities copies under new tags, so group members among them keep their tags.
+function _follow_moved!(sm::SolidModel, groups, before, after, boxes, shift, left)
     length(before) == length(after) && all(b[1] == a[1] for (b, a) in zip(before, after)) ||
         error(
             "translate!: the boundary of the moved entities changed, so their physical " *
             "groups cannot be updated. Re-register them with `sm[name] = dimtags`."
         )
     partner = Dict(zip(before, after))
-    present = Set{Tuple{Int32, Int32}}(gmsh.model.getEntities())
+    stays = Set(left)
     # Loose enough for OCC's box padding, relative to the box's position.
-    at(box, was, by) =
-        all(isapprox(box[i], was[i] + by[mod1(i, 3)]; atol=1e-5, rtol=1e-9) for i = 1:6)
-    # A boundary entity shared with an entity that stays is not moved: gmsh leaves it under
-    # its tag, where it was, and gives the moved entity a copy under a new tag. Such a member
-    # keeps its tag. The box is compared as well, in case gmsh reused the tag.
-    stayed(m) =
-        partner[m] != m &&
-        m in present &&
-        at(gmsh.model.getBoundingBox(m...), boxes[m], (0, 0, 0))
+    at(box, was) =
+        all(isapprox(box[i], was[i] + shift[mod1(i, 3)]; atol=1e-5, rtol=1e-9) for i = 1:6)
     for (nm, d, members) in groups
-        followed = [m for m in members if haskey(partner, m) && !stayed(m)]
+        followed = [m for m in members if haskey(partner, m) && !(m in stays)]
         # Every member is shared with an entity that stays, so gmsh left the group alone.
         isempty(followed) && continue
         for m in followed
-            at(gmsh.model.getBoundingBox(partner[m]...), boxes[m], shift) || error(
+            at(gmsh.model.getBoundingBox(partner[m]...), boxes[m]) || error(
                 "translate!: could not find where $m of group $(repr(nm)) (dim $d) " *
                 "moved to. Re-register the group with `sm[name] = dimtags`."
             )
