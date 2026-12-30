@@ -201,11 +201,10 @@ The format of this changelog is based on
     called `eval` into `Unitful`, which Julia forbids during precompilation, and each unit
     string such as `"400.0μm"` stayed a `String`.
   - `SolidModels.translate!` with `copy=false` keeps the physical groups of the entities it
-    moves, including groups on their boundaries, and `SolidModels.remove_group!` also drops
-    the record of any other group whose entities it removed. Both used to leave the
-    `SolidModel` listing groups that gmsh no longer had. A boundary entity shared with an
-    entity that is not moved stays in place and in its groups, with a warning, since the
-    moved part is no longer joined to its neighbour there.
+    moves, including groups on their boundaries. It used to leave the `SolidModel` listing
+    groups that gmsh no longer had. A boundary entity shared with an entity that is not
+    moved stays in place and in its groups, with a warning, since the moved part is no
+    longer joined to its neighbour there.
   - `SolidModels.translate!` with `copy=false` throws an `ArgumentError` for an entity on
     the boundary of an entity that is not moved, such as a face of a volume. It used to
     leave that entity in place and add a detached copy. Move the parent entity, or pass

@@ -1362,15 +1362,9 @@ function remove_group!(group::PhysicalGroup; recursive=true, remove_entities=tru
     end
     gmsh.model.removePhysicalGroups([group.dim, group.grouptag])
     delete!(dimgroupdict(sm, group.dim), group.name)
-    # Gmsh drops a group once its last entity is removed. Drop the record of any group that
-    # this emptied, so that `sm` lists only groups that exist.
-    filter!(((nm, d, _),) -> haskey(dimgroupdict(sm, d), nm), others)
-    if !isempty(others)
-        _synchronize!(sm)
-        for (nm, d, _) in others
-            _group_is_live(sm, nm, d) || delete!(dimgroupdict(sm, d), nm)
-        end
-    end
+    # Re-record the other groups that lost entities. A group this emptied stays listed and
+    # is recorded with no members, as after a boolean that consumes a group's entities.
+    any(((nm, d, _),) -> hasgroup(sm, nm, d), others) && _synchronize!(sm)
     return Tuple{Int32, Int32}[]
 end
 

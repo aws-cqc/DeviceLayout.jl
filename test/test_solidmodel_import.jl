@@ -1771,11 +1771,12 @@ end
         ]
         import_solid!(sm, xao; groupname=nothing)
 
-        # Removing the box removes its faces: "top" is emptied and its record goes with it,
-        # while "tops" and "both" keep their members on the other box.
+        # Removing the box removes its faces: "top" is emptied and stays listed with no
+        # members, while "tops" and "both" keep their members on the other box.
         remove_group!(sm, "vac", 3)
         @test groups(sm) ==
-              Set([("sol", 3), ("both", 3), ("tops", 2), ("b1", 2), ("b2", 2)])
+              Set([("top", 2), ("sol", 3), ("both", 3), ("tops", 2), ("b1", 2), ("b2", 2)])
+        @test isempty(dimtags(sm["top", 2]))
         @test dimtags(sm["both", 3]) == [(3, b2)]
         @test length(dimtags(sm["tops", 2])) == 1
         import_solid!(sm, brep; groupname="sq")
