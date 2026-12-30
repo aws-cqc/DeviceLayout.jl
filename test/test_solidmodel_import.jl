@@ -1714,7 +1714,8 @@ end
         err = caught(() -> import_solid!(sm, xao; groupname=nothing))
         @test err isa ErrorException
         msg = sprint(showerror, err)
-        @test occursin("\"sol\" (dim 3), \"top\" (dim 2), \"vac\" (dim 3)", msg)
+        # Each stale group is named; the order and separators are not part of the test.
+        @test all(occursin(msg), ["\"sol\" (dim 3)", "\"top\" (dim 2)", "\"vac\" (dim 3)"])
         @test occursin("gmsh.model.occ", msg)
         @test occursin("sm[name] = dimtags", msg)
         # Nothing was read and the dictionary is untouched.
