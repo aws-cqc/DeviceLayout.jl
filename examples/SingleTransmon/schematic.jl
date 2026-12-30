@@ -23,11 +23,16 @@ import .ExamplePDK.SimpleJunctions: ExampleSimpleJunction
         hanger_length=500μm,
         bend_radius=50μm,
         wave_ports::Bool=false,
+        domain_center=nothing,
         log_dir="build") -> (floorplan, target)
 
 Plan the single-transmon schematic (rectangular transmon island, claw resonator, readout
 feedline with lumped or wave ports) and return it with the single-chip `SolidModelTarget`
 that retains the port and lumped-element groups. The schematic's log is written to `log_dir`.
+
+The simulation domain is centered on the floorplan, or on the point `domain_center`. Its
+center then does not move with the design's parameters, as design velocities need: for
+example, the floorplan's center at the nominal parameters.
 """
 function single_transmon_schematic(;
     shield_width=2μm,
@@ -42,6 +47,7 @@ function single_transmon_schematic(;
     hanger_length=500μm,
     bend_radius=50μm,
     wave_ports::Bool=false,
+    domain_center=nothing,
     log_dir="build"
 )
     #### Reset name counter for consistency within a Julia session
@@ -134,7 +140,7 @@ function single_transmon_schematic(;
     substrate_x = 4mm # wave port domain boundary needs to touch the readout line
     substrate_y = 3.7mm
 
-    center_xyz = DeviceLayout.center(floorplan)
+    center_xyz = something(domain_center, DeviceLayout.center(floorplan))
     chip = centered(Rectangle(substrate_x + 10μm, substrate_y + 10μm), on_pt=center_xyz)
     sim_area = centered(Rectangle(substrate_x, substrate_y), on_pt=center_xyz)
 

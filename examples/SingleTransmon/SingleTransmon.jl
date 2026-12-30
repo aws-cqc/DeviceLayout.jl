@@ -26,6 +26,7 @@ include("schematic.jl")
         hanger_length=500μm,
         bend_radius=50μm,
         wave_ports::Bool=false,
+        domain_center=nothing,
         save_mesh::Bool=false,
         save_gds::Bool=false,
         mesh_order=2)
@@ -45,6 +46,7 @@ function single_transmon(;
     hanger_length=500μm,
     bend_radius=50μm,
     wave_ports::Bool=false,
+    domain_center=nothing,
     save_mesh::Bool=false,
     save_gds::Bool=false,
     mesh_order=2
@@ -61,7 +63,8 @@ function single_transmon(;
         meander_turn_count,
         hanger_length,
         bend_radius,
-        wave_ports
+        wave_ports,
+        domain_center
     )
     sm = SolidModel("test", overwrite=true)
 
