@@ -488,27 +488,23 @@ function _check_groups_current(sm::SolidModel)
     kernel(sm).synchronize()
     gone, partial = String[], String[]
     current = _group_members(sm)
-    for d = 0:3
-        isempty(dimgroupdict(sm, d)) && continue
-        existing = Set(last.(gmsh.model.getPhysicalGroups(d)))
-        for (nm, pg) in dimgroupdict(sm, d)
-            label = "$(repr(nm)) (dim $d)"
-            recorded = get(sm.members, (d, pg.grouptag), nothing)
-            if !(pg.grouptag in existing)
-                # An empty record means an operation consumed the group's entities.
-                isnothing(recorded) || !isempty(recorded) || continue
-                push!(gone, label)
-            else
-                isnothing(recorded) ||
-                    recorded ⊆ get(current, (d, pg.grouptag), Int32[]) ||
-                    push!(partial, label)
-            end
+    for d = 0:3, (nm, pg) in dimgroupdict(sm, d)
+        label = "$(repr(nm)) (dim $d)"
+        recorded = get(sm.members, (d, pg.grouptag), nothing)
+        live = get(current, (d, pg.grouptag), nothing)
+        if isnothing(live)
+            # Gmsh drops a group with no entities left. One recorded with no members was
+            # emptied by an operation that consumed its entities.
+            recorded == Int32[] || push!(gone, label)
+        elseif !isnothing(recorded) && !(recorded ⊆ live)
+            push!(partial, label)
         end
     end
     isempty(gone) && isempty(partial) && return nothing
     # `Dict` order is arbitrary; sorted lists read and test reproducibly
     problems = String[]
-    isempty(gone) || push!(problems, "$(join(sort!(gone), ", ")) no longer exist in gmsh")
+    verb = length(gone) == 1 ? "no longer exists" : "no longer exist"
+    isempty(gone) || push!(problems, "$(join(sort!(gone), ", ")) $verb in gmsh")
     isempty(partial) || push!(problems, "$(join(sort!(partial), ", ")) lost entities")
     return error(
         "import_solid!: physical groups of SolidModel $(repr(name(sm))): " *

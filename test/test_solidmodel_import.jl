@@ -1659,7 +1659,7 @@ end
     end
 end
 
-@testitem "import_solid! rejects a model with stale groups" setup =
+@testitem "import_solid! rejects a model with stale groups (#391)" setup =
     [CommonTestSetup, QuietGmshSetup] begin
     using DeviceLayout.SolidModels
     import DeviceLayout.SolidModels:

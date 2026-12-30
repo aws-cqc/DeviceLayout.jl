@@ -160,9 +160,9 @@ struct SolidModel{T <: SolidModelKernel}
     name::String
     groups::NTuple{4, DimGroupDict}
     kernel::T
-    # The entity tags of each live group by `(dim, grouptag)`, as of its registration or
+    # The entity tags of each listed group by `(dim, grouptag)`, as of its registration or
     # the last `_synchronize!`, so `_check_groups_current` can tell when a raw OCC call
-    # took entities out of a group that still exists.
+    # took entities out of a group. A group an operation emptied is recorded with none.
     members::Dict{Tuple{Int32, Int32}, Vector{Int32}}
 
     function SolidModel(

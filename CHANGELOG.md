@@ -185,6 +185,11 @@ The format of this changelog is based on
 
 ### Fixed
 
+  - A `.xao` import could give one of the file's groups the name of a group that an earlier
+    operation had emptied, such as the tool group of `difference_geom!` with
+    `remove_tool=true`. Gmsh keeps an emptied group's name under its old tag, and the
+    file's group arriving with that tag took it. `import_solid!` now clears the names of
+    the model's groups before the merge and re-registers them afterwards.
   - `SolidModels.import_solid!` no longer slows down with the size of the model when it
     moves a `.xao` part into place
     ([#394](https://github.com/aws-cqc/DeviceLayout.jl/issues/394)). A `.xao` merge
