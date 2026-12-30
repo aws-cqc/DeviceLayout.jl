@@ -217,7 +217,7 @@ function import_solid!(
             check_groups=!is_xao
         )
     catch
-        _restore_groups!(sm, own_groups)
+        _restore_groups!(sm, own_groups; synchronize=true)
         rethrow()
     end
     _restore_groups!(sm, own_groups)
@@ -472,12 +472,13 @@ end
 
 # Re-register groups stripped by a `.xao` merge as `setindex!` would, which allocates fresh
 # tags. The dict's stale entries are removed first so it does not try to delete a tag that no
-# longer exists. One synchronize covers all of them. A plain one: after a failed stale-group
-# check, `_synchronize!` would record the damaged groups as current, and a retried import
-# would pass. `set_group!` records the restored groups itself.
-function _restore_groups!(sm::SolidModel, groups)
+# longer exists. The import has just synchronized, by placing or merging, unless it failed
+# partway; a synchronize costs time in proportion to the whole model. A plain one: after a
+# failed stale-group check, `_synchronize!` would record the damaged groups as current, and
+# a retried import would pass. `set_group!` records the restored groups itself.
+function _restore_groups!(sm::SolidModel, groups; synchronize=false)
     gmsh.model.set_current(name(sm))
-    kernel(sm).synchronize()
+    synchronize && kernel(sm).synchronize()
     for (d, nm, tags) in groups
         delete!(dimgroupdict(sm, d), nm)
         set_group!(sm, [(d, t) for t in tags], nm)
@@ -551,7 +552,8 @@ _per_copy(x, n, kw) = fill(x, n)
 
 # Register `name => dimtags` entries, merging entries with the same name into one group.
 # Names may be `Symbol`s, as for `sm[name] = ...`. They are registered in order of first
-# appearance so group tags are deterministic. One synchronize covers all of them.
+# appearance so group tags are deterministic. The import has synchronized after placing the
+# entities, so none is needed here.
 function _register_merged!(sm::SolidModel, entries)
     merged = Dict{String, Vector{Tuple{Int32, Int32}}}()
     order = String[]
@@ -561,7 +563,6 @@ function _register_merged!(sm::SolidModel, entries)
         append!(merged[key], dts)
     end
     gmsh.model.set_current(name(sm))
-    _synchronize!(sm)
     for nm in order
         set_group!(sm, merged[nm], nm)
     end
@@ -664,7 +665,8 @@ table before the merge removes anything to collide with, and stripping again aft
 `setindex!` to allocate every tag fresh.
 """
 function _merge_xao!(sm::SolidModel, filename)
-    _synchronize!(sm)
+    # No synchronize: the stale-group check before the import has just done one, and work in
+    # a scratch model leaves this one unchanged.
     own_groups =
         [(Int32(d), nm, entitytags(pg)) for d = 0:3 for (nm, pg) in dimgroupdict(sm, d)]
     _strip_physical_groups!()
