@@ -89,6 +89,14 @@ re-registered with fresh gmsh tags, so look them up by name afterwards rather th
 authored in mm needs `scale=1000`. `format` is ignored, and the file's own groups cover all
 dimensions.
 
+Gmsh takes an entity moved or removed outside the `SolidModel`, for example by a raw
+`gmsh.model.occ.translate` or `rotate`, out of its physical groups, and drops a group left
+empty. `import_solid!` throws an error naming the groups listed in `sm` that lost entities
+this way since the last `SolidModel` operation that changed the model. That operation
+records the groups as they are, so damage done before it is not caught. After a raw call,
+re-register the groups it touched with `sm[name] = dimtags`, or remove them with
+`remove_group!(sm, name, dim; remove_entities=false)`.
+
 Once imported, make it conformal with existing geometry, e.g. with
 `fragment_near!(sm, groupname)` (see [`fragment_near!`](@ref)) or
 `fragment_geom!(sm, groupname, "pad_metal", 3, 3)`.
@@ -159,7 +167,12 @@ function import_solid!(
     group_maps = _per_copy(group_map, n, :group_map)
 
     gmsh.model.set_current(name(sm))
+    # An import re-registers the model's groups and, for a `.xao`, names the file's groups
+    # from gmsh's registry, so a stale group would be lost or mislabeled without a trace. A
+    # `.xao` merge strips the groups, so it is checked before anything is read. A STEP or
+    # BREP import is checked at the synchronize that places it, saving one synchronize.
     is_xao = lowercase(splitext(filename)[2]) == ".xao"
+    is_xao && _check_groups_current(sm)
     if is_xao && any(i -> _moves(transforms[i], zs[i], scale, flips[i]), 1:n)
         # A `.xao` merge synchronizes its entities, and moving synchronized entities makes
         # the next synchronize take time in proportion to the whole model. So the part is
@@ -200,10 +213,11 @@ function import_solid!(
             zs,
             flips,
             is_xao ? scale : 1.0;
-            needs_map=!isempty(file_groups) && any(!isnothing, group_maps[1:(n - 1)])
+            needs_map=!isempty(file_groups) && any(!isnothing, group_maps[1:(n - 1)]),
+            check_groups=!is_xao
         )
     catch
-        _restore_groups!(sm, own_groups)
+        _restore_groups!(sm, own_groups; synchronize=true)
         rethrow()
     end
     _restore_groups!(sm, own_groups)
@@ -254,7 +268,8 @@ function _place_copies!(
     zs,
     flips,
     place_scale;
-    needs_map
+    needs_map,
+    check_groups=false
 )
     # OCC can read an empty or corrupt BREP without an error and import nothing.
     isempty(proto) &&
@@ -302,7 +317,11 @@ function _place_copies!(
         _place_imported!(dts, transforms[i], zs[i]; scale=place_scale, flip=flips[i])
     end
     _place_imported!(proto, transforms[n], zs[n]; scale=place_scale, flip=flips[n])
-    _synchronize!(sm)
+    if check_groups
+        _synchronize_checked!(sm, reduce(vcat, copies; init=roots))
+    else
+        _synchronize!(sm)
+    end
 
     placed = [filter(dt -> dt[1] == top, cp) for cp in copies]
     push!(placed, solids)
@@ -453,14 +472,73 @@ end
 
 # Re-register groups stripped by a `.xao` merge as `setindex!` would, which allocates fresh
 # tags. The dict's stale entries are removed first so it does not try to delete a tag that no
-# longer exists. One synchronize covers all of them.
-function _restore_groups!(sm::SolidModel, groups)
+# longer exists. The import has just synchronized, by placing or merging, unless it failed
+# partway; a synchronize costs time in proportion to the whole model. A plain one: after a
+# failed stale-group check, `_synchronize!` would record the damaged groups as current, and
+# a retried import would pass. `set_group!` records the restored groups itself.
+function _restore_groups!(sm::SolidModel, groups; synchronize=false)
     gmsh.model.set_current(name(sm))
-    _synchronize!(sm)
+    synchronize && kernel(sm).synchronize()
     for (d, nm, tags) in groups
         delete!(dimgroupdict(sm, d), nm)
         set_group!(sm, [(d, t) for t in tags], nm)
     end
+end
+
+# Synchronize `sm` and check its groups with `_check_groups_current` before recording them.
+# The just-imported entities `imported` are in no group, so they do not affect the check; on
+# an error they are removed, leaving the model as it was before the import.
+function _synchronize_checked!(sm::SolidModel, imported)
+    kernel(sm).synchronize()
+    try
+        _check_groups_current(sm; synchronize=false)
+    catch
+        gmsh.model.occ.remove(imported, true)
+        kernel(sm).synchronize()
+        rethrow()
+    end
+    _record_members!(sm)
+    return nothing
+end
+
+"""
+    _check_groups_current(sm::SolidModel; synchronize=true)
+
+Throw an error if a physical group listed in `sm` no longer exists in gmsh or lost entities
+since `sm` last recorded its members. Gmsh takes an entity moved or removed outside the
+`SolidModel` API out of its groups, and an import would then drop or mislabel the groups.
+"""
+function _check_groups_current(sm::SolidModel; synchronize=true)
+    # Gmsh updates the groups only at a synchronize. A plain one: `_synchronize!` would
+    # overwrite the records with the damaged groups.
+    synchronize && kernel(sm).synchronize()
+    gone, partial = String[], String[]
+    current = _group_members(sm)
+    for d = 0:3, (nm, pg) in dimgroupdict(sm, d)
+        label = "$(repr(nm)) (dim $d)"
+        recorded = get(sm.members, (d, pg.grouptag), nothing)
+        live = get(current, (d, pg.grouptag), nothing)
+        if isnothing(live)
+            # Gmsh drops a group with no entities left. One recorded with no members was
+            # emptied by an operation that consumed its entities.
+            recorded == Int32[] || push!(gone, label)
+        elseif !isnothing(recorded) && !(recorded ⊆ live)
+            push!(partial, label)
+        end
+    end
+    isempty(gone) && isempty(partial) && return nothing
+    # `Dict` order is arbitrary; sorted lists read and test reproducibly
+    problems = String[]
+    verb = length(gone) == 1 ? "no longer exists" : "no longer exist"
+    isempty(gone) || push!(problems, "$(join(sort!(gone), ", ")) $verb in gmsh")
+    isempty(partial) || push!(problems, "$(join(sort!(partial), ", ")) lost entities")
+    return error(
+        "import_solid!: physical groups of SolidModel $(repr(name(sm))): " *
+        "$(join(problems, "; ")), probably because their entities were " *
+        "moved or removed by a raw `gmsh.model.occ` call. Re-register them with " *
+        "`sm[name] = dimtags`, or drop them with `remove_group!(sm, name, dim; " *
+        "remove_entities=false)`, before importing."
+    )
 end
 
 # Expand a keyword of the multi-placement `import_solid!` to one value per copy.
@@ -474,7 +552,8 @@ _per_copy(x, n, kw) = fill(x, n)
 
 # Register `name => dimtags` entries, merging entries with the same name into one group.
 # Names may be `Symbol`s, as for `sm[name] = ...`. They are registered in order of first
-# appearance so group tags are deterministic. One synchronize covers all of them.
+# appearance so group tags are deterministic. The import has synchronized after placing the
+# entities, so none is needed here.
 function _register_merged!(sm::SolidModel, entries)
     merged = Dict{String, Vector{Tuple{Int32, Int32}}}()
     order = String[]
@@ -484,7 +563,6 @@ function _register_merged!(sm::SolidModel, entries)
         append!(merged[key], dts)
     end
     gmsh.model.set_current(name(sm))
-    _synchronize!(sm)
     for nm in order
         set_group!(sm, merged[nm], nm)
     end
@@ -587,10 +665,16 @@ table before the merge removes anything to collide with, and stripping again aft
 `setindex!` to allocate every tag fresh.
 """
 function _merge_xao!(sm::SolidModel, filename)
-    _synchronize!(sm)
+    # No synchronize: the stale-group check before the import has just done one, and work in
+    # a scratch model leaves this one unchanged.
     own_groups =
         [(Int32(d), nm, entitytags(pg)) for d = 0:3 for (nm, pg) in dimgroupdict(sm, d)]
     _strip_physical_groups!()
+    # Gmsh keeps the name of a group an operation emptied under its old tag, where it would
+    # name a file group that arrives with that tag. Every listed group is re-registered.
+    for (_, nm, _) in own_groups
+        gmsh.model.removePhysicalName(nm)
+    end
     before = Set(gmsh.model.getEntities())
     gmsh.merge(filename)
     new_dimtags = [dt for dt in gmsh.model.getEntities() if !(dt in before)]

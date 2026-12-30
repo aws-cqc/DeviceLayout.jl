@@ -42,6 +42,20 @@ The format of this changelog is based on
 
 ### Changed
 
+  - `SolidModels.import_solid!` throws an error naming the physical groups of the model that
+    gmsh no longer has, instead of importing into a model whose groups are out of date
+    ([#391](https://github.com/aws-cqc/DeviceLayout.jl/issues/391)). Gmsh takes an entity
+    moved or removed outside the `SolidModel`, for example by a raw
+    `gmsh.model.occ.translate` or `rotate`, out of its groups, and drops a group left empty.
+    Importing then silently dropped those groups, and a `.xao` import could give a stale
+    group's name to one of the file's groups. The error also names groups that still exist
+    but lost entities, such as a face group holding a face of a moved solid. It catches
+    changes made since the last `SolidModel` operation that changed the model, which records
+    the groups as they are. Re-register or remove such groups after the raw call.
+  - `SolidModels.translate!` with `copy=false` throws an `ArgumentError` for an entity on
+    the boundary of an entity that is not moved, such as a face of a volume. It used to
+    leave that entity in place and add a detached copy. Move the parent entity, or pass
+    `copy=true`.
   - `render_conformal!(sm, sch, target)` builds a model with only 2D groups the same way as
     one with 3D groups. Its 2D groups in one plane may now overlap, and with
     `bounding_layers` they are clipped to the rendered volume, as in `render!`, so a 2D
@@ -52,6 +66,16 @@ The format of this changelog is based on
 
 ### Fixed
 
+  - A `.xao` import could give one of the file's groups the name of a group that an earlier
+    operation had emptied, such as the tool group of `difference_geom!` with
+    `remove_tool=true`. Gmsh keeps an emptied group's name under its old tag, and the
+    file's group arriving with that tag took it. `import_solid!` now clears the names of
+    the model's groups before the merge and re-registers them afterwards.
+  - `SolidModels.translate!` with `copy=false` keeps the physical groups of the entities it
+    moves, including groups on their boundaries. It used to leave the `SolidModel` listing
+    groups that gmsh no longer had. A boundary entity shared with an entity that is not
+    moved stays in place and in its groups, with a warning, since the moved part is no
+    longer joined to its neighbour there.
   - `render_conformal!(sm, sch, target)` renders a trace that turns more tightly than half
     its width, such as a `BSpline` with a sharp hairpin, instead of failing with "Could not
     create wire": the holes without points that curve recovery leaves in its union are
