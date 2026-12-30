@@ -89,11 +89,13 @@ re-registered with fresh gmsh tags, so look them up by name afterwards rather th
 authored in mm needs `scale=1000`. `format` is ignored, and the file's own groups cover all
 dimensions.
 
-Every physical group listed in `sm` must still exist in gmsh with all its entities, or
-`import_solid!` throws an error naming the groups. Gmsh takes an entity moved or removed
-outside the `SolidModel`, for example by a raw `gmsh.model.occ.translate` or `rotate`, out
-of its groups; re-register such groups with `sm[name] = dimtags`, or remove them with
-`remove_group!(sm, name, dim; remove_entities=false)`, before importing.
+Gmsh takes an entity moved or removed outside the `SolidModel`, for example by a raw
+`gmsh.model.occ.translate` or `rotate`, out of its physical groups, and drops a group left
+empty. `import_solid!` throws an error naming the groups listed in `sm` that lost entities
+this way since the last `SolidModel` operation that changed the model. That operation
+records the groups as they are, so damage done before it is not caught. After a raw call,
+re-register the groups it touched with `sm[name] = dimtags`, or remove them with
+`remove_group!(sm, name, dim; remove_entities=false)`.
 
 Once imported, make it conformal with existing geometry, e.g. with
 `fragment_near!(sm, groupname)` (see [`fragment_near!`](@ref)) or

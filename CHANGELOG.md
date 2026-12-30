@@ -174,12 +174,14 @@ The format of this changelog is based on
 
   - `SolidModels.import_solid!` throws an error naming the physical groups of the model that
     gmsh no longer has, instead of importing into a model whose groups are out of date
-    ([#391](https://github.com/aws-cqc/DeviceLayout.jl/issues/391)). Gmsh deletes a group
-    when an entity in it is moved or removed outside the `SolidModel`, for example by a raw
-    `gmsh.model.occ.translate` or `rotate`. Importing then silently dropped those groups,
-    and a `.xao` import could give a stale group's name to one of the file's groups.
-    Re-register or remove such groups before importing. It also names groups that still
-    exist but lost entities that way, such as a face group holding a face of a moved solid.
+    ([#391](https://github.com/aws-cqc/DeviceLayout.jl/issues/391)). Gmsh takes an entity
+    moved or removed outside the `SolidModel`, for example by a raw
+    `gmsh.model.occ.translate` or `rotate`, out of its groups, and drops a group left empty.
+    Importing then silently dropped those groups, and a `.xao` import could give a stale
+    group's name to one of the file's groups. The error also names groups that still exist
+    but lost entities, such as a face group holding a face of a moved solid. It catches
+    changes made since the last `SolidModel` operation that changed the model, which records
+    the groups as they are. Re-register or remove such groups after the raw call.
 
 ### Fixed
 
