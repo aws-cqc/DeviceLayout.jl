@@ -1750,7 +1750,16 @@ end
         # Groups that hold the moved box together with another, and faces of both.
         sm["both"] = [(3, b1), (3, b2)]
         sm["tops"] = [topface(b1, 1); topface(b2, 1)]
-        @test translate!(sm, "vac", 0μm, 0μm, 10μm, 3; copy=false) == [(3, b1)]
+        # The boxes share nothing, so nothing is left behind and there is no warning.
+        @test (@test_logs min_level = Logging.Warn translate!(
+            sm,
+            "vac",
+            0μm,
+            0μm,
+            10μm,
+            3;
+            copy=false
+        )) == [(3, b1)]
         @test groups(sm) ==
               Set([("top", 2), ("vac", 3), ("sol", 3), ("both", 3), ("tops", 2)])
         @test com(sm["vac", 3])[3] ≈ 10.5
@@ -1771,6 +1780,128 @@ end
         @test length(dimtags(sm["tops", 2])) == 1
         import_solid!(sm, brep; groupname="sq")
         @test length(dimtags(sm["sq", 2])) == 2
+    end
+
+    @testset "translate!(copy=false) leaves a shared boundary with the entity that stays" begin
+        # Bounding-box centers, which are defined for every entity of the model.
+        function center(dt)
+            x = gmsh.model.getBoundingBox(dt...)
+            return ((x[1] + x[4]) / 2, (x[2] + x[5]) / 2, (x[3] + x[6]) / 2)
+        end
+        bounds(dt) = [
+            (Int32(dt[1] - 1), Int32(abs(t))) for
+            (_, t) in gmsh.model.getBoundary([dt], false, false, false)
+        ]
+        # Two shapes of dimension `dim` that touch at x = 1, fragmented so that they share
+        # the entity between them. `a` is moved and `b` stays.
+        function touching(nm, dim)
+            sm = SolidModel(nm; overwrite=true)
+            add(x) =
+                dim == 3 ? occ.addBox(x, 0, 0, 1, 1, 1) : occ.addRectangle(x, 0, 0, 1, 1)
+            out, _ = occ.fragment([(dim, add(0))], [(dim, add(1))])
+            occ.synchronize()
+            parts = filter(dt -> dt[1] == dim, out)
+            a = only(filter(dt -> center(dt)[1] ≈ 0.5, parts))
+            b = only(filter(dt -> center(dt)[1] ≈ 1.5, parts))
+            shared = only(intersect(bounds(a), bounds(b)))
+            sm["a"] = [a]
+            sm["b"] = [b]
+            sm["a_bounds"] = bounds(a)
+            sm["b_bounds"] = bounds(b)
+            sm["shared"] = [shared]
+            sm["shared_bounds"] = bounds(shared)
+            return sm, a, b, shared
+        end
+        for dim in (3, 2)
+            sm, a, b, shared = touching("stale_shared_$dim", dim)
+            b_bounds, shared_bounds = bounds(b), bounds(shared)
+            # The move warns that the shared entities stay behind, naming their groups.
+            moved_to =
+                @test_logs (:warn, r"shared with entities that are not moved.*\"shared\"") translate!(
+                    sm,
+                    "a",
+                    0μm,
+                    5μm,
+                    0μm,
+                    dim;
+                    copy=false
+                )
+            @test moved_to == [a]
+            @test center(a)[2] ≈ 5.5
+            # Groups on `b` and on the shared entity are as they were, on unmoved entities.
+            @test bounds(b) == b_bounds
+            @test Set(dimtags(sm["b", dim])) == Set([b])
+            @test Set(dimtags(sm["b_bounds", dim - 1])) == Set(b_bounds)
+            @test dimtags(sm["shared", dim - 1]) == [shared]
+            @test center(shared)[2] ≈ 0.5
+            @test Set(dimtags(sm["shared_bounds", dim - 2])) == Set(shared_bounds)
+            # `a` and the rest of its boundary followed the move. Its copy of the shared
+            # entity is new and in no group.
+            @test dimtags(sm["a", dim]) == [a]
+            moved = setdiff(dimtags(sm["a_bounds", dim - 1]), [shared])
+            @test length(moved) == length(b_bounds) - 1
+            @test moved ⊆ bounds(a)
+            @test all(center(dt)[2] >= 5 for dt in moved)   # `a` now spans y in [5, 6]
+            # The stale-group check passes after the move.
+            import_solid!(sm, brep; groupname="sq")
+        end
+
+        # A box filling a cavity of a larger one shares its whole boundary. Its edges and
+        # points have only its own faces as parents, but those faces stay, so they stay too.
+        sm = SolidModel("stale_enclosed"; overwrite=true)
+        out, _ = occ.fragment(
+            [(3, occ.addBox(0, 0, 0, 3, 3, 3))],
+            [(3, occ.addBox(1, 1, 1, 1, 1, 1))]
+        )
+        occ.synchronize()
+        a = only(dt for dt in out if dt[1] == 3 && occ.getMass(dt...) ≈ 1)
+        b = only(dt for dt in out if dt[1] == 3 && occ.getMass(dt...) ≈ 26)
+        cavity = SolidModels._boundary_closure([a])[2:end]
+        sm["a"] = [a]
+        for (d, nm) in ((2, "cavity_faces"), (1, "cavity_edges"), (0, "cavity_points"))
+            sm[nm] = filter(dt -> dt[1] == d, cavity)
+        end
+        @test_logs (:warn, r"26 boundary entities.*\"cavity_points\"") translate!(
+            sm,
+            "a",
+            0μm,
+            0μm,
+            10μm,
+            3;
+            copy=false
+        )
+        @test center(a)[3] ≈ 11.5
+        on_b = Set(SolidModels._boundary_closure([b]))
+        for (d, nm, n) in
+            ((2, "cavity_faces", 6), (1, "cavity_edges", 12), (0, "cavity_points", 8))
+            members = dimtags(sm[nm, d])
+            @test length(members) == n
+            @test Set(members) == Set(filter(dt -> dt[1] == d, cavity))
+            @test all(in(on_b), members)
+            @test all(center(dt)[3] < 3 for dt in members)
+        end
+
+        # An entity that bounds one that stays cannot be moved in place; nothing changes.
+        sm, a, b, shared = touching("stale_bounding", 3)
+        before = gmsh.model.getEntities()
+        @test_throws "pass `copy=true`" translate!(
+            sm,
+            "shared",
+            0μm,
+            5μm,
+            0μm,
+            2;
+            copy=false
+        )
+        # The error does not depend on the shift.
+        @test_throws ArgumentError translate!(sm, "shared", 0μm, 0μm, 0μm, 2; copy=false)
+        @test gmsh.model.getEntities() == before
+        @test dimtags(sm["shared", 2]) == [shared]
+
+        # A zero shift moves nothing, so no entity is retagged.
+        @test translate!(sm, "a", 0μm, 0μm, 0μm, 3; copy=false) == [a]
+        @test gmsh.model.getEntities() == before
+        @test dimtags(sm["a", 3]) == [a]
     end
 
     @testset "every raw OCC operation named in the error is caught" begin

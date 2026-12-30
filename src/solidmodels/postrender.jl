@@ -313,6 +313,11 @@ Translate the entities in physical group `group` by `(dx, dy, dz)`.
 If `copy=true`, then a copy of the entities in `group` are translated instead.
 If `copy=false`, the entities themselves move, and every physical group that holds them or
 entities on their boundaries is updated to the moved entities, whose boundaries get new tags.
+A boundary entity shared with an entity that is not moved stays in place and in its groups;
+the moved entity gets a copy of it, which is in no group. This warns, since the moved and
+stationary entities are no longer joined there; fragment again if they should be. An entity
+on the boundary of an entity that is not moved cannot itself be moved in place, and throws an
+`ArgumentError`.
 
 Return the resulting entities as a vector of `(dimension, entity_tag)` `Tuple`s.
 """
@@ -332,24 +337,79 @@ function translate!(group, dx, dy, dz; copy=true)
     # renumbers its boundary, so the groups holding the entities or anything on their
     # boundaries are recorded first and re-registered on the moved entities afterwards.
     gmsh.model.set_current(name(sm))
+    _check_movable(dt)
+    # Nothing to move. Gmsh would still retag the boundaries, for no change in geometry.
+    all(iszero, shift) && return dt
     before = _boundary_closure(dt)
     held = _groups_holding(sm, before)
     boxes = Dict(m => gmsh.model.getBoundingBox(m...) for (_, _, ms) in held for m in ms)
+    # Found from the topology before the move, so that entities in no group count too.
+    left = _shared_with_stationary(before)
     k.translate(dt, shift...)
     _synchronize!(sm)
     _follow_moved!(sm, held, before, _boundary_closure(dt), boxes, shift)
+    isempty(left) || _warn_left_behind(left, held)
     return dt
 end
 
-# The physical groups of `sm` with a member among `entities`, as `(name, dim, members)`.
-function _groups_holding(sm::SolidModel, entities)
-    held = Set{Tuple{Int32, Int32}}(entities)
-    groups = Tuple{String, Int, Vector{Tuple{Int32, Int32}}}[]
-    for d = 0:3, (nm, pg) in dimgroupdict(sm, d)
-        members = dimtags(pg)
-        any(in(held), members) && push!(groups, (nm, d, members))
+# The entities of `closure` that also bound an entity outside it. Moving `closure` in place
+# leaves these with the entity that stays, and gives the moved entities copies of them.
+function _shared_with_stationary(closure)
+    inside = Set(closure)
+    stays = Set{Tuple{Int32, Int32}}()
+    # An entity stays if a parent is outside `closure` or itself stays, as an edge of a face
+    # shared with a stationary entity does. Higher dimensions first, so parents are decided
+    # before their boundaries.
+    for (d, t) in sort(closure; by=first, rev=true)
+        parents, _ = gmsh.model.getAdjacencies(d, t)
+        any(p -> !((d + 1, p) in inside) || (d + 1, p) in stays, parents) &&
+            push!(stays, (d, t))
     end
-    return groups
+    return filter(in(stays), closure)
+end
+
+# The moved and stationary entities no longer share `left`, so the model is no longer
+# conformal where they touched. Name the groups that stayed behind with `left`.
+function _warn_left_behind(left, held)
+    leftset = Set(left)
+    names = ["$(repr(nm)) (dim $d)" for (nm, d, ms) in held if any(in(leftset), ms)]
+    @warn "translate!: $(length(left)) boundary entities of the moved entities are " *
+          "shared with entities that are not moved. They stay in place, in their groups" *
+          (isempty(names) ? "" : " ($(join(names, ", ")))") *
+          ", and the moved entities get copies of them that are in no group. Fragment " *
+          "again after the move if the entities should still be joined."
+end
+
+# Throw before anything moves if an entity of `dimtags` bounds an entity that would stay.
+# Gmsh cannot move such an entity in place: the parent keeps it, and a detached copy appears.
+function _check_movable(dimtags)
+    moving = Set{Tuple{Int32, Int32}}(dimtags)
+    for (d, t) in dimtags
+        parents, _ = gmsh.model.getAdjacencies(d, t)
+        stays = findfirst(p -> !((d + 1, p) in moving), parents)
+        isnothing(stays) && continue
+        throw(
+            ArgumentError(
+                "translate!: cannot move $((d, t)) in place, because it is on the " *
+                "boundary of $((d + 1, parents[stays])), which is not being moved. Move " *
+                "that entity instead, or pass `copy=true` to translate a copy."
+            )
+        )
+    end
+end
+
+# The physical groups of `sm` with a member among `entities`, as `(name, dim, members)`.
+# Asks gmsh for each entity's groups, which is cheaper than reading every group's members.
+function _groups_holding(sm::SolidModel, entities)
+    names = Dict((d, pg.grouptag) => nm for d = 0:3 for (nm, pg) in dimgroupdict(sm, d))
+    found = Set{Tuple{Int, Int32}}()
+    for (d, t) in entities, g in gmsh.model.getPhysicalGroupsForEntity(d, t)
+        haskey(names, (d, g)) && push!(found, (d, g))
+    end
+    return [
+        (names[(d, g)], d, dimtags(dimgroupdict(sm, d)[names[(d, g)]])) for
+        (d, g) in sort!(collect(found))
+    ]
 end
 
 # Whether gmsh still has the physical group that `sm` lists as `(nm, d)`.
@@ -357,26 +417,41 @@ _group_is_live(sm::SolidModel, nm, d) =
     (d, dimgroupdict(sm, d)[nm].grouptag) in gmsh.model.getPhysicalGroups(d)
 
 # Re-register `groups` on the moved entities. A translation keeps the topology, so the
-# boundary walks `before` and `after` the move pair up by position; each moved member is
-# checked against its partner's bounding box, shifted.
+# boundary walks `before` and `after` the move pair up by position. `boxes` holds the
+# bounding boxes of the groups' members before the move.
 function _follow_moved!(sm::SolidModel, groups, before, after, boxes, shift)
     length(before) == length(after) && all(b[1] == a[1] for (b, a) in zip(before, after)) ||
-        error("translate!: the moved entities' boundaries changed, cannot update groups")
-    moved = Dict(zip(before, after))
+        error(
+            "translate!: the boundary of the moved entities changed, so their physical " *
+            "groups cannot be updated. Re-register them with `sm[name] = dimtags`."
+        )
+    partner = Dict(zip(before, after))
+    present = Set{Tuple{Int32, Int32}}(gmsh.model.getEntities())
+    # Loose enough for OCC's box padding, relative to the box's position.
+    at(box, was, by) =
+        all(isapprox(box[i], was[i] + by[mod1(i, 3)]; atol=1e-5, rtol=1e-9) for i = 1:6)
+    # A boundary entity shared with an entity that stays is not moved: gmsh leaves it under
+    # its tag, where it was, and gives the moved entity a copy under a new tag. Such a member
+    # keeps its tag. The box is compared as well, in case gmsh reused the tag.
+    stayed(m) =
+        partner[m] != m &&
+        m in present &&
+        at(gmsh.model.getBoundingBox(m...), boxes[m], (0, 0, 0))
     for (nm, d, members) in groups
-        for m in members
-            haskey(moved, m) || continue
-            was, is = boxes[m], gmsh.model.getBoundingBox(moved[m]...)
-            # Loose enough for OCC's box padding, relative to the box's position.
-            all(
-                isapprox(is[i], was[i] + shift[mod1(i, 3)]; atol=1e-5, rtol=1e-9) for
-                i = 1:6
-            ) || error("translate!: could not follow $m of group $(repr(nm)) (dim $d)")
+        followed = [m for m in members if haskey(partner, m) && !stayed(m)]
+        # Every member is shared with an entity that stays, so gmsh left the group alone.
+        isempty(followed) && continue
+        for m in followed
+            at(gmsh.model.getBoundingBox(partner[m]...), boxes[m], shift) || error(
+                "translate!: could not find where $m of group $(repr(nm)) (dim $d) " *
+                "moved to. Re-register the group with `sm[name] = dimtags`."
+            )
         end
         # A group whose members all moved is gone from gmsh; `set_group!` would otherwise
         # try to remove its old tag.
         _group_is_live(sm, nm, d) || delete!(dimgroupdict(sm, d), nm)
-        set_group!(sm, [get(moved, m, m) for m in members], nm)
+        moved = Set(followed)
+        set_group!(sm, [m in moved ? partner[m] : m for m in members], nm)
     end
 end
 function translate!(sm::SolidModel, groupname, dx, dy, dz, groupdim=2; copy=true)
