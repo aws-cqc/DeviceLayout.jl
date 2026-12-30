@@ -1735,9 +1735,18 @@ end
     @testset "BREP imports are checked too" begin
         sm, b1, b2 = boxes("stale_brep")
         occ.translate([(3, b2)], 0, 0, 10)
-        err = caught(() -> import_solid!(sm, brep; groupname="sq"))
+        occ.synchronize()
+        before = gmsh.model.getEntities()
+        # Placed copies are checked at the synchronize that places them, and removed again.
+        places = [ScaledIsometry(Point(x, 0μm), 0°, false, 1.0) for x in (0μm, 5μm)]
+        err = caught(() -> import_solid!(sm, brep, places; groupname="sq"))
         @test err isa ErrorException
         @test occursin("\"sol\" (dim 3)", sprint(showerror, err))
+        @test gmsh.model.getEntities() == before
+        @test !hasgroup(sm, "sq", 2)
+        # The failed import records nothing, so trying again throws again.
+        @test caught(() -> import_solid!(sm, brep; groupname="sq")) isa ErrorException
+        @test caught(() -> import_solid!(sm, xao; groupname=nothing)) isa ErrorException
         # Dropping the stale group also clears the error.
         remove_group!(sm, "sol", 3; remove_entities=false)
         import_solid!(sm, brep; groupname="sq")

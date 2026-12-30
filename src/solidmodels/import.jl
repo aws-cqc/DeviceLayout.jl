@@ -167,11 +167,12 @@ function import_solid!(
     group_maps = _per_copy(group_map, n, :group_map)
 
     gmsh.model.set_current(name(sm))
-    # Before anything is read: an import re-registers the model's groups and, for a `.xao`,
-    # names the file's groups from gmsh's registry, so a stale group would be lost or
-    # mislabeled without a trace.
-    _check_groups_current(sm)
+    # An import re-registers the model's groups and, for a `.xao`, names the file's groups
+    # from gmsh's registry, so a stale group would be lost or mislabeled without a trace. A
+    # `.xao` merge strips the groups, so it is checked before anything is read. A STEP or
+    # BREP import is checked at the synchronize that places it, saving one synchronize.
     is_xao = lowercase(splitext(filename)[2]) == ".xao"
+    is_xao && _check_groups_current(sm)
     if is_xao && any(i -> _moves(transforms[i], zs[i], scale, flips[i]), 1:n)
         # A `.xao` merge synchronizes its entities, and moving synchronized entities makes
         # the next synchronize take time in proportion to the whole model. So the part is
@@ -212,7 +213,8 @@ function import_solid!(
             zs,
             flips,
             is_xao ? scale : 1.0;
-            needs_map=!isempty(file_groups) && any(!isnothing, group_maps[1:(n - 1)])
+            needs_map=!isempty(file_groups) && any(!isnothing, group_maps[1:(n - 1)]),
+            check_groups=!is_xao
         )
     catch
         _restore_groups!(sm, own_groups)
@@ -266,7 +268,8 @@ function _place_copies!(
     zs,
     flips,
     place_scale;
-    needs_map
+    needs_map,
+    check_groups=false
 )
     # OCC can read an empty or corrupt BREP without an error and import nothing.
     isempty(proto) &&
@@ -314,7 +317,11 @@ function _place_copies!(
         _place_imported!(dts, transforms[i], zs[i]; scale=place_scale, flip=flips[i])
     end
     _place_imported!(proto, transforms[n], zs[n]; scale=place_scale, flip=flips[n])
-    _synchronize!(sm)
+    if check_groups
+        _synchronize_checked!(sm, reduce(vcat, copies; init=roots))
+    else
+        _synchronize!(sm)
+    end
 
     placed = [filter(dt -> dt[1] == top, cp) for cp in copies]
     push!(placed, solids)
@@ -465,27 +472,45 @@ end
 
 # Re-register groups stripped by a `.xao` merge as `setindex!` would, which allocates fresh
 # tags. The dict's stale entries are removed first so it does not try to delete a tag that no
-# longer exists. One synchronize covers all of them.
+# longer exists. One synchronize covers all of them. A plain one: after a failed stale-group
+# check, `_synchronize!` would record the damaged groups as current, and a retried import
+# would pass. `set_group!` records the restored groups itself.
 function _restore_groups!(sm::SolidModel, groups)
     gmsh.model.set_current(name(sm))
-    _synchronize!(sm)
+    kernel(sm).synchronize()
     for (d, nm, tags) in groups
         delete!(dimgroupdict(sm, d), nm)
         set_group!(sm, [(d, t) for t in tags], nm)
     end
 end
 
+# Synchronize `sm` and check its groups with `_check_groups_current` before recording them.
+# The just-imported entities `imported` are in no group, so they do not affect the check; on
+# an error they are removed, leaving the model as it was before the import.
+function _synchronize_checked!(sm::SolidModel, imported)
+    kernel(sm).synchronize()
+    try
+        _check_groups_current(sm; synchronize=false)
+    catch
+        gmsh.model.occ.remove(imported, true)
+        kernel(sm).synchronize()
+        rethrow()
+    end
+    _record_members!(sm)
+    return nothing
+end
+
 """
-    _check_groups_current(sm::SolidModel)
+    _check_groups_current(sm::SolidModel; synchronize=true)
 
 Throw an error if a physical group listed in `sm` no longer exists in gmsh or lost entities
 since `sm` last recorded its members. Gmsh takes an entity moved or removed outside the
 `SolidModel` API out of its groups, and an import would then drop or mislabel the groups.
 """
-function _check_groups_current(sm::SolidModel)
+function _check_groups_current(sm::SolidModel; synchronize=true)
     # Gmsh updates the groups only at a synchronize. A plain one: `_synchronize!` would
     # overwrite the records with the damaged groups.
-    kernel(sm).synchronize()
+    synchronize && kernel(sm).synchronize()
     gone, partial = String[], String[]
     current = _group_members(sm)
     for d = 0:3, (nm, pg) in dimgroupdict(sm, d)
