@@ -8,45 +8,33 @@ The format of this changelog is based on
 
 ### Added
 
-  - `BasicCompositeComponent` takes a `hook_map` keyword, a `Dict` like the one `map_hooks`
-    returns for other composite components, so a subcomponent hook can be exposed as
-    `:readout` instead of `:_2_readout`. (#19)
-  - `render_conformal!(sm, sch, target::SolidModelTarget)` renders the target's 3D groups,
-    conformal by construction: volumes share their faces, without a fragment pass. Like the
-    rest of the schematic-level `render_conformal!`, this is experimental.
+  - `BasicCompositeComponent` takes a `hook_map` keyword that renames subcomponent hooks, as
+    `map_hooks` does for other composite components:
+    `hook_map=Dict((2 => :readout) => :readout)` exposes `:_2_readout` as `:readout`
+    ([#441](https://github.com/aws-cqc/DeviceLayout.jl/pull/441)).
+  - `render_conformal!(sm, sch, target::SolidModelTarget)` can build 3D models, conformal by
+    construction ([#413](https://github.com/aws-cqc/DeviceLayout.jl/pull/413)). Like the rest of the schematic-level
+    `render_conformal!`, this is experimental.
 
-      + Each group the technology gives a thickness is a 3D group `"<group>_extrusion"` for
-        the target's `prerender_ops`.
-      + `combine_groups`, a new operation, and `SolidModels.exclude_groups` form 3D groups
-        in `prerender_ops`, so `SolidModels.apply_precedence` works there too.
-        `SolidModels.extrude_z!` in `prerender_ops` extrudes any 2D group, such as the metal
-        that the operations form, to a 3D group.
+      + For volumes, form 3D groups in the target's `prerender_ops`. Each group the technology
+        gives a thickness is available there as `"<group>_extrusion"`.
+      + To combine and derive groups, `prerender_ops` take `combine_groups` (new),
+        `SolidModels.exclude_groups`, `SolidModels.apply_precedence`, `SolidModels.extrude_z!`
+        and `SolidModels.get_boundary`.
       + A part of the model in no emitted 3D group is left empty, as for a perfect
         conductor, if it lies in an extrusion other than the bounding layers', such as one
         excluded from the vacuum, and is an error elsewhere.
-      + `SolidModels.get_boundary` in `prerender_ops` gives the boundary of a 3D group as a
-        2D group, as in `postrender_ops`, so the surface of a part left empty, such as the
-        bumps of a flipchip, can be given a boundary condition.
-      + `post_fragment_ops` run on the built model, as `render!` runs them after its
-        fragment pass, so `SolidModels.exclude_groups` and `SolidModels.apply_precedence`
-        can make 2D groups such as the bumps' surface and the metal disjoint. Retained groups
-        that overlap are reported with a warning, as in `render!`.
-      + The `ExamplePDK` single-chip target's `prerender_ops` form its substrate and vacuum;
-        see `examples/DemoQPU17/solidmodel_conformal.jl`.
+      + The `ExamplePDK` single-chip target forms its substrate and vacuum this way; see
+        `examples/DemoQPU17/solidmodel_conformal.jl`.
 
-  - A generic `Paths.Taper()` style works on `route!`
-    ([#12](https://github.com/aws-cqc/DeviceLayout.jl/issues/12)). On a `Path`, the new
-    segments are combined into one node that tapers between its neighbors. On a
-    `SchematicGraph`, the taper is resolved from the `StyledHook`s at the route's ends when
-    the graph is planned.
+  - `route!` takes a generic `Paths.Taper()` style
+    ([#12](https://github.com/aws-cqc/DeviceLayout.jl/issues/12)). On a `Path`, the new segments become
+    one node that tapers between its neighbors. On a `SchematicGraph`, the route tapers
+    between the styles of the hooks at its ends, which must be `StyledHook`s with
+    constant-width `Trace` or `CPW` styles.
 
 ### Changed
 
-  - `render_conformal!(sm, sch, target)` builds a model with only 2D groups the same way as
-    one with 3D groups. Its 2D groups in one plane may now overlap, and with
-    `bounding_layers` they are clipped to the rendered volume, as in `render!`, so a 2D
-    group outside it is no longer emitted, and bounding layers with nothing to extrude are
-    an error.
   - Prerender operations receive the groups as a `Dict` keyed by `(name, dimension)`, as a
     `SolidModel` keys its physical groups, so a 2D and a 3D group may have the same name.
   - Meshing is faster when a model has many different mesh sizes: the time to find the size at
@@ -54,43 +42,48 @@ The format of this changelog is based on
     `render_conformal!` has 266 sizes, and its 1D meshing takes 10 s instead of 300 s, with an
     identical mesh. A size can change in the last bit or two where control points with
     different `h` give the same size.
+  - If you use `render_conformal!(sm, sch, target)`
+    ([#413](https://github.com/aws-cqc/DeviceLayout.jl/pull/413)):
+
+      + Your own functions in `prerender_ops` receive the groups keyed by `(name, dimension)`
+        instead of by name, for example `groups[("metal", 2)]`.
+      + The target's `post_fragment_ops` now run.
+      + 2D groups in one plane may now overlap. Retained groups that overlap give a warning,
+        as in `render!`; use `SolidModels.exclude_groups` or `SolidModels.apply_precedence` in
+        `post_fragment_ops` to make them disjoint.
+      + With `bounding_layers`, 2D groups are clipped to the rendered volume, as in
+        `render!`, so a group outside it is no longer emitted, and bounding layers with
+        nothing to extrude are an error.
 
 ### Fixed
 
-  - `render_conformal!(sm, sch, target)` renders a trace that turns more tightly than half
-    its width, such as a `BSpline` with a sharp hairpin, instead of failing with "Could not
-    create wire": the holes without points that curve recovery leaves in its union are
-    dropped.
-  - A curve-preserving Boolean could return a region whose exterior has two points or none,
-    such as a sliver where two circles touch. Such regions are now left out.
-  - `flatten` resolves more hooks of composite components. Previously, planning the flattened
-    graph logged "does not have hook" and left the node at the origin, or `flatten` threw, for
-    a node fused or routed to:
-      + an additional hook of the composite's first subcomponent, when the composite's node
-        also had additional hooks;
-      + any hook of a composite component with a single subcomponent;
-      + an additional hook of the composite's node, as `fuse!(g, node => hook, ...)` adds;
-      + on composite types other than `BasicCompositeComponent`, an element `name_k` of a hook
-        array, or an additional hook of a subcomponent.
-
-  - `route!` with a `TaperTrace` or `TaperCPW` tapers once over the whole route
+  - `render_conformal!(sm, sch, target)` no longer fails with "Could not create wire" on a
+    trace that turns more tightly than half its width, such as a sharp `BSpline` hairpin
+    ([#413](https://github.com/aws-cqc/DeviceLayout.jl/pull/413)).
+  - The curve-preserving Booleans no longer return regions with no area, such as a sliver
+    where two circles touch ([#440](https://github.com/aws-cqc/DeviceLayout.jl/pull/440)).
+  - `flatten` resolves hooks of composite components that it missed, where planning the
+    flattened graph logged "does not have hook" and left the node at the origin, or `flatten`
+    threw ([#441](https://github.com/aws-cqc/DeviceLayout.jl/pull/441)).
+  - `route!` with a `TaperTrace` or `TaperCPW` tapers once over the whole route, instead of
+    restarting at the start width on each leg
     ([#12](https://github.com/aws-cqc/DeviceLayout.jl/issues/12)).
 
-      + A route with more than one leg, including one with waypoints or one where
-        `StraightAnd90` or `StraightAnd45` adds a leg, previously tapered each leg from the
-        start width to the end width, so the width jumped back to the start width at each
-        leg.
-      + Tapers wrapped in a `DecoratedStyle` or `OverlayStyle`, including a taper overlay on
-        a plain style, work with `StraightAnd90` and `StraightAnd45`; they threw an error
-        before. A decorated taper places its attachments once along the route, where other
-        decorated styles place them on each leg.
-  - A generic `Paths.Taper()` node with attachments renders; it threw a `MethodError`.
-  - Planning a schematic more than once no longer moves a route with route-local waypoints.
+      + This changes the geometry of routes with more than one leg, such as those with
+        waypoints or using `StraightAnd90` or `StraightAnd45`.
+      + A decorated taper places its attachments once along the route, not once per leg.
+      + Decorated and overlaid tapers no longer throw with `StraightAnd90` and
+        `StraightAnd45`.
+
+  - A generic `Paths.Taper()` node with attachments renders instead of throwing a
+    `MethodError` ([#427](https://github.com/aws-cqc/DeviceLayout.jl/pull/427)).
+  - Planning a schematic more than once no longer moves a route with route-local waypoints
+    ([#427](https://github.com/aws-cqc/DeviceLayout.jl/pull/427)).
   - Splitting a segment at an attachment on one of its overlays no longer duplicates the
-    attachment.
-  - `fragment_near!` keeps the physical groups of the pieces of a split B-spline face on the
-    boundary of a fragmented volume, outside the region. They could be dropped from their
-    groups with a warning.
+    attachment ([#427](https://github.com/aws-cqc/DeviceLayout.jl/pull/427)).
+  - `fragment_near!` no longer drops pieces of split B-spline faces from their physical
+    groups, on the boundary of a fragmented volume outside the region
+    ([#430](https://github.com/aws-cqc/DeviceLayout.jl/pull/430)).
 
 ## 1.25.0 (2026-12-28)
 
