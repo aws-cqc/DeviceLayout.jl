@@ -44,8 +44,8 @@ otherwise. Throw an error rather than guess at what the user intended
   `QuietGmshSetup` snippet to initialize it and silence output.
 - `MESHSIZE_PARAMS` (`solidmodels/solidmodels.jl`) holds global scalar mesh settings (scale,
   order, default grading, `respect_lc`) as well as the mesh-size control points and their
-  KD-trees. `render!` clears the control points, but the scalar settings persist across models
-  until changed.
+  search trees (a KD-tree per `(h, α)` and a size tree per `α`). `render!` clears the control
+  points, but the scalar settings persist across models until changed.
 - The `uniquename` counter, the `Memoization` cache for B-spline tangent optimization, and the
   PolyText font caches are process-global.
 - `render_kwargs.jl` keeps the set of keyword arguments `render!` recognizes, to which each

@@ -208,8 +208,8 @@ where ``s(x)`` explicitly expresses that the size is a function of position ``x`
 subscript denotes parameters associated to a single control ``x_p`` from the ``X_p`` of all
 control points. Reducing ``h_p`` will result in a finer mesh next to an entity which will
 then grow as a function of distance from the control point ``x_p``. In the implementation a
-`KDTree` ordering per `(h,α)` pair is used to ensure the reduction over ``X_p`` is highly
-efficient.
+search tree per `α` and a `KDTree` per `(h,α)` pair are used to ensure the reduction over
+``X_p`` is highly efficient.
 
 See also [`meshsized_entity`](@ref).
 
