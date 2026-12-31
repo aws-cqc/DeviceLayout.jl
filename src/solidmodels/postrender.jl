@@ -739,7 +739,7 @@ function restrict_to_volume!(sm::SolidModel, volume)
     dims = SVector(3, 2, 1)
     groups =
         [(name, dimtags(pg)) for dim in dims for (name, pg) in pairs(dimgroupdict(sm, dim))]
-    allents = vcat([gmsh.model.get_entities(dim) for dim in dims]...)
+    allents = model_entities_in_kernel(sm, dims)
 
     out_dim_tags, _ = kernel(sm).cut(allents, dimtags(sm[volume, 3]), -1, false, false)
     isempty(out_dim_tags) && return dimtags(sm[volume, 3])
@@ -752,13 +752,17 @@ function restrict_to_volume!(sm::SolidModel, volume)
     dims = SVector(3, 2, 1, 0)
     groups =
         [(name, dimtags(pg)) for dim in dims for (name, pg) in pairs(dimgroupdict(sm, dim))]
-    allents = vcat([gmsh.model.get_entities(dim) for dim in dims]...)
+    allents = model_entities_in_kernel(sm, dims)
     out_dim_tags, out_dim_tags_map =
         kernel(sm).intersect(allents, dimtags(sm[volume, 3]), -1, true, true)
     _synchronize!(sm)
     for (name, dim_tags) in groups
         isempty(dim_tags) && continue
-        sm[name] = vcat((out_dim_tags_map[indexin(dim_tags, allents)])...)
+        # Members that aren't operands are tags the kernel no longer holds, with no geometry
+        # to restrict. They are left out, and a group with no other members is left as it is.
+        idx = filter(!isnothing, indexin(dim_tags, allents))
+        isempty(idx) && continue
+        sm[name] = vcat(out_dim_tags_map[idx]...)
     end
     return dimtags(sm[volume, 3])
 end

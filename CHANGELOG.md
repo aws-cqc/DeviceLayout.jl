@@ -84,6 +84,15 @@ The format of this changelog is based on
   - `fragment_near!` no longer drops pieces of split B-spline faces from their physical
     groups, on the boundary of a fragmented volume outside the region
     ([#430](https://github.com/aws-cqc/DeviceLayout.jl/pull/430)).
+  - `render!` for a `SolidModel` no longer fails with gmsh's "Unknown OpenCASCADE entity"
+    error, in its final fragment or in `restrict_to_volume!`, after a Boolean postrender
+    operation with `:remove_object => true` or `:remove_tool => true` removed the surface an
+    extrusion was built from:
+      + After such a removal, `get_boundary` of the extrusion lacks the removed surface
+        (after one such operation, the operation's result takes its place). Drop the keyword
+        if a later operation needs that boundary.
+      + Where the removal leaves a physical group without its geometry, `render!` throws an
+        error that names the group.
   - Reading a property that a `@variant` component doesn't have throws an `ArgumentError`
     that lists the variant's parameters, instead of a `MethodError` for `graph`.
 

@@ -187,8 +187,8 @@ It is not marked as dirty or automatically regenerated when geometry methods cha
 ##### SolidModel rendering is failing. How do I debug it?
 
 If you see a message like `“ERROR: Unknown OpenCASCADE entity of dimension 2 with tag 2”`
-inside `render!`, you may have removed an entity in a way that threw off a later operation.
-This can happen if you use a Boolean operation on an extrusion or the boundary it was extruded from and remove it with `:remove_object => true` or `:remove_tool => true`.
+inside `render!`, you may have removed an entity in a way that threw off a later operation, for example by passing `:remove_object => true` or `:remove_tool => true` to a Boolean operation on an extrusion or the surface it was built from.
+Removals can also give later operations the wrong geometry without an error: after such an operation removes the surface an extrusion was built from, `get_boundary` of the extrusion lacks that surface (after one such operation, the operation's result takes its place).
 Avoid using those keyword arguments unless you actually need to remove the geometry from the model.
 To clean up the physical group namespace after rendering, use `retained_physical_groups` instead.
 
