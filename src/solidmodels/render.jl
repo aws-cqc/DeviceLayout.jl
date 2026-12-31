@@ -1441,8 +1441,10 @@ end
 # may still reference the original, so walking down from seed volumes would miss them and
 # leave orphans.
 function _fragment_three_pass!(sm::SolidModel; region=nothing, reporter=nothing)
+    stale = Set{Tuple{Int32, Int32}}()
     for dims in ([0, 1], [1, 2], [2, 3])
         t_fragment = time_ns()
+        isnothing(region) && union!(stale, _stale_entities(sm, dims))
         operands = _entities_in_region(sm, dims, region)
         _fragment_and_map!(
             sm,
@@ -1458,6 +1460,7 @@ function _fragment_three_pass!(sm::SolidModel; region=nothing, reporter=nothing)
             nothing
         )
     end
+    _check_no_stale_members(sm, stale)
     return sm
 end
 
@@ -1473,6 +1476,16 @@ function _entities_in_region(sm::SolidModel, dims, region)
     # In the global pass's order (dimension, then tag): tag preservation depends on operand
     # order, and a volume listed before its faces retags its boundary curves.
     return sort!(filter(dt -> _in_region(region, bounds3d([dt])), ents))
+end
+
+# Asked of the kernel as well as the model: after a Boolean removes the surface an extrusion
+# was built from (`remove_object` or `remove_tool`), a later fragment or removing Boolean can
+# leave a surface's tag listed in the gmsh model after OCC has dropped it (gmsh 4.15), and
+# such a tag is not a valid operand. In the model's order: tag preservation depends on
+# operand order.
+function model_entities_in_kernel(sm::SolidModel, dims)
+    in_kernel = Set(vcat([kernel(sm).get_entities(dim) for dim in dims]...))
+    return filter(in(in_kernel), vcat([gmsh.model.get_entities(dim) for dim in dims]...))
 end
 
 _bystanders(::SolidModel, ::Nothing, ::Nothing) = nothing   # the global pass has none
@@ -1829,8 +1842,7 @@ function _fragment_and_map!(
         (name, pg) in pairs(dimgroupdict(sm, dim))
     ]
     allents =
-        isnothing(included_entities) ?
-        vcat([gmsh.model.get_entities(dim) for dim in frag_dims]...) :
+        isnothing(included_entities) ? model_entities_in_kernel(sm, frag_dims) :
         collect(included_entities)
 
     # Remove any excluded groups from the fragment.
@@ -1919,6 +1931,34 @@ function _fragment_and_map!(
         sm[name] = newtags
     end
     return _synchronize!(sm)
+end
+
+# Tags that the model lists and the kernel doesn't, which the global pass leaves out of its
+# operands (see `model_entities_in_kernel`)
+function _stale_entities(sm::SolidModel, dims)
+    model_ents = vcat([gmsh.model.get_entities(dim) for dim in dims]...)
+    return setdiff(model_ents, model_entities_in_kernel(sm, dims))
+end
+_stale_entities(::SolidModel{GmshNative}, dims) = Tuple{Int32, Int32}[]
+
+# A group that still holds a stale tag after the last pass has lost its geometry, and later
+# operations on the group would throw.
+function _check_no_stale_members(sm::SolidModel, stale)
+    isempty(stale) && return nothing
+    in_kernel = Set(kernel(sm).get_entities())
+    group_names = unique(
+        name for dim = 0:3 for (name, pg) in pairs(dimgroupdict(sm, dim)) if
+        any(dt -> dt in stale && !(dt in in_kernel), dimtags(pg))
+    )
+    isempty(group_names) && return nothing
+    return error(
+        "Physical groups $(join(repr.(group_names), ", ")) hold entities that are no longer in " *
+        "the model's geometry. This can happen after a Boolean operation with " *
+        "`:remove_object => true` or `:remove_tool => true` on an extrusion or the surface " *
+        "it was built from. Drop those keywords from that operation; to clean up physical " *
+        "groups after rendering, use `retained_physical_groups` instead. See also the FAQ " *
+        "entry \"SolidModel rendering is failing. How do I debug it?\""
+    )
 end
 
 """

@@ -3476,3 +3476,211 @@ end
         end
     end
 end
+
+@testitem "Boolean removal of the surface an extrusion was built from" setup =
+    [CommonTestSetup, QuietGmshSetup] begin
+    import DeviceLayout.SolidModels: gmsh, dimtags, dimgroupdict
+    sq(x0, y0, x1, y1) = Rectangle(Point(x0, y0) * μm, Point(x1, y1) * μm)
+    extrude_chip = ("substrate", SolidModels.extrude_z!, ("chip", -100μm))
+    # A chip with an opening, extruded into a substrate. With the bump, which overlaps the
+    # chip outside the opening, the final fragment has to split the substrate's top face.
+    # Every member of every group is an entity the kernel holds
+    members_in_kernel(sm) = all(
+        dt in gmsh.model.occ.getEntities(d) for d = 0:3 for
+        (_, g) in pairs(dimgroupdict(sm, d)) for dt in dimtags(g)
+    )
+    function render_chip(
+        ops;
+        bump=true,
+        with_strip=false,
+        cover=false,
+        retained=[("gnd", 2), ("substrate", 3)]
+    )
+        cs = CoordinateSystem("chip", nm)
+        place!(cs, sq(-450, -450, 450, 450), SemanticMeta(:chip))
+        place!(cs, sq(-160, -160, 160, 160), SemanticMeta(:open))
+        bump && place!(cs, sq(290, 290, 310, 310), SemanticMeta(:bump))
+        with_strip && place!(cs, sq(-500, 200, 500, 220), SemanticMeta(:strip))
+        cover && place!(cs, sq(-500, -500, 500, 500), SemanticMeta(:cover))
+        sm = SolidModel("chip"; overwrite=true)
+        render!(
+            sm,
+            cs;
+            map_meta=layer,
+            postrender_ops=[extrude_chip, ops...],
+            retained_physical_groups=retained
+        )
+        @test members_in_kernel(sm)
+        return sm
+    end
+    # Each group as (name, dimension, entity count, area or volume), and the entity counts
+    function model_summary(sm)
+        groups = [
+            (
+                name,
+                d,
+                length(dimtags(g)),
+                sum(gmsh.model.occ.getMass(dt...) for dt in dimtags(g))
+            ) for d = 0:3 for
+            (name, g) in pairs(dimgroupdict(sm, d)) if !isempty(dimtags(g))
+        ]
+        return sort(groups), length.(gmsh.model.getEntities.(0:3))
+    end
+    function same_model(a, b)
+        (groups_a, counts_a), (groups_b, counts_b) = a, b
+        return counts_a == counts_b &&
+               [g[1:3] for g in groups_a] == [g[1:3] for g in groups_b] &&
+               all(
+                   isapprox(ga[4], gb[4]; atol=1e-6) for (ga, gb) in zip(groups_a, groups_b)
+               )
+    end
+    D, U, I =
+        SolidModels.difference_geom!, SolidModels.union_geom!, SolidModels.intersect_geom!
+
+    @testset "Removing the chip gives the same model as keeping it" begin
+        # The removal keywords, and the same without the one that names "chip"
+        for (op, args, removal, expected_removal) in [
+            (D, ("chip", "open", 2, 2), [:remove_object => true], []),
+            (
+                D,
+                ("chip", "open", 2, 2),
+                [:remove_object => true, :remove_tool => true],
+                [:remove_tool => true]
+            ),
+            (U, ("bump", "chip", 2, 2), [:remove_tool => true], []),
+            (
+                U,
+                ("bump", "chip", 2, 2),
+                [:remove_object => true, :remove_tool => true],
+                [:remove_object => true]
+            )
+        ]
+            expected = model_summary(render_chip([("gnd", op, args, expected_removal...)]))
+            @test same_model(
+                model_summary(render_chip([("gnd", op, args, removal...)])),
+                expected
+            )
+        end
+        groups, _ = model_summary(render_chip([("gnd", D, ("chip", "open", 2, 2))]))
+        @test [g[1:2] for g in groups] == [("gnd", 2), ("substrate", 3)]
+        @test groups[1][4] ≈ 900^2 - 320^2 # μm²
+
+        # The same with gmsh's own removing cut
+        function raw_cut(sm, object, tool)
+            out, _ = gmsh.model.occ.cut(
+                dimtags(sm[object, 2]),
+                dimtags(sm[tool, 2]),
+                -1,
+                true,
+                false
+            )
+            gmsh.model.occ.synchronize()
+            return out
+        end
+        @test same_model(
+            model_summary(render_chip([("gnd", raw_cut, ("chip", "open"))])),
+            model_summary(render_chip([("gnd", D, ("chip", "open", 2, 2))]))
+        )
+    end
+
+    @testset "Renders without the bump are unchanged" begin
+        # Values that don't depend on the kernel filter: with one removal and no bump, no
+        # tag goes stale
+        groups, counts = model_summary(
+            render_chip(
+                [("gnd", D, ("chip", "open", 2, 2), :remove_object => true)];
+                bump=false,
+                retained=[]
+            )
+        )
+        @test counts == [12, 16, 7, 1]
+        @test [g[1:3] for g in groups] == [
+            ("chip", 2, 1),
+            ("gnd", 2, 1),
+            ("open", 2, 1),
+            ("substrate", 2, 5),
+            ("substrate", 3, 1)
+        ]
+        @test groups[2][4] ≈ 900^2 - 320^2 # μm²
+        for (args, removal) in [
+            (("chip", "open", 2, 2), :remove_object => true),
+            (("open", "chip", 2, 2), :remove_tool => true)
+        ]
+            groups, _ = model_summary(
+                render_chip([("gnd", I, args, removal)]; bump=false, retained=[])
+            )
+            gnd = only(filter(g -> g[1] == "gnd", groups))
+            @test gnd[3] == 1
+            @test gnd[4] ≈ 320^2 # μm²
+        end
+    end
+
+    @testset "Chained removals, with and without restrict_to_volume!" begin
+        # The second removal makes the surface's tag stale before the final fragment.
+        # `SolidModelTarget` runs `restrict_to_volume!` when it has `bounding_layers`.
+        restrict = ("substrate", SolidModels.restrict_to_volume!, ("substrate",))
+        for bump in (true, false), last_ops in ([], [restrict])
+            ops(removal...) = [
+                ("gnd", D, ("chip", "open", 2, 2), removal...),
+                ("gnd2", D, ("gnd", "strip", 2, 2), removal...),
+                last_ops...
+            ]
+            retained = [("gnd2", 2), ("substrate", 3)]
+            expected = model_summary(render_chip(ops(); bump, with_strip=true, retained))
+            @test same_model(
+                model_summary(
+                    render_chip(
+                        ops(:remove_object => true);
+                        bump,
+                        with_strip=true,
+                        retained
+                    )
+                ),
+                expected
+            )
+            gnd2 = only(filter(g -> g[1] == "gnd2", first(expected)))
+            @test gnd2[4] ≈ 900^2 - 320^2 - 20 * 900 # μm²
+        end
+    end
+
+    @testset "get_boundary after removals lacks the removed surface" begin
+        # The substrate's whole boundary is 2 × 900² + 4 × 900 × 100 μm²
+        boundary = ("bnd", SolidModels.get_boundary, ("substrate", 3))
+        retained = [("bnd", 2)]
+        single_removal =
+            [("gnd", D, ("chip", "open", 2, 2), :remove_object => true), boundary]
+        groups, _ = model_summary(render_chip(single_removal; bump=false, retained))
+        @test only(groups)[4] ≈ 2 * 900^2 + 4 * 900 * 100 - 320^2 # μm²
+        chained_removals = [
+            ("gnd", D, ("chip", "open", 2, 2), :remove_object => true),
+            ("gnd2", D, ("gnd", "strip", 2, 2), :remove_object => true),
+            boundary
+        ]
+        groups, _ = model_summary(
+            render_chip(chained_removals; bump=false, with_strip=true, retained)
+        )
+        @test only(groups)[4] ≈ 900^2 + 4 * 900 * 100 # μm²
+    end
+
+    @testset "A removal that leaves a group without geometry throws" begin
+        # With `cover` larger than the substrate, `restrict_to_volume!` after the removal
+        # leaves `gnd` a surface the kernel no longer holds
+        restrict = ("substrate", SolidModels.restrict_to_volume!, ("substrate",))
+        ops = [("gnd", D, ("chip", "open", 2, 2), :remove_object => true), restrict]
+        @test_throws "no longer in the model's geometry" render_chip(
+            ops;
+            bump=false,
+            cover=true
+        )
+        # Without the removal, the same render keeps `gnd`
+        groups, _ = model_summary(
+            render_chip(
+                [("gnd", D, ("chip", "open", 2, 2)), restrict];
+                bump=false,
+                cover=true
+            )
+        )
+        @test groups[1][1:3] == ("gnd", 2, 1)
+        @test groups[1][4] ≈ 900^2 - 320^2 # μm²
+    end
+end
