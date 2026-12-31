@@ -1184,6 +1184,12 @@
             typo_ps,
             "components.variant"
         )
+        # A missing property throws an error that names the variant and lists its parameters
+        @test_throws ArgumentError TestCompVariant().nonexistent
+        @test_throws ["TestCompVariant has no property `nonexistent`", "width"] TestCompVariant().nonexistent
+        # Parameters are properties, not fields
+        @test hasproperty(TestCompVariant(), :width)
+        @test !hasproperty(TestCompVariant(), :nonexistent)
         # Variant-only parameters are still accepted
         @test parameters(TestCompVariant(; width=1μm)).width == 1μm
         @test parameters(create_component(TestWrapperVariant; jj_width=300nm)).jj_width ==

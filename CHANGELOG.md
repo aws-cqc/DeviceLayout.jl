@@ -93,6 +93,8 @@ The format of this changelog is based on
         if a later operation needs that boundary.
       + Where the removal leaves a physical group without its geometry, `render!` throws an
         error that names the group.
+  - Reading a property that a `@variant` component doesn't have throws an `ArgumentError`
+    that lists the variant's parameters, instead of a `MethodError` for `graph`.
 
 ## 1.25.0 (2026-12-28)
 
