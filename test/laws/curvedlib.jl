@@ -22,7 +22,10 @@ curved_operand(e) = DeviceLayout.Curvilinear._normalize_curved_clip_arg(e)
 curved_discretization(A) =
     first(DeviceLayout.Curvilinear.discretize_with_provenance(A, Float64))
 curved_plain(op, A, B) = op(curved_discretization(A), curved_discretization(B))
-operand_curves(A) = [c for e in A if e isa CurvilinearPolygon for c in e.curves]
+# C4 looks these up by identity. The abstract element type keeps the curves themselves: before
+# Julia 1.11, collecting into a `Vector{Turn{T}}` converts each one, and converting copies.
+operand_curves(A) =
+    Paths.Segment[c for e in A if e isa CurvilinearPolygon for c in e.curves]
 curved_contours(regions) = [cp for r in regions for cp in (r.exterior, r.holes...)]
 # A curved result read as contours on the lattice, discretized as `to_polygons` does,
 # without the kernel: holes through `_hole_polygon`, as `to_polygons` cuts them. A loop

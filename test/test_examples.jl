@@ -154,7 +154,12 @@ end
     # Unlike the rest of the example, `schematic.jl` depends only on DeviceLayout, so it can be
     # tested here; the SolidModel benchmarks also include it
     using .SchematicDrivenLayout
-    include("../examples/SingleTransmon/schematic.jl")
+    using .SchematicDrivenLayout.ExamplePDK.Transmons,
+        .SchematicDrivenLayout.ExamplePDK.ReadoutResonators
+    # In a module of its own, because its units conflict with those of `CommonTestSetup`
+    example = Module(:SingleTransmonSchematic)
+    Base.include(example, joinpath(@__DIR__, "../examples/SingleTransmon/schematic.jl"))
+    single_transmon_schematic = example.single_transmon_schematic
 
     # Components used by the schematic
     q = ExampleRectangleTransmon()

@@ -1170,7 +1170,7 @@ end
 
     # Slivers: an anchor within the constructor's duplicate tolerance of a neighbor, or of
     # the other anchor, rejects the piece.
-    p(x, y=0.0) = Point(x, y)
+    p(x) = p(x, 0.0)
     @test M._sliver_free(p(1), p(2), p(3), p(4, 1), 0.01)
     @test !M._sliver_free(p(1), p(2), p(3), p(3.005), 0.01)
     @test !M._sliver_free(p(1.995), p(2), p(3), p(4), 0.01)
