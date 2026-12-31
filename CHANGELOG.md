@@ -84,6 +84,8 @@ The format of this changelog is based on
   - `fragment_near!` no longer drops pieces of split B-spline faces from their physical
     groups, on the boundary of a fragmented volume outside the region
     ([#430](https://github.com/aws-cqc/DeviceLayout.jl/pull/430)).
+  - Reading a property that a `@variant` component doesn't have throws an `ArgumentError`
+    that lists the variant's parameters, instead of a `MethodError` for `graph`.
 
 ## 1.25.0 (2026-12-28)
 
