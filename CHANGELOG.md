@@ -49,6 +49,11 @@ The format of this changelog is based on
     an error.
   - Prerender operations receive the groups as a `Dict` keyed by `(name, dimension)`, as a
     `SolidModel` keys its physical groups, so a 2D and a 3D group may have the same name.
+  - Meshing is faster when a model has many different mesh sizes: the time to find the size at
+    a point no longer grows with the number of sizes. For example, DemoQPU17 rendered with
+    `render_conformal!` has 266 sizes, and its 1D meshing takes 10 s instead of 300 s, with an
+    identical mesh. A size can change in the last bit or two where control points with
+    different `h` give the same size.
 
 ### Fixed
 

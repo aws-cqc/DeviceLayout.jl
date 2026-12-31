@@ -572,17 +572,16 @@ Rebuild KDTree data structures for mesh size field computation.
 
 Must be called after manually adding mesh size points with [`add_mesh_size_point`](@ref)
 to enable efficient spatial queries during meshing. Creates KDTrees grouped by `(h, α)`
-parameters for fast nearest-neighbor lookups.
+parameters for fast nearest-neighbor lookups, and one search tree per `α` that finds which
+control point gives the smallest size.
 
 See [`DeviceLayout.MeshSized`](@ref) for details and the explicit mesh sizing formula.
 """
 function finalize_size_fields!()
-    # For each collection of (h, α), can assemble a KDTree to find closest. This will be the
-    # smallest mesh size over that collection of vertices, as size is proportional to
-    # distance for this subset. Thereby the comparison over lengths need only be over the
-    # number of different (h, α) combinations. This is most impactful for large graphs with
-    # many duplicates of a given component, where there will be many points per (h, α).
-    MESHSIZE_PARAMS[:ct] = Dict{
+    # The closest point of a (h, α) KDTree gives the smallest mesh size over that collection,
+    # as size grows with distance for this subset. The size tree of an α finds the h with the
+    # smallest size, so a query doesn't have to visit every KDTree if there are many.
+    control_trees = Dict{
         Tuple{Float64, Float64},
         KDTree{SVector{3, Float64}, Euclidean, Float64, SVector{3, Float64}}
     }()
@@ -595,8 +594,18 @@ function finalize_size_fields!()
         append!(get!(normalized_points, key, SVector{3, Float64}[]), points)
     end
     for (key, points) in normalized_points
-        MESHSIZE_PARAMS[:ct][key] = KDTree(points)
+        control_trees[key] = KDTree(points)
     end
+    points_by_α = Dict{Float64, Tuple{Vector{SVector{3, Float64}}, Vector{Float64}}}()
+    for ((h, α), points) in normalized_points
+        αpoints, αh = get!(points_by_α, α, (SVector{3, Float64}[], Float64[]))
+        append!(αpoints, points)
+        append!(αh, fill(h, length(points)))
+    end
+    size_trees = [SizeTree(α, αpoints, αh) for (α, (αpoints, αh)) in points_by_α]
+    # Assigned together, so that an error above can't leave size trees that name a missing KDTree
+    MESHSIZE_PARAMS[:ct] = control_trees
+    MESHSIZE_PARAMS[:st] = size_trees
     return nothing
 end
 
@@ -638,12 +647,13 @@ mesh_control_trees() = MESHSIZE_PARAMS[:ct]::Dict{
 """
     clear_mesh_control_points!()
 
-Clear all mesh size control points and associated KDTrees.
+Clear all mesh size control points and associated search trees.
 
 See [`DeviceLayout.MeshSized`](@ref) for details on how points are used.
 """
 function clear_mesh_control_points!()
     empty!(MESHSIZE_PARAMS[:cp])
+    empty!(MESHSIZE_PARAMS[:st])
     return empty!(MESHSIZE_PARAMS[:ct])
 end
 
@@ -962,7 +972,7 @@ end
 
 # A B-spline's radius of curvature varies along it. Walking its discretization grid, add a
 # point at the center of curvature, sized by the radius rounded down to a power of √2 (so
-# the number of size fields stays small):
+# there are few sizes to build a KDTree for):
 #   - only where the radius is under the spline's length;
 #   - at least half a radius from the previous point along the curve, or where the size drops;
 #   - not where the radius is under 1 nm (a cusp, which gets none, like a corner).
@@ -1750,9 +1760,10 @@ Gmsh callback function for adaptive mesh sizing based on distance to control poi
 
 Computes mesh element size at point `(x, y, z)` using distance-based scaling from
 control points stored in global `MESHSIZE_PARAMS[:ct]`. For each control point set
-with parameters `(h, α)`, calculates size as `h * max(mesh_scale, (d/h)^α)` where
+with parameters `(h, α)`, the size is `h * max(mesh_scale, (d/h)^α)` where
 `d` is distance to nearest control point, using formula expressed in
-[`DeviceLayout.MeshSized`](@ref).
+[`DeviceLayout.MeshSized`](@ref). For each `α`, only the set that gives the smallest size is
+evaluated if there are more than two; the trees in `MESHSIZE_PARAMS[:st]` find it.
 
 # Arguments
 
@@ -1771,7 +1782,7 @@ with parameters `(h, α)`, calculates size as `h * max(mesh_scale, (d/h)^α)` wh
 # Notes
 
 Uses global `MESHSIZE_PARAMS` to avoid LLVM closure limitations on Apple Silicon.
-Requires `MESHSIZE_PARAMS[:ct]` and `MESHSIZE_PARAMS[:mesh_scale]` to be set.
+Requires `MESHSIZE_PARAMS[:ct]`, `MESHSIZE_PARAMS[:st]` and `MESHSIZE_PARAMS[:mesh_scale]` to be set.
 """
 function gmsh_meshsize(
     dim::Cint,
@@ -1781,10 +1792,14 @@ function gmsh_meshsize(
     z::Cdouble,
     lc::Cdouble
 )
+    p = SVector{3}(x, y, z)
     l = Inf64
-    for ((h, α), tree) in mesh_control_trees()
-        _, d::Float64 = nn(tree, SVector{3}(x, y, z))
-        l = min(l, h * max(mesh_scale(), (d / h)^α))::Float64
+    for tree in MESHSIZE_PARAMS[:st]::Vector{SizeTree}
+        for i in smallest_size_candidates(tree, p, mesh_scale(), l)
+            h, α = tree.h[i], tree.α
+            _, d::Float64 = nn(mesh_control_trees()[(h, α)], p)
+            l = min(l, h * max(mesh_scale(), (d / h)^α))::Float64
+        end
     end
     return mesh_respect_lc() ? min(l, Float64(lc)) : l
 end

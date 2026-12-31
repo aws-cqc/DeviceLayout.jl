@@ -8,6 +8,7 @@ export gmsh, populate_size_fields!
 import StaticArrays: SVector
 import NearestNeighbors: KDTree
 import Distances: Euclidean
+include("size_tree.jl")
 const MESHSIZE_PARAMS = Dict{
     Symbol,
     Union{
@@ -18,7 +19,8 @@ const MESHSIZE_PARAMS = Dict{
         Dict{
             Tuple{Float64, Float64},
             KDTree{SVector{3, Float64}, Euclidean, Float64, SVector{3, Float64}}
-        }
+        },
+        Vector{SizeTree}
     }
 }(
     :mesh_scale => 1.0,
@@ -29,7 +31,8 @@ const MESHSIZE_PARAMS = Dict{
     :ct => Dict{
         Tuple{Float64, Float64},
         KDTree{SVector{3, Float64}, Euclidean, Float64, SVector{3, Float64}}
-    }()
+    }(),
+    :st => SizeTree[]
 ) # initial defaults
 
 import DeviceLayout
