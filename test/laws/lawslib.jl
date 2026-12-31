@@ -34,6 +34,13 @@ function check_budget(report)
         @testset "$(report.description): $valid valid / $calls attempts" begin
             @test budget_satisfied(report)
         end
+    elseif VERSION < v"1.11"
+        # `Test` counts the results of custom test sets, such as Supposition's reports, only
+        # from Julia 1.11 on. Before that, a failed check has to be recorded as a `@test`
+        # for the suite to fail.
+        @testset "$(report.description)" begin
+            @test Supposition.results(report).ispass
+        end
     end
     return report
 end

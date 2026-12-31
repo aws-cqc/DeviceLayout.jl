@@ -338,10 +338,10 @@ end
     # the verdict conventions above). About once in 10 000 draws on Clipper2 2.0, the union
     # on the right filled a hole that the xor leaves between two contours touching at
     # vertices (ledger L16). Kept as a regression test.
-    @law :B9_mixed_int @lawcheck function mixed_rules(triple=int_triple)
+    @law :B9_mixed_int @lawcheck function mixed_rules_int(triple=int_triple)
         return mixed_holds(triple..., 2)
     end
-    @lawcheck function mixed_rules(triple=float_triple)
+    @lawcheck function mixed_rules_float(triple=float_triple)
         return mixed_holds(triple..., 1)
     end
 end
@@ -445,12 +445,12 @@ end
         return boolean_oracle_holds(Xp, [other ? A : B])
     end
     ops = Data.SampledFrom([union2d, intersect2d, difference2d, xor2d])
-    @lawcheck function output_as_operand(pair=int_pair, op=ops, other=Data.Booleans())
+    @lawcheck function output_as_operand_int(pair=int_pair, op=ops, other=Data.Booleans())
         return as_operand_holds(pair..., op, other)
     end
     # On floats, Clipper2 2.0 got about one draw in 5000 grossly wrong (ledger L16). Kept
     # as a regression test.
-    @law :B12_float @lawcheck function output_as_operand(
+    @law :B12_float @lawcheck function output_as_operand_float(
         pair=float_star_pair,
         op=ops,
         other=Data.Booleans()

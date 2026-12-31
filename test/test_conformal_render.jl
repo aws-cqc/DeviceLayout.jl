@@ -2018,6 +2018,7 @@ end
             ]
         )
         sm = SolidModel("slabs_void_boundary"; overwrite=true)
+        SolidModels.set_gmsh_option("General.Verbosity", 0)
         try
             # The boundaries overlap the metal, the port and each other, as `render!` reports
             @test_logs (:warn, r"\"metal\" and \"pillar_surface\"") (

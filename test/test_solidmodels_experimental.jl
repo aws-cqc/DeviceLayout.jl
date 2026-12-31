@@ -2462,7 +2462,6 @@ end
     using DeviceLayout.SolidModels
     using DeviceLayout.SolidModelsExperimental:
         Ground, LayerRef, Locator, METAL, SourceLayer, SourceStack, Terminal
-    using DeviceLayout.PreferredUnits
     import DeviceLayout.SchematicDrivenLayout.ExamplePDK
     import DeviceLayout.SolidModelsExperimental as SME
 

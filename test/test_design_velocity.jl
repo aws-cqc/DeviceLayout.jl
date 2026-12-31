@@ -777,8 +777,9 @@ end
 
 @testsnippet MshSetup begin
     # A unit hexahedron, and the text of an MSH 2.2 file with nodes (3 × N) and elements
-    # (lines of type, tags and nodes).
-    const HEX = [0 1 1 0 0 1 1 0; 0 0 1 1 0 0 1 1; 0 0 0 0 1 1 1 1]
+    # (lines of type, tags and nodes). HEX isn't `const` because TestItemRunner assigns to a
+    # test item's arrays when it is done, to free them, which warns for a constant.
+    HEX = [0 1 1 0 0 1 1 0; 0 0 1 1 0 0 1 1; 0 0 0 0 1 1 1 1]
     msh(nodes, elements) = """
     \$MeshFormat
     2.2 0 8

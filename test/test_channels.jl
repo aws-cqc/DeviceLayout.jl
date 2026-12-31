@@ -883,9 +883,9 @@ end
     for _ = 1:200
         # Gentle bends, so that the offsets below stay inside the radius of curvature.
         x0, y0 = 1000rand(rng) - 500, 1000rand(rng) - 500
-        p = [Point(x0 + 250i, y0 + 100rand(rng)) * 1.0μm for i = 0:rand(rng, 1:5)]
+        pts = [Point(x0 + 250i, y0 + 100rand(rng)) * 1.0μm for i = 0:rand(rng, 1:5)]
         tangent() = Point(1.0, 0.4rand(rng) - 0.2) * 250.0μm
-        b = Paths.BSpline(p, tangent(), tangent())
+        b = Paths.BSpline(pts, tangent(), tangent())
         rand(rng, Bool) && (b = transform(b, Rotation(360rand(rng) * °)))
         # Exactly one of the two is sampled, and the other takes its points reversed.
         @test Paths.runs_forward(b) != Paths.runs_forward(reverse(b))
@@ -904,8 +904,8 @@ end
     # [0, 1], and have the same points as their reverses too.
     for _ = 1:100
         x0, y0 = 1000rand(rng) - 500, 1000rand(rng) - 500
-        p = [Point(x0 + 250i, y0 + 100rand(rng)) * 1.0μm for i = 0:rand(rng, 1:5)]
-        b = Paths.BSpline(p, Point(1.0, 0.1) * 250.0μm, Point(1.0, -0.1) * 250.0μm)
+        pts = [Point(x0 + 250i, y0 + 100rand(rng)) * 1.0μm for i = 0:rand(rng, 1:5)]
+        b = Paths.BSpline(pts, Point(1.0, 0.1) * 250.0μm, Point(1.0, -0.1) * 250.0μm)
         piece = if rand(rng, Bool)
             Paths.split(b, (0.1 + 0.8rand(rng)) * pathlength(b))[rand(rng, 1:2)]
         else
