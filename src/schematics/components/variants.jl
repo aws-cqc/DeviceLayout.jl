@@ -29,6 +29,14 @@ function _check_variant_kwargs(::Type{T}, kwargs) where {T}
     )
 end
 
+# Julia's own missing-field error would list the variant's struct fields, not its parameters
+_throw_missing_property(comp, prop::Symbol) = throw(
+    ArgumentError(
+        "$(typeof(comp)) has no property `$prop`; its parameters are: " *
+        "$(join(parameter_names(comp), ", "))."
+    )
+)
+
 # A variant's `map_meta` applies to the metadata carried by its hooks as well as to its geometry,
 # so that termination and `hook_styles_match` see the layers that are actually drawn
 map_hook_metadata(hs::NamedTuple, ::Nothing) = hs
@@ -69,7 +77,7 @@ function variant_expr(T::Expr, name::Symbol; new_defaults::Expr=:((;)), map_meta
             prop === :_geometry && return getfield(comp, :_geometry)
             params = getfield(comp, :parameters)
             hasfield(typeof(params), prop) && return getfield(params, prop)
-            return getproperty(graph(comp), prop)
+            return _throw_missing_property(comp, prop)
         end
         Base.propertynames(comp::$escname) =
             union([:parameters, :_geometry], parameter_names(comp))
@@ -221,6 +229,10 @@ Create `NewType <: AbstractComponent` based on `BaseType`, with optional `new_de
 Default parameters for the new type will be `new_defaults` merged into `default_parameters(T)`.
 You can override the original defaults or add entirely new parameters this way.
 Passing a keyword that is not a parameter of the new type throws an `ArgumentError`.
+
+The parameters of the new type are properties, not fields. For an instance `comp` of the new type,
+read one with `comp.param`, and check for one with `hasproperty(comp, :param)` or
+`:param in parameter_names(comp)`, not with `hasfield`.
 
 If provided, `map_meta` should be a function of `DeviceLayout.Meta` that returns another `DeviceLayout.Meta`.
 It will be applied recursively to the geometry of the base component using `map_metadata!`,
