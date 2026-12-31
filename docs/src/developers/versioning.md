@@ -77,8 +77,10 @@ behavior reachable by opting in, and makes all deprecation warnings loud and rep
 
 `CHANGELOG.md` follows [Keep a Changelog](https://keepachangelog.com/). Every user-visible
 change lands with an entry under `## Unreleased` in one of `### Added`, `### Changed`,
-`### Deprecated`, `### Removed`, `### Fixed`. Entries are written for users: name the public
-symbols, say what changed and why it matters, and link the issue or PR when there is one.
+`### Deprecated`, `### Removed`, `### Fixed`. Entries are written for users who are
+upgrading: name the public symbols, say what changed, how it affects their code or results,
+and what they need to do, if anything. Link the issue or PR, and leave details about
+mechanisms and implementation there.
 Tolerance-level geometry changes are called out explicitly. On the `v2.0.0-dev` branch,
 changes for 2.0 go in a `## 2.0.0 (upcoming)` section above `## Unreleased`: flipped defaults
 and other breaking behavior changes under `### Breaking`, removed API under `### Removed`
